@@ -1,6 +1,7 @@
 #include "RealMeshSettings.h"
 #include <Preferences.h>
 #include <math.h>
+#include <esp_random.h>
 
 namespace {
 const char* NS = "rmcfg";
@@ -14,8 +15,11 @@ RealMeshSettings& RealMeshSettings::instance() {
 void RealMeshSettings::load() {
     Preferences prefs;
     if (!prefs.begin(NS, true)) {
-        return;   // nothing stored yet: defaults
+        // Nothing stored yet: defaults, and a new pairing PIN
+        setBlePin(blePinFromRandom(esp_random()));
+        return;
     }
+    blePin_ = prefs.getUInt("pin", 0);
     radioProfile_ = prefs.getUChar("radio", RADIO_PROFILE_LONG);
     if (radioProfile_ >= RADIO_PROFILE_COUNT) radioProfile_ = RADIO_PROFILE_LONG;
     txPower_ = prefs.getChar("txpow", RM_TX_POWER_DBM);
@@ -26,6 +30,22 @@ void RealMeshSettings::load() {
     lon_ = prefs.getDouble("lon", 0);
     prefs.end();
     activeRadioProfile_ = radioProfile_;
+    if (!isValidBlePin(blePin_)) {
+        setBlePin(blePinFromRandom(esp_random()));
+    }
+}
+
+bool RealMeshSettings::setBlePin(uint32_t pin) {
+    if (!isValidBlePin(pin)) return false;
+    Preferences prefs;
+    if (!prefs.begin(NS, false)) {
+        blePin_ = pin;   // still use it for this start
+        return false;
+    }
+    prefs.putUInt("pin", pin);
+    prefs.end();
+    blePin_ = pin;
+    return true;
 }
 
 bool RealMeshSettings::setRadioProfile(uint8_t profile) {

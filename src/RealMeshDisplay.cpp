@@ -477,10 +477,27 @@ void RealMeshDisplayManager::drawHomeScreen() {
 }
 
 void RealMeshDisplayManager::drawMessagesScreen() {
-    // TODO: Convert to OLEDDisplay API
-    einkDisplay->setFont(ArialMT_Plain_16);
+    // Newest messages first, two lines each: sender and age, then the text
     einkDisplay->setTextAlignment(TEXT_ALIGN_LEFT);
-    einkDisplay->drawString(MARGIN, HEADER_HEIGHT + 20, "Messages Screen");
+    int y = HEADER_HEIGHT + 4;
+    if (messageCount == 0) {
+        einkDisplay->setFont(ArialMT_Plain_10);
+        einkDisplay->drawString(MARGIN, y + 20, "Nema poruka");
+        return;
+    }
+    const int lineHeight = 12;
+    const int perMessage = 2 * lineHeight + 2;
+    for (int i = messageCount - 1; i >= 0 && y + perMessage <= SCREEN_HEIGHT - FOOTER_HEIGHT; i--) {
+        const StoredMessage& m = messages[i];
+        einkDisplay->setFont(ArialMT_Plain_10);
+        String head = (m.isRead ? "" : "* ") + m.from + "  " + formatTime(m.timestamp);
+        einkDisplay->drawString(MARGIN, y, head.substring(0, 40));
+        String text = m.content;
+        if (text.length() > 40) text = text.substring(0, 39) + "...";
+        einkDisplay->drawString(MARGIN + 6, y + lineHeight, text);
+        y += perMessage;
+    }
+    markAllMessagesAsRead();
 }
 
 void RealMeshDisplayManager::drawNewMessageScreen() {
@@ -491,10 +508,24 @@ void RealMeshDisplayManager::drawNewMessageScreen() {
 }
 
 void RealMeshDisplayManager::drawNodeInfoScreen() {
-    // TODO: Convert to OLEDDisplay API
-    einkDisplay->setFont(ArialMT_Plain_16);
+    // What a person needs to connect a phone: name, PIN, and how the node is doing
     einkDisplay->setTextAlignment(TEXT_ALIGN_LEFT);
-    einkDisplay->drawString(MARGIN, HEADER_HEIGHT + 20, "Node Info Screen");
+    int y = HEADER_HEIGHT + 4;
+    einkDisplay->setFont(ArialMT_Plain_10);
+    einkDisplay->drawString(MARGIN, y, nodeAddress.length() ? nodeAddress : String("RealMesh"));
+    y += 13;
+    einkDisplay->drawString(MARGIN, y, "Uloga: " + nodeType);
+    y += 13;
+    einkDisplay->drawString(MARGIN, y, String("Cvorova: ") + knownNodes + "   Rad: " + networkUptime);
+    y += 15;
+    if (blePin) {
+        char pin[16];
+        snprintf(pin, sizeof(pin), "PIN %06u", (unsigned)blePin);
+        einkDisplay->setFont(ArialMT_Plain_16);
+        einkDisplay->drawString(MARGIN, y, pin);
+        einkDisplay->setFont(ArialMT_Plain_10);
+        einkDisplay->drawString(MARGIN + 120, y + 4, "za telefon");
+    }
 }
 
 void RealMeshDisplayManager::drawBluetoothInfoScreen() {

@@ -9,6 +9,8 @@
 #include "RealMeshMobileAPI.h"
 #include "RealMeshSettings.h"
 #include "RealMeshBattery.h"
+#include <esp_random.h>
+#include <esp_gap_ble_api.h>
 
 // Display is managed through displayManager
 
@@ -43,6 +45,7 @@ void controlScreen(const String& args);
 void sendMessage(const String& args);
 void broadcastMessage(const String& message);
 void scanNetwork();
+void controlPin(const String& args);
 void rebootDevice();
 void showPrompt();
 String formatUptime(uint32_t seconds);
@@ -183,6 +186,21 @@ void setup() {
   // Initialize mobile API
   Serial.println("Initializing mobile API...");
   mobileAPI = new RealMeshAPI(meshNode);
+  if (displayManager) {
+    displayManager->setBlePin(RealMeshSettings::instance().blePin());
+  }
+  mobileAPI->setOnPairing([](RealMeshAPI::PairingEvent event) {
+    if (!displayManager) return;
+    char pin[8];
+    snprintf(pin, sizeof(pin), "%06u", (unsigned)RealMeshSettings::instance().blePin());
+    if (event == RealMeshAPI::PAIRING_SHOW_PIN) {
+      displayManager->showTemporaryMessage("Upari telefon", String("PIN: ") + pin, DISPLAY_MSG_INFO, 30000);
+    } else if (event == RealMeshAPI::PAIRING_OK) {
+      displayManager->showTemporaryMessage("Telefon uparen", "", DISPLAY_MSG_SUCCESS, 3000);
+    } else if (event == RealMeshAPI::PAIRING_FAILED) {
+      displayManager->showTemporaryMessage("Uparivanje nije uspelo", String("PIN: ") + pin, DISPLAY_MSG_ERROR, 10000);
+    }
+  });
   
   // Received messages go to the app, the display and the LED
   meshNode->setOnMessageReceived([](const ReceivedMessage& message) {
@@ -410,6 +428,11 @@ void processCommand(const String& command) {
     uint32_t id = meshNode->sendTrace(args);
     if (id) Serial.printf("Trace %08x sent to %s, waiting for the answer...\n", id, args.c_str());
     else Serial.println("Trace not sent: " + meshNode->getLastSendError());
+  } else if (cmd == "pin") {
+    controlPin(args);
+  } else if (cmd == "forget") {
+    int n = mobileAPI ? mobileAPI->forgetPhones() : 0;
+    Serial.printf("Forgot %d paired phone(s); each must enter the PIN again\n", n);
   } else if (cmd == "scan") {
     scanNetwork();
   } else if (cmd == "reboot") {
@@ -443,6 +466,9 @@ void showHelp() {
   Serial.println("  wifi off          - Disable WiFi AP");
   Serial.println("  ble on            - Enable BLE");
   Serial.println("  ble off           - Disable BLE");
+  Serial.println("  pin               - Show the pairing PIN");
+  Serial.println("  pin new|<6 digits> - New random PIN, or set one");
+  Serial.println("  forget            - Forget all paired phones");
   Serial.println("");
   Serial.println("Messaging:");
   Serial.println("  send <addr> <msg> - Send message (use 'svet' for public)");
@@ -452,8 +478,8 @@ void showHelp() {
   Serial.println("  scan              - Scan for nearby nodes");
   Serial.println("");
   Serial.println("📱 Mobile Connection:");
-  Serial.println("   For BLE: Use a BLE scanner app like 'nRF Connect'");
-  Serial.println("   Regular Bluetooth settings won't show BLE devices!");
+  Serial.println("   Open the RealMesh app; the phone asks for the PIN once");
+  Serial.println("   (shown on the node's info screen and with 'pin').");
   Serial.println("");
 }
 
@@ -691,7 +717,10 @@ void controlWiFi(const String& args) {
     }
     
     String wifiSSID = "RealMesh-" + String(ESP.getEfuseMac(), HEX);
-    String wifiPassword = "realmesh123";
+    // Same secret as Bluetooth: "RM" and the pairing PIN
+    char wifiPassBuf[12];
+    snprintf(wifiPassBuf, sizeof(wifiPassBuf), "RM%06u", (unsigned)RealMeshSettings::instance().blePin());
+    String wifiPassword = wifiPassBuf;
     
     if (mobileAPI->beginWiFi(wifiSSID, wifiPassword, 8080)) {
       Serial.println("✅ WiFi AP enabled");
@@ -931,4 +960,23 @@ String formatUptime(uint32_t seconds) {
   return String(hours) + ":" + 
          (mins < 10 ? "0" : "") + String(mins) + ":" +
          (secs < 10 ? "0" : "") + String(secs);
+}
+void controlPin(const String& args) {
+  RealMeshSettings& settings = RealMeshSettings::instance();
+  String a = args;
+  a.trim();
+  if (a.length() > 0) {
+    uint32_t pin = (a == "new") ? blePinFromRandom(esp_random()) : (uint32_t)a.toInt();
+    if (!isValidBlePin(pin)) {
+      Serial.println("PIN must have 6 digits and not start with 0");
+      return;
+    }
+    settings.setBlePin(pin);
+    uint32_t passkey = pin;
+    esp_ble_gap_set_security_param(ESP_BLE_SM_SET_STATIC_PASSKEY, &passkey, sizeof(passkey));
+    if (displayManager) displayManager->setBlePin(pin);
+    Serial.println("New PIN saved. Phones already paired keep working; use 'forget' to remove them.");
+  }
+  Serial.printf("Pairing PIN: %06u (%d phone(s) paired)\n", (unsigned)settings.blePin(),
+                mobileAPI ? mobileAPI->pairedPhoneCount() : 0);
 }

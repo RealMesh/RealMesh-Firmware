@@ -8,6 +8,9 @@
 #include <BLEServer.h>
 #include <BLEUtils.h>
 #include <BLE2902.h>
+#include <BLESecurity.h>
+#include <atomic>
+#include <functional>
 #include <mutex>
 #include "RealMeshNode.h"
 #include "RealMeshDisplay.h"
@@ -45,6 +48,14 @@ public:
     void notifySosSent(uint32_t messageId, const String& text);
     // Battery warning level changed (low, critical, or back to ok)
     void notifyBattery();
+    // Pairing with a phone: the node shows its PIN while a phone pairs and
+    // reports whether pairing worked. Called from loop(), not the BLE task.
+    enum PairingEvent : uint8_t { PAIRING_NONE = 0, PAIRING_SHOW_PIN, PAIRING_OK, PAIRING_FAILED };
+    void setOnPairing(std::function<void(PairingEvent)> callback) { onPairing = callback; }
+    void reportPairing(PairingEvent event) { pendingPairingEvent = event; }
+    // Removes every phone that paired with this node; each must enter the PIN again
+    int forgetPhones();
+    int pairedPhoneCount();
     // Traceroute finished (or timed out)
     void notifyTrace(uint32_t traceId, const NodeAddress& target, bool success,
                      const std::vector<TraceHop>& forward, const std::vector<TraceHop>& back);
@@ -68,6 +79,7 @@ public:
     String otaBegin(const JsonDocument& doc);
     String otaStatus();
     String otaEnd();
+    String forgetPhonesCommand();
     
 private:
     RealMeshNode* meshNode;
@@ -92,7 +104,11 @@ private:
     // task, so the queue must be locked on both sides.
     std::mutex pendingCommandsMutex;
     
-    uint32_t rebootAtMs = 0;   // restart requested by the app (0 = none)
+    std::function<void(PairingEvent)> onPairing;
+    std::atomic<uint8_t> pendingPairingEvent{PAIRING_NONE};
+
+    uint32_t rebootAtMs = 0;
+    uint32_t forgetPhonesAtMs = 0;   // restart requested by the app (0 = none)
     
     // Events kept for an app that was away (see RealMeshInbox.h)
     RealMeshInbox inbox;

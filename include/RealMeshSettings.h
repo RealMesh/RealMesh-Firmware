@@ -23,6 +23,11 @@ inline uint8_t radioProfileSpreadingFactor(uint8_t profile) {
     }
 }
 
+// The phone must enter this 6-digit PIN once when it pairs with the node.
+// Shown on the node's info screen and printed on the serial console.
+inline bool isValidBlePin(uint32_t pin) { return pin >= 100000 && pin <= 999999; }
+inline uint32_t blePinFromRandom(uint32_t random) { return 100000 + random % 900000; }
+
 inline const char* radioProfileName(uint8_t profile) {
     switch (profile) {
         case RADIO_PROFILE_MEDIUM: return "medium";
@@ -59,6 +64,10 @@ public:
     uint32_t positionAgeSeconds() const { return positionAgeKnown() ? (millis() - positionSetMs_) / 1000 : 0; }
     bool setPosition(double lat, double lon);
 
+    // Pairing PIN for the phone. Made up once on first start, then kept.
+    uint32_t blePin() const { return blePin_; }
+    bool setBlePin(uint32_t pin);
+
     static constexpr int8_t MIN_TX_POWER = 2;
     static constexpr int8_t MAX_TX_POWER = 22;
 
@@ -72,4 +81,5 @@ private:
     double lat_ = 0;
     double lon_ = 0;
     uint32_t positionSetMs_ = 0;
+    uint32_t blePin_ = 0;
 };

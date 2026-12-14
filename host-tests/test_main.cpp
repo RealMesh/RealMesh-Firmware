@@ -2,6 +2,7 @@
 // detection, flood routing). Runs on a PC with no radio:  ./run.sh
 #include "Arduino.h"
 #include "RealMeshBattery.h"
+#include "RealMeshSettings.h"
 #include "RealMeshInbox.h"
 #include "RealMeshPacket.h"
 #include "RealMeshRouter.h"
@@ -648,6 +649,18 @@ static void testBattery() {
     CHECK(filter.value() >= 3600 && filter.value() <= 3602);
 }
 
+static void testBlePin() {
+    CHECK(isValidBlePin(100000));
+    CHECK(isValidBlePin(999999));
+    CHECK(!isValidBlePin(99999));
+    CHECK(!isValidBlePin(1000000));
+    CHECK(!isValidBlePin(0));
+    uint32_t samples[] = {0u, 1u, 899999u, 900000u, 0xFFFFFFFFu, 123456789u};
+    for (uint32_t r : samples) {
+        CHECK(isValidBlePin(blePinFromRandom(r)));
+    }
+}
+
 int main() {
     testRoundTrip();
     testRejectsOversizedPayloadLength();
@@ -676,6 +689,7 @@ int main() {
     testTraceroute();
     testInbox();
     testFrames();
+    testBlePin();
 
     printf("%d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;

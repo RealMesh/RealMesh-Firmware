@@ -121,6 +121,10 @@ public:
             needsUpdate = true;
         }
     }
+    // Pairing PIN shown on the info screen
+    void setBlePin(uint32_t pin) {
+        if (blePin != pin) { blePin = pin; needsUpdate = true; }
+    }
     void setWiFiInfo(const String& ssid, const String& ip) { 
         if (wifiSSID != ssid || wifiIP != ip) {
             wifiSSID = ssid; 
@@ -179,6 +183,7 @@ private:
     // Connectivity information
     String bleDeviceName;
     bool bleConnected;
+    uint32_t blePin = 0;
     String wifiSSID;
     String wifiIP;
     

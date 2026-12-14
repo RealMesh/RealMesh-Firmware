@@ -25,6 +25,33 @@ RealMeshAPI::RealMeshAPI(RealMeshNode* node) :
 // Firmware image chunks during an update (see RealMeshOta.h)
 #define OTA_CHARACTERISTIC_UUID "87654322-4321-4321-4321-cba987654321"
 
+// Only a phone that entered the node's PIN can read, write or subscribe.
+// The phone pairs once; the bond is kept by both sides after that.
+static const esp_gatt_perm_t RM_SECURE_RW = ESP_GATT_PERM_READ_ENC_MITM | ESP_GATT_PERM_WRITE_ENC_MITM;
+static RealMeshAPI* pairingApi = nullptr;
+
+class RealMeshSecurityCallbacks : public BLESecurityCallbacks {
+    uint32_t onPassKeyRequest() override {
+        return RealMeshSettings::instance().blePin();
+    }
+    void onPassKeyNotify(uint32_t passKey) override {
+        Serial.printf("Pairing: the phone should ask for PIN %06u\n", (unsigned)passKey);
+        if (pairingApi) pairingApi->reportPairing(RealMeshAPI::PAIRING_SHOW_PIN);
+    }
+    bool onConfirmPIN(uint32_t) override {
+        return false;   // numeric comparison is not used, only the PIN
+    }
+    bool onSecurityRequest() override {
+        return true;
+    }
+    void onAuthenticationComplete(esp_ble_auth_cmpl_t result) override {
+        Serial.printf("Pairing %s\n", result.success ? "done" : "failed (wrong PIN?)");
+        if (pairingApi) {
+            pairingApi->reportPairing(result.success ? RealMeshAPI::PAIRING_OK : RealMeshAPI::PAIRING_FAILED);
+        }
+    }
+};
+
 class BLECallbacks: public BLEServerCallbacks {
     void onConnect(BLEServer* pServer) {
         Serial.println("BLE client connected");
@@ -73,6 +100,18 @@ bool RealMeshAPI::beginBLE(const String& deviceName) {
     // Let the phone negotiate a large MTU; long answers are framed anyway
     BLEDevice::setMTU(517);
     
+    // Pairing with a static PIN. The phone asks for it once; the node shows
+    // it on its info screen. Bonds are kept in flash by the BLE stack.
+    pairingApi = this;
+    BLEDevice::setEncryptionLevel(ESP_BLE_SEC_ENCRYPT_MITM);
+    BLEDevice::setSecurityCallbacks(new RealMeshSecurityCallbacks());
+    BLESecurity* security = new BLESecurity();
+    security->setStaticPIN(RealMeshSettings::instance().blePin());
+    security->setAuthenticationMode(ESP_LE_AUTH_REQ_SC_MITM_BOND);
+    security->setCapability(ESP_IO_CAP_OUT);
+    security->setInitEncryptionKey(ESP_BLE_ENC_KEY_MASK | ESP_BLE_ID_KEY_MASK);
+    security->setRespEncryptionKey(ESP_BLE_ENC_KEY_MASK | ESP_BLE_ID_KEY_MASK);
+    
     // Create BLE Server
     bleServer = BLEDevice::createServer();
     bleServer->setCallbacks(new BLECallbacks());
@@ -88,13 +127,17 @@ bool RealMeshAPI::beginBLE(const String& deviceName) {
         BLECharacteristic::PROPERTY_NOTIFY
     );
     
+    bleCharacteristic->setAccessPermissions(RM_SECURE_RW);
     bleCharacteristic->setCallbacks(new RealMeshBLECharacteristicCallbacks(this));
-    bleCharacteristic->addDescriptor(new BLE2902());
+    BLE2902* cccd = new BLE2902();
+    cccd->setAccessPermissions(RM_SECURE_RW);
+    bleCharacteristic->addDescriptor(cccd);
 
     BLECharacteristic* ota = pService->createCharacteristic(
         OTA_CHARACTERISTIC_UUID,
         BLECharacteristic::PROPERTY_WRITE
     );
+    ota->setAccessPermissions(RM_SECURE_RW);
     ota->setCallbacks(new RealMeshOtaCallbacks());
     
     // Start service
@@ -129,7 +172,7 @@ bool RealMeshAPI::beginBLE(const String& deviceName) {
     
     Serial.println("✅ BLE API ready");
     Serial.printf("   Device Name: %s\n", deviceName.c_str());
-    Serial.println("   Ready for pairing!");
+    Serial.printf("   Pairing PIN: %06u\n", (unsigned)RealMeshSettings::instance().blePin());
     
     return true;
 }
@@ -176,7 +219,17 @@ void RealMeshAPI::loop() {
     // Process any pending BLE commands asynchronously
     processPendingCommands();
     RealMeshOta::instance().loop();
+
+    uint8_t pairing = pendingPairingEvent.exchange(PAIRING_NONE);
+    if (pairing != PAIRING_NONE && onPairing) {
+        onPairing((PairingEvent)pairing);
+    }
     
+    if (forgetPhonesAtMs && (int32_t)(millis() - forgetPhonesAtMs) >= 0) {
+        forgetPhonesAtMs = 0;
+        forgetPhones();
+    }
+
     // Restart asked for by the app, once its answer has gone out
     if (rebootAtMs && (int32_t)(millis() - rebootAtMs) >= 0) {
         Serial.println("Restarting as requested by the app");
@@ -312,6 +365,8 @@ String RealMeshAPI::processJsonCommand(const String& jsonStr) {
         return otaStatus();
     } else if (command == "otaEnd") {
         return otaEnd();
+    } else if (command == "forgetPhones") {
+        return forgetPhonesCommand();
     } else if (command == "otaAbort") {
         RealMeshOta::instance().abort("Cancelled from the app");
         return otaStatus();
@@ -869,6 +924,9 @@ String RealMeshAPI::getSettings() {
     for (uint8_t p = 0; p < RADIO_PROFILE_COUNT; p++) {
         profiles.add(radioProfileName(p));
     }
+    // The phone asking has already paired, so it may see and change the PIN
+    doc["blePin"] = settings.blePin();
+    doc["pairedPhones"] = pairedPhoneCount();
     String result;
     serializeJson(doc, result);
     return createResponse(true, result);
@@ -904,7 +962,19 @@ String RealMeshAPI::applySettings(const JsonDocument& doc) {
         }
     }
     
+    if (!doc["blePin"].isNull()) {
+        uint32_t pin = doc["blePin"].as<uint32_t>();
+        if (!isValidBlePin(pin)) {
+            return createResponse(false, "", "blePin must have 6 digits and not start with 0");
+        }
+        settings.setBlePin(pin);
+        // New pairings use it at once; phones already paired keep working
+        uint32_t passkey = pin;
+        esp_ble_gap_set_security_param(ESP_BLE_SM_SET_STATIC_PASSKEY, &passkey, sizeof(passkey));
+    }
+    
     JsonDocument out;
+    out["blePin"] = settings.blePin();
     out["txPower"] = settings.txPower();
     out["stationary"] = meshNode->isStationary();
     out["radioProfile"] = radioProfileName(settings.radioProfile());
@@ -919,4 +989,35 @@ String RealMeshAPI::scheduleReboot() {
     rebootAtMs = millis() + 1500;
     if (rebootAtMs == 0) rebootAtMs = 1;
     return createResponse(true, "{\"rebooting\":true}");
+}
+
+int RealMeshAPI::pairedPhoneCount() {
+    if (!bleEnabled) return 0;
+    return esp_ble_get_bond_device_num();
+}
+
+int RealMeshAPI::forgetPhones() {
+    if (!bleEnabled) return 0;
+    int count = esp_ble_get_bond_device_num();
+    if (count <= 0) return 0;
+    std::vector<esp_ble_bond_dev_t> list(count);
+    esp_ble_get_bond_device_list(&count, list.data());
+    for (int i = 0; i < count; i++) {
+        esp_ble_remove_bond_device(list[i].bd_addr);
+    }
+    Serial.printf("Forgot %d paired phone(s)\n", count);
+    return count;
+}
+
+String RealMeshAPI::forgetPhonesCommand() {
+    // The phone asking is one of them, so the answer goes out first and the
+    // bonds are removed right after; that phone then pairs again next time.
+    int count = pairedPhoneCount();
+    JsonDocument data;
+    data["forgotten"] = count;
+    String out;
+    serializeJson(data, out);
+    forgetPhonesAtMs = millis() + 1500;
+    if (forgetPhonesAtMs == 0) forgetPhonesAtMs = 1;
+    return createResponse(true, out);
 }
