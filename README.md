@@ -5,14 +5,15 @@ ESP32-S3 firmware for RealMesh mesh networking nodes with LoRa radio and e-ink d
 ## Hardware Support
 
 - **Primary**: Heltec Wireless Paper (ESP32-S3 + SX1262 + 2.13" e-ink)
-- **Radio**: SX1262 LoRa @ 868MHz (EU)
+- **Radio**: SX1262 LoRa @ 869.525 MHz (EU)
 - **Display**: GxEPD2_213_FC1 (250x122px e-ink)
 - **Platform**: ESP32-S3 with Arduino framework
 
 ## Features
 
 ### 📡 LoRa Mesh Networking
-- **Frequency**: 868 MHz (EU ISM band)
+- **Frequency**: 869.525 MHz (EU 869.4-869.65 MHz sub-band: 10% duty cycle, up to 500 mW ERP)
+- **Airtime budget**: at most 9% of any hour; every packet's airtime is calculated before sending
 - **Spreading Factor**: SF12 (maximum range)
 - **Bandwidth**: 125 kHz
 - **TX Power**: 20 dBm
@@ -20,11 +21,17 @@ ESP32-S3 firmware for RealMesh mesh networking nodes with LoRa radio and e-ink d
 - **Range**: Several kilometers line-of-sight
 
 ### 🌐 Mesh Routing
-- Flood routing for public messages
-- Direct routing for peer-to-peer
-- Automatic node discovery
-- Heartbeat presence announcements
-- Network topology tracking
+- Public messages ("svet") are flooded with a hop limit; a relay is cancelled
+  when a neighbour already passed the same message on
+- Routes are learned from ordinary traffic; a personal message with a known
+  route is relayed only by the next hop, otherwise it is flooded
+- Personal messages are acknowledged and retried; the app is told whether each
+  one was delivered
+- No periodic heartbeats: a node listens for 30 s, announces itself once, then
+  only every 6 hours or when its name or role changes
+- Priority queue (emergency > direct > control > public), listen-before-talk (CAD)
+
+See [ROADMAP.md](ROADMAP.md) for what is done and what comes next.
 
 ### 📟 E-ink Display
 - **Screen 1 (Home)**: Node identity, online status
@@ -149,17 +156,51 @@ help
 }
 ```
 
+The answer carries the message ID. The message is queued at this point, not
+yet delivered:
+```json
+{"success": true, "data": {"id": 2864434397, "to": "node@domain", "channel": "direct", "status": "queued"}}
+```
+
+**Known nodes** (four per answer, closest first; ask for more with `offset`):
+```json
+{"command": "nodes", "offset": 0}
+```
+```json
+{"success": true, "data": {"count": 6, "offset": 0, "nodes": [
+  {"address": "bora@beograd", "hops": 1, "rssi": -97, "snr": 4.5, "lastHeard": 12, "stationary": true}
+]}}
+```
+
+Any command may carry `"rid"`; the answer repeats it, so the app can match
+answers to requests.
+
 ### Notifications
 
-Incoming messages trigger BLE notifications:
+Notifications have a `type`; answers to commands have `success` instead.
+
+Incoming message:
 ```json
 {
   "type": "message",
+  "id": 2864434397,
   "from": "sender@domain",
   "message": "Hello!",
-  "timestamp": 1234567890
+  "channel": "direct",
+  "hops": 2,
+  "rssi": -104,
+  "snr": -3.5,
+  "timestamp": 1234
 }
 ```
+`channel` is `svet` for public messages. Emergency messages add `"emergency": true`.
+
+Delivery of a personal message you sent:
+```json
+{"type": "delivery", "id": 2864434397, "to": "node@domain", "status": "delivered"}
+```
+`status` is `delivered` (the recipient acknowledged it) or `failed` (no
+acknowledgement after all retries, about two minutes).
 
 ## Project Structure
 
@@ -171,7 +212,7 @@ src/
 ├── RealMeshNode.cpp           # Node identity & management
 ├── RealMeshPacket.cpp         # Packet serialization
 ├── RealMeshDisplay.cpp        # Display manager
-├── RealMeshEinkDisplay.cpp    # E-ink display adapter
+├── EInkDisplay.cpp            # E-ink display adapter
 └── RealMeshMobileAPI.cpp      # BLE API implementation
 
 include/
@@ -181,6 +222,9 @@ include/
 ├── RealMeshRouter.h           # Routing interface
 ├── RealMeshNode.h             # Node interface
 ├── RealMeshPacket.h           # Packet definitions
+├── RealMeshAirtime.h          # LoRa airtime and hourly duty-cycle budget
+├── RealMeshTxQueue.h          # Priority transmit queue
+├── RealMeshSeenCache.h        # Duplicate detection
 ├── RealMeshDisplay.h          # Display interface
 └── RealMeshMobileAPI.h        # BLE API interface
 ```
@@ -189,7 +233,7 @@ include/
 
 Edit `include/RealMeshConfig.h` to modify:
 - **Radio**: Frequency, power, spreading factor, bandwidth
-- **Network**: Heartbeat interval, discovery timeout, TTL
+- **Network**: announce interval, duty-cycle budget, relay delays, ACK timeouts, hop limits
 - **Display**: Refresh timing, screen layout
 - **BLE**: Service/characteristic UUIDs
 - **Debug**: Logging levels
@@ -220,7 +264,7 @@ reboot
 - [x] Packet serialization/deserialization
 - [x] Flood routing for broadcasts
 - [x] Direct routing for peer-to-peer
-- [x] Node discovery and heartbeats
+- [x] Node discovery (listen, then a rare announce)
 - [x] E-ink display with multi-screen support
 - [x] BLE API with notifications
 - [x] Serial CLI interface
@@ -230,15 +274,17 @@ reboot
 - [x] Smart display refresh (content-aware)
 - [x] Duplicate detection for flooded packets
 - [x] Multi-hop relay of public broadcasts (flood, hop-limited)
-- [ ] Mesh routing (multi-hop route learning)
-- [ ] ACK/NACK for reliable delivery
+- [x] Multi-hop route learning from ordinary traffic
+- [x] ACKs, retries and delivery status for personal messages
+- [x] EU duty-cycle budget, priority queue, listen-before-talk
 - [ ] Encryption
 - [ ] Time synchronization
 
 ## Host Tests
 
-Protocol logic (packet format, duplicate detection, flood relaying) can be
-tested on a PC without hardware:
+Protocol logic can be tested on a PC without hardware: packet format,
+airtime and duty-cycle budget, the transmit queue, and a simulated network of
+routers (relaying, relay cancelling, route learning, ACKs, retries, hop limits):
 
 ```bash
 ./host-tests/run.sh
@@ -261,7 +307,8 @@ small stubs in `host-tests/stubs/`.
 
 ### No LoRa communication
 - Verify antenna is connected (critical!)
-- Check frequency matches region (868 MHz EU)
+- Check that all nodes run the same firmware version: 0.2.0 moved to 869.525 MHz and protocol version 2,
+  so it can't talk to older nodes
 - Monitor RSSI: should be > -120 dBm when receiving
 - Use `scan` command to check for nearby nodes
 
