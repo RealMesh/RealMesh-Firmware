@@ -488,6 +488,36 @@ void processCommand(const String& command) {
   } else if (cmd == "forget") {
     int n = mobileAPI ? mobileAPI->forgetPhones() : 0;
     Serial.printf("Forgot %d paired phone(s); each must enter the PIN again\n", n);
+  } else if (cmd == "channel" || cmd == "channels") {
+    if (!meshNode) return;
+    int space = args.indexOf(' ');
+    String action = space < 0 ? args : args.substring(0, space);
+    String rest = space < 0 ? String("") : args.substring(space + 1);
+    rest.trim();
+    if (action == "add") {
+      int sp = rest.indexOf(' ');
+      String name = sp < 0 ? rest : rest.substring(0, sp);
+      String keyText = sp < 0 ? String("") : rest.substring(sp + 1);
+      if (name.startsWith("#")) name = name.substring(1);
+      uint8_t key[RealMeshChannels::KEY_SIZE];
+      bool haveKey = !keyText.isEmpty();
+      if (haveKey && !RealMeshChannels::keyFromText(keyText, key)) {
+        Serial.println("The key must be 22 characters (base64)");
+      } else if (!meshNode->addChannel(name, haveKey ? key : nullptr)) {
+        Serial.println("Not added: name must be 2-16 lowercase letters, digits, _ or -, at most 8 channels");
+      } else {
+        Serial.println("Channel #" + name + " ready. Send with: send #" + name + " <text>");
+      }
+    } else if (action == "remove") {
+      if (rest.startsWith("#")) rest = rest.substring(1);
+      Serial.println(meshNode->removeChannel(rest) ? "Channel removed" : "No such channel");
+    } else {
+      const RealMeshChannels& list = meshNode->channelList();
+      if (list.count() == 0) Serial.println("No private channels. Add one: channel add <name> [key]");
+      for (size_t i = 0; i < list.count(); i++) {
+        Serial.printf("  #%s  key %s\n", list.at(i).name.c_str(), RealMeshChannels::keyToText(list.at(i).key).c_str());
+      }
+    }
   } else if (cmd == "key") {
     Serial.printf("Encryption key %s, %u keys of other nodes, direct messages %s\n",
                   meshNode->keyFingerprint().c_str(), (unsigned)meshNode->knownKeyCount(),
@@ -543,6 +573,9 @@ void showHelp() {
   Serial.println("  code <addr>       - Security code with a node (compare in person)");
   Serial.println("  forgetkey <addr>  - Forget a node's key (after it was reset)");
   Serial.println("  encrypt on|off    - Encrypt direct messages (default on)");
+  Serial.println("  channel           - List private channels with their keys");
+  Serial.println("  channel add <name> [key] - Join a channel (new random key without one)");
+  Serial.println("  channel remove <name>    - Leave a channel");
   Serial.println("");
   Serial.println("Messaging:");
   Serial.println("  send <addr> <msg> - Send message (use 'svet' for public)");

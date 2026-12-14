@@ -41,7 +41,8 @@ enum RoutingFlags : uint8_t {
     ROUTE_FLOOD = 0x04,
     ROUTE_INTERMEDIARY_ASSIST = 0x08,
     ROUTE_ENCRYPTED = 0x10,
-    ROUTE_SEGMENT = 0x20          // payload starts with a segment header (RealMeshSegments.h)
+    ROUTE_SEGMENT = 0x20,         // payload starts with a segment header (RealMeshSegments.h)
+    ROUTE_CHANNEL = 0x40          // broadcast sealed with a private channel's key (RealMeshChannels.h)
 };
 
 // Node Status
@@ -112,6 +113,9 @@ struct MessagePacket {
     NodeAddress source;
     NodeAddress destination;
     uint8_t payload[RM_MAX_PAYLOAD_SIZE];
+    // Not sent: the private channel (index + 1) this node sends to, or
+    // read it with; 0 for none
+    uint8_t channelSlot = 0;
     
     size_t getTotalSize() const {
         return sizeof(MessageHeader) + header.payloadLength;

@@ -176,6 +176,8 @@ bool RealMeshNode::begin(const String& desiredNodeId, const String& desiredSubdo
     });
     loadKeys();
     router->setKeys(&keys);
+    loadChannels();
+    router->setChannels(&channels);
     router->setKeyCallback([this](const NodeAddress& peer, RealMeshRouter::KeyEvent event) {
         const char* name = event == RealMeshRouter::KEY_LEARNED ? "learned"
                          : event == RealMeshRouter::KEY_CHANGED ? "changed" : "noAnswer";
@@ -285,6 +287,21 @@ uint32_t RealMeshNode::sendMessage(const String& targetAddress, const String& me
     
     if (isPublicTarget(targetAddress)) {
         return sendPublicMessage(message);
+    }
+    if (targetAddress.startsWith("#")) {
+        String name = targetAddress.substring(1);
+        if (channels.find(name) < 0) {
+            lastSendError = "unknown channel " + targetAddress;
+            return 0;
+        }
+        NodeAddress everyone;
+        if (message.length() > router->maxMessageLength(everyone, true)) {
+            lastSendError = "message too long (max " + String(router->maxMessageLength(everyone, true)) + " bytes)";
+            return 0;
+        }
+        uint32_t id = router->sendChannelMessage(name, message);
+        if (!id) lastSendError = "message refused";
+        return id;
     }
     
     NodeAddress target = parseAddress(targetAddress);
@@ -408,6 +425,7 @@ size_t RealMeshNode::maxMessageLength(const String& targetAddress) {
     if (!router) return 0;
     NodeAddress target;
     if (isPublicTarget(targetAddress)) return router->maxMessageLength(target);
+    if (targetAddress.startsWith("#")) return router->maxMessageLength(target, true);
     target = parseAddress(targetAddress);
     bool encrypt = RealMeshSettings::instance().encryptDirect() && keys.ready();
     return router->maxMessageLength(target, encrypt);
@@ -840,6 +858,9 @@ void RealMeshNode::onRouterMessageForUs(const MessagePacket& packet, int16_t rss
     message.isPublic = packet.destination.nodeId.isEmpty();
     message.isEmergency = packet.header.priority == PRIORITY_EMERGENCY;
     message.isEncrypted = (packet.header.routingFlags & ROUTE_ENCRYPTED) != 0;
+    if (packet.channelSlot > 0 && packet.channelSlot <= channels.count()) {
+        message.channel = channels.at(packet.channelSlot - 1).name;
+    }
     message.hops = packet.header.hopCount + 1;
     message.rssi = rssi;
     message.snr = snr;
@@ -881,6 +902,49 @@ void RealMeshNode::loadKeys() {
         prefs.end();
     }
     Serial.printf("[NODE] Key %s, %u peer keys\n", keyFingerprint().c_str(), (unsigned)keys.peerCount());
+}
+
+void RealMeshNode::loadChannels() {
+    Preferences prefs;
+    if (!prefs.begin("rmchan", true)) return;
+    size_t length = prefs.getBytesLength("list");
+    if (length > 0 && length <= 512) {
+        std::vector<uint8_t> blob(length);
+        prefs.getBytes("list", blob.data(), length);
+        channels.load(blob.data(), length);
+    }
+    prefs.end();
+}
+
+void RealMeshNode::saveChannels() {
+    Preferences prefs;
+    if (!prefs.begin("rmchan", false)) return;
+    std::vector<uint8_t> blob = channels.save();
+    if (blob.empty()) prefs.remove("list");
+    else prefs.putBytes("list", blob.data(), blob.size());
+    prefs.end();
+}
+
+bool RealMeshNode::addChannel(const String& name, const uint8_t* key) {
+    uint8_t fresh[RealMeshChannels::KEY_SIZE];
+    if (!key) {
+        RealMeshCrypto::randomBytes(fresh, sizeof(fresh));
+        key = fresh;
+    }
+    bool ok = channels.add(name, key);
+    memset(fresh, 0, sizeof(fresh));
+    if (ok) {
+        saveChannels();
+        logEvent("INFO", "Channel #" + name + " added");
+    }
+    return ok;
+}
+
+bool RealMeshNode::removeChannel(const String& name) {
+    if (!channels.remove(name)) return false;
+    saveChannels();
+    logEvent("INFO", "Channel #" + name + " removed");
+    return true;
 }
 
 void RealMeshNode::savePeerKeys() {

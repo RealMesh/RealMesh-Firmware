@@ -106,6 +106,11 @@ bool RealMeshRouter::processIncomingPacket(const MessagePacket& packet, int16_t 
                     handleEncryptedData(packet, rssi, snr);
                     return false;
                 }
+                if ((packet.header.routingFlags & ROUTE_CHANNEL) && isBroadcast(packet)) {
+                    // Read it if it is one of our channels; relay it either way
+                    handleChannelData(packet, rssi, snr);
+                    return queueRelay(packet, rssi, snr);
+                }
                 handleDataMessage(packet, rssi, snr);
                 // Broadcasts are for everyone: deliver, then pass them on
                 return isBroadcast(packet) ? queueRelay(packet, rssi, snr) : false;
@@ -328,6 +333,17 @@ void RealMeshRouter::processKeyWaits(uint32_t now) {
     }
 }
 
+void RealMeshRouter::handleChannelData(const MessagePacket& packet, int16_t rssi, float snr) {
+    if (!channels) return;
+    MessagePacket plain = packet;
+    int index = -1;
+    int length = channels->open(plain, plain.payload, plain.header.payloadLength, index);
+    if (length < 0) return;   // another group's channel
+    plain.header.payloadLength = (uint8_t)length;
+    plain.channelSlot = (uint8_t)(index + 1);
+    handleDataMessage(plain, rssi, snr);
+}
+
 void RealMeshRouter::handleEncryptedData(const MessagePacket& packet, int16_t rssi, float snr) {
     MessagePacket plain = packet;
     int length = keys ? keys->open(plain, plain.payload, plain.header.payloadLength) : -1;
@@ -537,6 +553,24 @@ uint32_t RealMeshRouter::sendPublicMessage(const String& message) {
     return sendPackets(packets, false);
 }
 
+uint32_t RealMeshRouter::sendChannelMessage(const String& channel, const String& message) {
+    int index = channels ? channels->find(channel) : -1;
+    if (index < 0) {
+        Serial.printf("[ROUTER] Unknown channel %s\n", channel.c_str());
+        return 0;
+    }
+    NodeAddress broadcast = {};
+    // Sized like an encrypted message: the channel adds the same overhead
+    if (message.isEmpty() || message.length() > maxMessageLength(broadcast, true)) return 0;
+    std::vector<MessagePacket> packets = buildPackets(broadcast, message, PRIORITY_PUBLIC, true);
+    if (packets.empty()) return 0;
+    for (MessagePacket& p : packets) {
+        p.header.routingFlags = (p.header.routingFlags & ~ROUTE_ENCRYPTED) | ROUTE_CHANNEL;
+        p.channelSlot = (uint8_t)(index + 1);
+    }
+    return sendPackets(packets, false);
+}
+
 std::vector<MessagePacket> RealMeshRouter::buildPackets(const NodeAddress& destination, const String& message,
                                                         MessagePriority priority, bool encrypted) {
     std::vector<MessagePacket> packets;
@@ -564,6 +598,15 @@ std::vector<MessagePacket> RealMeshRouter::buildPackets(const NodeAddress& desti
 }
 
 bool RealMeshRouter::sealPacket(MessagePacket& packet) const {
+    if (packet.header.routingFlags & ROUTE_CHANNEL) {
+        if (!channels || packet.channelSlot == 0) return false;
+        size_t capacity = RealMeshPacket::maxPayloadFor(packet.source, packet.destination);
+        size_t sealed = channels->seal(packet, packet.channelSlot - 1, packet.payload,
+                                       packet.header.payloadLength, capacity);
+        if (!sealed) return false;
+        packet.header.payloadLength = (uint8_t)sealed;
+        return true;
+    }
     if (!(packet.header.routingFlags & ROUTE_ENCRYPTED)) return true;
     if (!keys) return false;
     size_t capacity = RealMeshPacket::maxPayloadFor(packet.source, packet.destination);

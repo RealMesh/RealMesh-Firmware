@@ -8,6 +8,7 @@
 #include "RealMeshPacket.h"
 #include "RealMeshSegments.h"
 #include "RealMeshKeys.h"
+#include "RealMeshChannels.h"
 #include "RealMeshRouter.h"
 #include "RealMeshRegion.h"
 #include "RealMeshSeenCache.h"
@@ -260,6 +261,8 @@ struct SimNode {
     std::vector<MessagePacket> transmitted;
     RealMeshReassembler parts;   // what RealMeshNode does with long messages
     RealMeshKeys keys;
+    RealMeshChannels channels;
+    std::vector<int> inboxChannel;   // channel slot of each inbox entry (0 = none)
     std::vector<std::pair<String, RealMeshRouter::KeyEvent>> keyEvents;
     bool online = true;
 };
@@ -297,6 +300,7 @@ struct Sim {
                     text = whole.text;
                 }
                 raw->inbox.push_back({p.source.getFullAddress(), text, p.destination.nodeId.isEmpty()});
+                raw->inboxChannel.push_back(p.channelSlot);
             },
             nullptr);
         n->router->setDeliveryCallback([raw](uint32_t id, const NodeAddress&, DeliveryState s) {
@@ -309,6 +313,7 @@ struct Sim {
         });
         n->keys.begin();
         n->router->setKeys(&n->keys);
+        n->router->setChannels(&n->channels);
         n->router->setKeyCallback([raw](const NodeAddress& peer, RealMeshRouter::KeyEvent e) {
             raw->keyEvents.push_back({peer.getFullAddress(), e});
         });
@@ -1166,6 +1171,55 @@ static void testRegions() {
     CHECK(duty.budgetMs() == 900000);
 }
 
+
+static void testPrivateChannels() {
+    // A and C share "porodica"; B relays without reading; D has another key
+    Sim sim;
+    int a = sim.add("ana", "beograd", 1), b = sim.add("bora", "beograd", 2),
+        c = sim.add("ceca", "zemun", 3), d = sim.add("dule", "zemun", 4);
+    sim.link(a, b); sim.link(b, c); sim.link(b, d);
+    uint8_t key[16], other[16];
+    for (int i = 0; i < 16; i++) { key[i] = (uint8_t)(i * 7 + 1); other[i] = (uint8_t)(i * 5 + 3); }
+    CHECK(sim[a].channels.add("porodica", key));
+    CHECK(sim[c].channels.add("porodica", key));
+    CHECK(sim[d].channels.add("porodica", other));
+    CHECK(!sim[a].channels.add("Porodica!", key));       // name rules
+
+    uint32_t id = sim[a].router->sendChannelMessage("porodica", "vecera u 8");
+    CHECK(id != 0);
+    sim.run(20000);
+    const MessagePacket* sent = nullptr;
+    for (const auto& p : sim[a].transmitted) if (p.header.messageType == MSG_DATA) { sent = &p; break; }
+    CHECK(sent && (sent->header.routingFlags & ROUTE_CHANNEL));
+    // The radio never carries the text
+    CHECK(sent && memmem(sent->payload, sent->header.payloadLength, "vecera", 6) == nullptr);
+    CHECK(sim[c].inbox.size() == 1 && sim[c].inbox[0].text == "vecera u 8" && sim[c].inboxChannel[0] == 1);
+    CHECK(sim[b].inbox.empty());     // relayed, not read
+    CHECK(sim[d].inbox.empty());     // same name, other key
+    CHECK(sim.countTx(b, MSG_DATA) >= 1);
+
+    // A long message in parts, still only for the channel
+    String longText;
+    for (int i = 0; i < 30; i++) longText += "deset slova";
+    CHECK(sim[a].router->sendChannelMessage("porodica", longText) != 0);
+    sim.run(60000);
+    CHECK(sim[c].inbox.size() == 2 && sim[c].inbox[1].text == longText);
+    CHECK(sim[d].inbox.empty());
+
+    CHECK(sim[a].router->sendChannelMessage("nepoznat", "x") == 0);
+
+    // Keys as text and storage
+    String text = RealMeshChannels::keyToText(key);
+    uint8_t back[16];
+    CHECK(text.length() == 22 && RealMeshChannels::keyFromText(text, back) && memcmp(back, key, 16) == 0);
+    CHECK(!RealMeshChannels::keyFromText("kratko", back));
+    RealMeshChannels copy;
+    std::vector<uint8_t> blob = sim[a].channels.save();
+    copy.load(blob.data(), blob.size());
+    CHECK(copy.count() == 1 && copy.at(0).name == "porodica" && memcmp(copy.at(0).key, key, 16) == 0);
+    CHECK(copy.remove("porodica") && copy.count() == 0);
+}
+
 int main() {
     testRoundTrip();
     testRejectsOversizedPayloadLength();
@@ -1184,6 +1238,7 @@ int main() {
     testDirectMessageDeliveredAndRouteLearned();
     testRelayedStatusReportedOnce();
     testRegions();
+    testPrivateChannels();
     testOnlyChosenNeighbourRelaysDirectPackets();
     testRetriesThenFailure();
     testLostAckRetriedAndShownOnce();

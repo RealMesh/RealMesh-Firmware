@@ -20,6 +20,7 @@ struct ReceivedMessage {
     bool isPublic;         // sent to "svet" (everyone)
     bool isEmergency;
     bool isEncrypted;      // only this node could read it
+    String channel;        // private channel name, empty for svet and direct
     uint8_t hops;          // 1 = heard straight from the sender
     int16_t rssi;
     float snr;
@@ -69,7 +70,7 @@ public:
     size_t waitingForRouteCount() const { return router ? router->getWaitingForRouteCount() : 0; }
     
     // Messaging interface. Each returns the message ID (0 = refused).
-    // "svet" or "@" as target sends to everyone.
+    // "svet" or "@" as target sends to everyone, "#name" to a private channel.
     uint32_t sendMessage(const String& targetAddress, const String& message);
     uint32_t sendPublicMessage(const String& message);
     uint32_t sendEmergencyMessage(const String& message, uint8_t repeats = 0);
@@ -91,6 +92,12 @@ public:
     bool forgetKey(const String& address);
     bool requestKey(const String& address);
     size_t knownKeyCount() const { return keys.peerCount(); }
+
+    // Private channels (RealMeshChannels.h), kept across restarts
+    const RealMeshChannels& channelList() const { return channels; }
+    // key = nullptr makes a new random key. False: bad name, or no room.
+    bool addChannel(const String& name, const uint8_t* key = nullptr);
+    bool removeChannel(const String& name);
     typedef std::function<void(const String& peer, const String& event)> OnKeyEvent;
     void setOnKeyEvent(OnKeyEvent callback) { keyEventCallback = callback; }
     // Why the last send was refused (empty if it wasn't)
@@ -132,6 +139,9 @@ private:
     RealMeshRouter* router;
     RealMeshReassembler reassembler;   // parts of long messages being received
     RealMeshKeys keys;
+    RealMeshChannels channels;
+    void loadChannels();
+    void saveChannels();
     OnKeyEvent keyEventCallback;
     void loadKeys();
     void savePeerKeys();

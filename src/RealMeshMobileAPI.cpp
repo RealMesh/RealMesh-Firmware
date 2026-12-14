@@ -373,6 +373,8 @@ String RealMeshAPI::processJsonCommand(const String& jsonStr) {
         return forgetPhonesCommand();
     } else if (command == "security") {
         return securityCommand(doc);
+    } else if (command == "channels" || command == "addChannel" || command == "removeChannel") {
+        return channelsCommand(command, doc);
     } else if (command == "otaAbort") {
         RealMeshOta::instance().abort("Cancelled from the app");
         return otaStatus();
@@ -483,12 +485,13 @@ String RealMeshAPI::sendMessage(const String& address, const String& message) {
     // The message is queued, not delivered yet. For direct messages a
     // "delivery" notification with this id follows.
     bool isPublic = address == "svet" || address == "@";
+    bool isChannel = address.startsWith("#");
     JsonDocument doc;
     doc["id"] = id;
     doc["to"] = isPublic ? "svet" : address;
-    doc["channel"] = isPublic ? "svet" : "direct";
+    doc["channel"] = isPublic ? "svet" : isChannel ? address : "direct";
     doc["status"] = "queued";
-    if (!isPublic && RealMeshSettings::instance().encryptDirect()) {
+    if (!isPublic && !isChannel && RealMeshSettings::instance().encryptDirect()) {
         doc["encrypted"] = true;
         // No key yet: the node asks for it first, so delivery takes longer
         if (!meshNode->hasKeyFor(address)) doc["waitingForKey"] = true;
@@ -769,7 +772,8 @@ void RealMeshAPI::notifyMessageReceived(const ReceivedMessage& message) {
     doc["id"] = message.id;
     doc["from"] = message.from;
     doc["message"] = message.text;
-    doc["channel"] = message.isPublic ? "svet" : "direct";
+    // "svet", "direct" or "#name" for a private channel
+    doc["channel"] = !message.channel.isEmpty() ? "#" + message.channel : message.isPublic ? "svet" : "direct";
     if (message.isEmergency) doc["emergency"] = true;
     if (message.isEncrypted) doc["encrypted"] = true;
     doc["hops"] = message.hops;
@@ -1238,6 +1242,52 @@ String RealMeshAPI::rangeTestCommand(const JsonDocument& doc) {
     out["target"] = target;
     out["count"] = rangeTest.count();
     out["interval"] = rangeTest.intervalMs() / 1000;
+    String result;
+    serializeJson(out, result);
+    return createResponse(true, result);
+}
+
+String RealMeshAPI::channelsCommand(const String& command, const JsonDocument& doc) {
+    // {"command":"channels"}: the list with keys (the phone is paired)
+    // {"command":"addChannel","name":"porodica","key":"<22 chars>"} joins;
+    //   without "key" a new channel with a random key is made
+    // {"command":"removeChannel","name":"porodica"}
+    if (!meshNode) {
+        return createResponse(false, "", "Node not initialized");
+    }
+    String name = doc["name"].is<const char*>() ? String(doc["name"].as<const char*>()) : String("");
+    if (name.startsWith("#")) name = name.substring(1);
+    if (command == "addChannel") {
+        if (!RealMeshChannels::isValidName(name)) {
+            return createResponse(false, "", "Channel name: 2-16 lowercase letters, digits, _ or -");
+        }
+        uint8_t key[RealMeshChannels::KEY_SIZE];
+        bool haveKey = false;
+        if (doc["key"].is<const char*>()) {
+            if (!RealMeshChannels::keyFromText(doc["key"].as<const char*>(), key)) {
+                return createResponse(false, "", "Channel key must be 22 characters (base64)");
+            }
+            haveKey = true;
+        }
+        if (!meshNode->addChannel(name, haveKey ? key : nullptr)) {
+            return createResponse(false, "", "No room for more channels (max " +
+                                  String(RealMeshChannels::MAX_CHANNELS) + ")");
+        }
+    } else if (command == "removeChannel") {
+        if (!meshNode->removeChannel(name)) {
+            return createResponse(false, "", "Unknown channel: " + name);
+        }
+    }
+    JsonDocument out;
+    JsonArray list = out["channels"].to<JsonArray>();
+    const RealMeshChannels& channels = meshNode->channelList();
+    for (size_t i = 0; i < channels.count(); i++) {
+        JsonObject c = list.add<JsonObject>();
+        c["name"] = channels.at(i).name;
+        c["key"] = RealMeshChannels::keyToText(channels.at(i).key);
+    }
+    out["max"] = RealMeshChannels::MAX_CHANNELS;
+    out["maxLength"] = meshNode->maxMessageLength("#x");
     String result;
     serializeJson(out, result);
     return createResponse(true, result);

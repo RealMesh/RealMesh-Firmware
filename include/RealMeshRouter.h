@@ -3,6 +3,7 @@
 
 #include "RealMeshTypes.h"
 #include "RealMeshKeys.h"
+#include "RealMeshChannels.h"
 #include "RealMeshPacket.h"
 #include "RealMeshSeenCache.h"
 #include "RealMeshTxQueue.h"
@@ -83,6 +84,10 @@ public:
     // we don't have its key yet the message waits while we ask for it.
     uint32_t sendDirectMessage(const NodeAddress& destination, const String& message, bool encrypted = false);
     uint32_t sendPublicMessage(const String& message);
+    // Private channel (RealMeshChannels.h): goes to the whole network, only
+    // nodes with the channel's key can read it. 0 if the channel is unknown.
+    uint32_t sendChannelMessage(const String& channel, const String& message);
+    void setChannels(RealMeshChannels* store) { channels = store; }
     // An emergency broadcast can be sent again `repeats` times, every
     // RM_SOS_REPEAT_INTERVAL_MS, as new copies of the same message: nodes
     // that missed it get another chance, receivers still show it once.
@@ -229,6 +234,7 @@ private:
     bool sealPacket(MessagePacket& packet) const;
 
     RealMeshKeys* keys = nullptr;
+    RealMeshChannels* channels = nullptr;
     OnKeyEvent keyCallback;
     struct KeyWait {
         NodeAddress peer;
@@ -255,6 +261,7 @@ private:
     void releaseKeyWait(const NodeAddress& peer, bool send);
     void reportDelivery(uint32_t messageId, const NodeAddress& destination, DeliveryState state);
     void noteOwnEcho(const MessagePacket& packet);
+    void handleChannelData(const MessagePacket& packet, int16_t rssi, float snr);
     std::vector<PendingRepeat> pendingRepeats;
     uint8_t spreadingFactor = RM_SPREADING_FACTOR;
     NetworkStats stats;
