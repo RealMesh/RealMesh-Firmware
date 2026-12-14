@@ -18,6 +18,8 @@
 #include "RealMeshTxQueue.h"
 #include <vector>
 #include <memory>
+#include <map>
+#include <algorithm>
 #include <set>
 
 uint32_t fakeMillis = 1000;
@@ -266,6 +268,7 @@ struct SimNode {
     RealMeshChannels channels;
     std::vector<int> inboxChannel;   // channel slot of each inbox entry (0 = none)
     std::vector<bool> inboxEncrypted;
+    std::vector<uint32_t> inboxIds;
     std::vector<std::pair<String, RealMeshRouter::KeyEvent>> keyEvents;
     bool online = true;
 };
@@ -277,6 +280,38 @@ struct Sim {
     uint32_t rngState = 7;
     bool channelBusy = false;
 
+    // Realistic air (off by default, so the older tests stay simple): a
+    // packet takes its LoRa airtime to send, a node can't hear while it
+    // sends, two packets overlapping at a receiver are both lost, a node
+    // that hears someone sending finds the channel busy (like CAD), and a
+    // link can lose a share of the packets.
+    bool airtimeModel = false;
+    uint8_t spreadingFactor = RM_SPREADING_FACTOR;
+    std::map<std::pair<int, int>, uint32_t> lossPerMille;   // (tx, rx) -> 0..1000
+    uint32_t lossRng = 12345;
+    struct Transmission { int tx; std::vector<uint8_t> bytes; uint32_t start, end; bool done; };
+    std::vector<Transmission> history;
+    size_t collisions = 0, lost = 0;
+
+    bool transmitting(int node, uint32_t from, uint32_t to) const {
+        for (auto& t : history) {
+            if (t.tx == node && t.start < to && from < t.end) return true;
+        }
+        return false;
+    }
+    bool hearsSomeone(int node, uint32_t now) const {
+        for (auto& t : history) {
+            if (t.tx != node && t.start <= now && now < t.end && hears(node, t.tx)) return true;
+        }
+        return false;
+    }
+    bool rollLoss(int tx, int rx) {
+        auto it = lossPerMille.find({tx, rx});
+        if (it == lossPerMille.end() || it->second == 0) return false;
+        lossRng = lossRng * 1103515245u + 12345u;
+        return ((lossRng >> 16) % 1000) < it->second;
+    }
+
     int add(const char* id, const char* sub, uint8_t seed) {
         auto n = std::unique_ptr<SimNode>(new SimNode());
         n->address = makeNode(id, sub, seed);
@@ -286,6 +321,19 @@ struct Sim {
         n->router->setCallbacks(
             [this, index, raw](const MessagePacket& p) {
                 if (channelBusy) return false;
+                if (airtimeModel) {
+                    uint32_t now = fakeMillis;
+                    if (transmitting(index, now, now + 1) || hearsSomeone(index, now)) {
+                        if (getenv("RM_DEBUG_AIR")) printf("    busy %u node %d type=%d\n", (unsigned)now, index, p.header.messageType);
+                        return false;
+                    }
+                    std::vector<uint8_t> bytes = RealMeshPacket::serialize(p);
+                    uint32_t airtime = loraAirtimeMs(bytes.size(), spreadingFactor);
+                    history.push_back({index, bytes, now, now + airtime, false});
+                    if (getenv("RM_DEBUG_AIR")) printf("    air %u-%u node %d type=%d hop=%d\n", (unsigned)now, (unsigned)(now + airtime), index, p.header.messageType, p.header.hopCount);
+                    raw->transmitted.push_back(p);
+                    return true;
+                }
                 raw->transmitted.push_back(p);
                 air.push_back({index, RealMeshPacket::serialize(p)});
                 return true;
@@ -305,6 +353,7 @@ struct Sim {
                 raw->inbox.push_back({p.source.getFullAddress(), text, p.destination.nodeId.isEmpty()});
                 raw->inboxChannel.push_back(p.channelSlot);
                 raw->inboxEncrypted.push_back((p.header.routingFlags & ROUTE_ENCRYPTED) != 0);
+                raw->inboxIds.push_back(p.header.messageId);
             },
             nullptr);
         n->router->setDeliveryCallback([raw](uint32_t id, const NodeAddress&, DeliveryState s) {
@@ -313,8 +362,11 @@ struct Sim {
         });
         n->router->setRandomSource([this](uint32_t upper) {
             rngState = rngState * 1664525u + 1013904223u;
-            return (rngState >> 8) % upper;
+            return upper ? (rngState >> 8) % upper : 0;
         });
+        // The simple air delivers instantly; fast LoRa timings (SF7) keep
+        // relay slots and waits short there, as the older tests expect
+        n->router->setSpreadingFactor(airtimeModel ? spreadingFactor : 7);
         n->keys.begin();
         n->router->setKeys(&n->keys);
         n->router->setChannels(&n->channels);
@@ -327,28 +379,68 @@ struct Sim {
     }
 
     void link(int a, int b) { links.insert({a, b}); links.insert({b, a}); }
+    void lossy(int a, int b, uint32_t perMille) { lossPerMille[{a, b}] = perMille; lossPerMille[{b, a}] = perMille; }
     bool hears(int rx, int tx) const { return links.count({tx, rx}) > 0; }
     SimNode& operator[](int i) { return *nodes[i]; }
+
+    void deliver(int rx, int tx, const std::vector<uint8_t>& bytes) {
+        MessagePacket p;
+        if (!RealMeshPacket::deserialize(bytes, p)) {
+            printf("FAIL node %d could not decode a packet from node %d\n", rx, tx);
+            failures++;
+            return;
+        }
+        nodes[rx]->router->processIncomingPacket(p, -100, -5.0f);
+    }
+
+    // Packets whose airtime is over reach the nodes that could hear them
+    void finishTransmissions(uint32_t now) {
+        for (size_t i = 0; i < history.size(); i++) {
+            Transmission& t = history[i];
+            if (t.done || t.end > now) continue;
+            t.done = true;
+            for (size_t rx = 0; rx < nodes.size(); rx++) {
+                int r = (int)rx;
+                if (r == t.tx || !nodes[rx]->online || !hears(r, t.tx)) continue;
+                if (transmitting(r, t.start, t.end)) { lost++; continue; }   // half duplex
+                bool collided = false;
+                for (auto& other : history) {
+                    if (&other == &t || other.tx == r || !hears(r, other.tx)) continue;
+                    if (other.start < t.end && t.start < other.end) { collided = true; break; }
+                }
+                if (collided) { collisions++; continue; }
+                if (rollLoss(t.tx, r)) { lost++; continue; }
+                deliver(r, t.tx, t.bytes);
+            }
+        }
+        // Forget transmissions long over (nothing can overlap them any more)
+        history.erase(std::remove_if(history.begin(), history.end(), [now](const Transmission& t) {
+            return t.done && now - t.end > 60000;
+        }), history.end());
+    }
 
     // Advance time in 50 ms steps, running every node and the air between them
     void run(uint32_t ms) {
         for (uint32_t t = 0; t < ms; t += 50) {
             fakeMillis += 50;
             for (size_t i = 0; i < nodes.size(); i++) {
-                if (nodes[i]->online) nodes[i]->router->loop();
+                if (!nodes[i]->online) continue;
+                // The radio's transmit() blocks: a node does nothing else
+                // while its own packet is on air
+                if (airtimeModel && transmitting((int)i, fakeMillis, fakeMillis + 1)) continue;
+                nodes[i]->router->loop();
+            }
+            if (airtimeModel) {
+                finishTransmissions(fakeMillis);
+                continue;
             }
             auto onAir = air;
             air.clear();
             for (auto& tx : onAir) {
                 for (size_t rx = 0; rx < nodes.size(); rx++) {
                     if ((int)rx == tx.first || !nodes[rx]->online || !hears((int)rx, tx.first)) continue;
-                    MessagePacket p;
-                    if (!RealMeshPacket::deserialize(tx.second, p)) {
-                        printf("FAIL node %d could not decode a packet from node %d\n", (int)rx, tx.first);
-                        failures++;
-                        continue;
-                    }
-                    nodes[rx]->router->processIncomingPacket(p, -100, -5.0f);
+                    if (rollLoss(tx.first, (int)rx)) { lost++; continue; }
+                    deliver((int)rx, tx.first, tx.second);
                 }
             }
         }
@@ -357,6 +449,11 @@ struct Sim {
     size_t countTx(int node, MessageType type) {
         size_t n = 0;
         for (auto& p : nodes[node]->transmitted) if (p.header.messageType == type) n++;
+        return n;
+    }
+    size_t totalTx(MessageType type) {
+        size_t n = 0;
+        for (size_t i = 0; i < nodes.size(); i++) n += countTx((int)i, type);
         return n;
     }
 };
@@ -524,6 +621,7 @@ static void testDutyCycleHoldsQueue() {
     Sim sim;
     int a = sim.add("ana", "beograd", 1), b = sim.add("bora", "beograd", 2);
     sim.link(a, b);
+    sim[a].router->setSpreadingFactor(12);   // slowest setting: long airtime per packet
     // Fill most of A's hourly budget with long public messages
     String longText(std::string(150, 'x'));
     int accepted = 0;
@@ -1383,7 +1481,15 @@ static void testTelemetry() {
     CHECK(sim[c].router->getHeardTelemetry().size() == 1);
 }
 
+#include "test_stress.h"
+
 int main() {
+    // RM_STRESS_ONLY=1 runs just the mesh scenarios on realistic air
+    if (getenv("RM_STRESS_ONLY")) {
+        runStressTests();
+        printf("%d checks, %d failures\n", checks, failures);
+        return failures == 0 ? 0 : 1;
+    }
     testRoundTrip();
     testRejectsOversizedPayloadLength();
     testCompactWireFormat();
@@ -1430,6 +1536,7 @@ int main() {
     testStoreAndForward();
     testMqttTopics();
     testTelemetry();
+    runStressTests();
 
     printf("%d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;

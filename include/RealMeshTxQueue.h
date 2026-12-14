@@ -25,6 +25,7 @@ struct TxEntry {
     uint8_t sendAttempts;      // radio refused (channel busy, error)
     bool isRelay;              // we are passing someone else's packet on
     bool cancelOnDuplicate;    // drop it if someone else relays first
+    uint8_t hopResends = 0;    // >0: sent again because the next hop stayed silent
 };
 
 class RealMeshTxQueue {
@@ -84,6 +85,17 @@ public:
 
     void removeAt(int index) {
         entries.erase(entries.begin() + index);
+    }
+
+    // The next hop passed the packet on after all: drop our queued resend
+    bool cancelHopResend(uint32_t key) {
+        for (size_t i = 0; i < entries.size(); i++) {
+            if (entries[i].key == key && entries[i].hopResends > 0) {
+                entries.erase(entries.begin() + i);
+                return true;
+            }
+        }
+        return false;
     }
 
     // A neighbour already relayed this packet: drop our own pending relay

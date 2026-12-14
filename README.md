@@ -24,7 +24,11 @@ ESP32-S3 firmware for RealMesh mesh networking nodes with LoRa radio and e-ink d
 
 ### 🌐 Mesh Routing
 - Public messages ("svet") are flooded with a hop limit; a relay is cancelled
-  when a neighbour already passed the same message on
+  when a neighbour already passed the same message on. Relays wait in slots one
+  packet airtime long, so two relays that can't hear each other rarely collide
+- A packet sent along a route is sent again at once (up to twice) when the
+  next node isn't heard passing it on, so one lost hop doesn't cost the whole
+  end-to-end retry
 - Routes are learned from ordinary traffic; a personal message with a known
   route is relayed only by the next hop, otherwise it is flooded
 - Personal messages are acknowledged and retried; the app is told whether each
@@ -496,6 +500,13 @@ routers (relaying, relay cancelling, route learning, ACKs, retries, hop limits):
 ```bash
 ./host-tests/run.sh
 ```
+
+The last part runs meshes on realistic air: every packet takes its LoRa
+airtime, nodes can't hear while they send, overlapping packets collide, CAD
+finds the channel busy, and links can lose a share of packets. Scenarios: a
+4-hop chain with 30% loss per link, a 4x4 grid broadcast, a node flooding past
+its duty-cycle budget, random 12-node meshes with 10% loss, and 40 000 fuzzed
+packets. `RM_STRESS_ONLY=1 ./host-tests/run.sh` runs just these.
 
 It needs only `g++` (or set `CXX`). Arduino and ArduinoJson are replaced by
 small stubs in `host-tests/stubs/`.

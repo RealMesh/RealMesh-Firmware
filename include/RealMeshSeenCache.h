@@ -44,6 +44,19 @@ public:
         return false;
     }
 
+    // Seen already? (does not record it)
+    bool contains(const uint8_t* uuid, size_t uuidLen, uint32_t messageId, uint32_t nowMs) const {
+        uint32_t key = makeKey(uuid, uuidLen);
+        for (size_t i = 0; i < CAPACITY; i++) {
+            const Entry& e = entries[i];
+            if (e.used && e.sourceKey == key && e.messageId == messageId &&
+                (uint32_t)(nowMs - e.seenAt) <= maxAgeMs) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     void clear() {
         memset(entries, 0, sizeof(entries));
         next = 0;

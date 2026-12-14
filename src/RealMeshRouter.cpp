@@ -50,6 +50,7 @@ void RealMeshRouter::loop() {
     uint32_t now = millis();
 
     processDeliveries(now);
+    processHopWatches(now);
     processRepeats(now);
     processTraces(now);
     processKeyWaits(now);
@@ -73,6 +74,9 @@ bool RealMeshRouter::processIncomingPacket(const MessagePacket& packet, int16_t 
         return false;
     }
 
+    // Did the next hop pass on what we sent it?
+    noteHopProgress(packet);
+
     // Our own packet, relayed back to us by a neighbour
     if (isOwnPacket(packet)) {
         noteOwnEcho(packet);
@@ -87,6 +91,13 @@ bool RealMeshRouter::processIncomingPacket(const MessagePacket& packet, int16_t 
         stats.messagesDropped++;
         if (txQueue.cancelRelay(key)) {
             stats.relaysCancelled++;
+        }
+        // The previous hop sent our message again: it didn't hear our ACK.
+        // (Only for a message we did take: one we couldn't read stays unanswered.)
+        if (packet.header.messageType == MSG_DATA && (packet.header.routingFlags & ROUTE_DIRECT) &&
+            packet.header.nextHop == shortId(ownAddress) && !isBroadcast(packet) && isPacketForUs(packet) &&
+            deliveredMessages.contains(packet.source.uuid.bytes, RM_UUID_LENGTH, packet.header.messageId, millis())) {
+            sendAck(packet);
         }
         return false;
     }
@@ -331,7 +342,7 @@ void RealMeshRouter::processKeyWaits(uint32_t now) {
         }
         if (wait.requests < RM_KEY_REQUESTS) {
             wait.requests++;
-            wait.deadline = now + RM_KEY_WAIT_MS;
+            wait.deadline = now + std::max<uint32_t>(RM_KEY_WAIT_MS, floodRoundTripMs());
             sendKeyPacket(wait.peer, MSG_KEY_REQUEST, true);
             i++;
             continue;
@@ -431,6 +442,20 @@ void RealMeshRouter::handleAckMessage(const MessagePacket& packet) {
     }
 }
 
+// How long a small question flooded a few hops out, and its answer coming
+// back along the route, can take at the current spreading factor
+uint32_t RealMeshRouter::floodRoundTripMs() const {
+    uint32_t airtime = loraAirtimeMs(RM_FLOOD_ROUND_TRIP_BYTES, spreadingFactor);
+    uint32_t slot = airtime + RM_RELAY_SLOT_GUARD_MS;
+    uint32_t out = RM_RELAY_DELAY_MIN_MS + slot * (RM_RELAY_SNR_SLOTS + RM_RELAY_RANDOM_SLOTS) / 2 + airtime;
+    uint32_t back = RM_RELAY_JITTER_MS + airtime;
+    return RM_FLOOD_ROUND_TRIP_HOPS * (out + back);
+}
+
+uint32_t RealMeshRouter::relaySlotMs(const MessagePacket& packet) const {
+    return loraAirtimeMs(RealMeshPacket::serializedSize(packet), spreadingFactor) + RM_RELAY_SLOT_GUARD_MS;
+}
+
 bool RealMeshRouter::queueRelay(const MessagePacket& packet, int16_t rssi, float snr) {
     // Hop limit and loops
     if (packet.header.hopCount + 1 >= packet.header.maxHops) return false;  // maxHops = farthest distance in hops
@@ -476,18 +501,21 @@ bool RealMeshRouter::queueRelay(const MessagePacket& packet, int16_t rssi, float
         // We are the chosen relay: no competition, just a little jitter
         delay = randomBelow(RM_RELAY_JITTER_MS);
     } else {
-        // Flood: nodes that heard the sender weakly (probably farther away,
-        // so they extend coverage the most) go first; the others usually hear
-        // that relay and cancel theirs.
+        // Flood: slotted contention (see RM_RELAY_RANDOM_SLOTS). Nodes that
+        // heard the sender weakly (probably farther away, so they extend
+        // coverage the most) go first; the others usually hear that relay
+        // and cancel theirs.
+        uint32_t slot = relaySlotMs(forward);
         float clamped = std::max(-20.0f, std::min(10.0f, snr));
-        uint32_t snrDelay = (uint32_t)((clamped + 20.0f) / 30.0f * RM_RELAY_DELAY_SPREAD_MS);
-        delay = RM_RELAY_DELAY_MIN_MS + snrDelay + randomBelow(RM_RELAY_JITTER_MS);
+        uint32_t snrSlots = (uint32_t)((clamped + 20.0f) / 30.0f * RM_RELAY_SNR_SLOTS + 0.5f);
+        uint32_t slotIndex = snrSlots + randomBelow(RM_RELAY_RANDOM_SLOTS);
         // Public messages: a nearby backbone node goes first; we usually hear
         // it and drop our copy
         if (!isBackbone() && isBroadcast(packet) && backboneNearby() &&
             packet.header.priority != PRIORITY_EMERGENCY) {
-            delay += RM_CLIENT_PUBLIC_DELAY_MS;
+            slotIndex += RM_CLIENT_PUBLIC_DELAY_SLOTS;
         }
+        delay = RM_RELAY_DELAY_MIN_MS + slotIndex * slot + randomBelow(RM_RELAY_SLOT_JITTER_MS);
     }
 
     enqueue(forward, now + delay, true, arrivedFlood);
@@ -631,11 +659,11 @@ uint32_t RealMeshRouter::sendDirectMessage(const NodeAddress& destination, const
             return id;
         }
         if (forRoute) {
-            keyWaits.push_back({target, packets, millis() + RM_ROUTE_WAIT_MS, 1, true});
+            keyWaits.push_back({target, packets, millis() + std::max<uint32_t>(RM_ROUTE_WAIT_MS, floodRoundTripMs()), 1, true});
             sendRouteRequest(target);
             Serial.printf("[ROUTER] Asking the way to %s first\n", destination.getFullAddress().c_str());
         } else {
-            keyWaits.push_back({destination, packets, millis() + RM_KEY_WAIT_MS, 1, false});
+            keyWaits.push_back({destination, packets, millis() + std::max<uint32_t>(RM_KEY_WAIT_MS, floodRoundTripMs()), 1, false});
             sendKeyPacket(destination, MSG_KEY_REQUEST);
             Serial.printf("[ROUTER] Asking %s for its key first\n", destination.getFullAddress().c_str());
         }
@@ -1026,7 +1054,8 @@ bool RealMeshRouter::prepareRouting(MessagePacket& packet) {
     return false;
 }
 
-void RealMeshRouter::enqueue(const MessagePacket& packet, uint32_t notBefore, bool isRelay, bool cancelOnDuplicate) {
+void RealMeshRouter::enqueue(const MessagePacket& packet, uint32_t notBefore, bool isRelay, bool cancelOnDuplicate,
+                             uint8_t hopResends) {
     TxEntry entry;
     entry.packet = packet;
     entry.key = packetKey(packet);
@@ -1035,6 +1064,7 @@ void RealMeshRouter::enqueue(const MessagePacket& packet, uint32_t notBefore, bo
     entry.sendAttempts = 0;
     entry.isRelay = isRelay;
     entry.cancelOnDuplicate = cancelOnDuplicate;
+    entry.hopResends = hopResends;
 
     if (!txQueue.push(entry)) {
         stats.messagesDropped++;
@@ -1086,6 +1116,11 @@ void RealMeshRouter::pumpTxQueue(uint32_t now) {
 }
 
 void RealMeshRouter::onTransmitted(const TxEntry& entry, uint32_t now) {
+    watchHop(entry, now);
+    if (entry.hopResends > 0) {
+        stats.hopResends++;
+        return;
+    }
     if (entry.isRelay) {
         stats.messagesForwarded++;
         return;
@@ -1110,13 +1145,28 @@ uint32_t RealMeshRouter::ackTimeoutFor(const MessagePacket& packet) {
         uint32_t hops = route ? route->hopCount : 1;
         return RM_ACK_TIMEOUT_DIRECT + 2 * hops * (airtime + RM_RELAY_JITTER_MS);
     }
-    return RM_ACK_TIMEOUT_FLOOD + 4 * airtime;
+    // A flood waits in relay slots at every hop (half the slot window on
+    // average); allow for a few hops of that on top
+    uint32_t slotWait = relaySlotMs(packet) * (RM_RELAY_SNR_SLOTS + RM_RELAY_RANDOM_SLOTS) / 2;
+    return RM_ACK_TIMEOUT_FLOOD + 4 * airtime + 3 * slotWait;
 }
 
 void RealMeshRouter::processDeliveries(uint32_t now) {
     for (size_t i = 0; i < pendingDeliveries.size();) {
         PendingDelivery& pending = pendingDeliveries[i];
-        if (pending.awaitingTransmit || (int32_t)(now - pending.ackDeadline) < 0) {
+        if (pending.awaitingTransmit) {
+            if (txQueue.contains(packetKey(pending.packet))) {
+                i++;
+                continue;
+            }
+            // It left the queue without going on air (channel busy too long,
+            // queue full, too old): count it as a try that got no ACK, so the
+            // message still gets its retries and a final state
+            pending.awaitingTransmit = false;
+            pending.ackDeadline = now;
+            stats.unsentTries++;
+        }
+        if ((int32_t)(now - pending.ackDeadline) < 0) {
             i++;
             continue;
         }
@@ -1154,6 +1204,77 @@ void RealMeshRouter::processDeliveries(uint32_t now) {
         Serial.printf("[ROUTER] No ACK for %08x, retry %d in %u s\n",
                       pending.packet.header.messageId, pending.retries, delay / 1000);
         i++;
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Hop by hop: a lost hop is sent again at once
+// ----------------------------------------------------------------------------
+
+void RealMeshRouter::watchHop(const TxEntry& entry, uint32_t now) {
+    const MessagePacket& p = entry.packet;
+    if (!(p.header.routingFlags & ROUTE_DIRECT) || p.header.nextHop == 0 || isBroadcast(p)) return;
+    if (entry.hopResends >= RM_HOP_RESENDS) return;
+    // Is the next node the destination itself? Relayed packets carry the
+    // destination's name but not always its ID, so ask the route as well.
+    static const NodeUUID noId = {};
+    bool lastHop = !(p.destination.uuid == noId) && p.header.nextHop == shortId(p.destination);
+    if (!lastHop) {
+        RoutingEntry* route = findRoute(p.destination);
+        lastHop = route && route->hopCount <= 1 && route->nextHopId == p.header.nextHop;
+    }
+    // At the last hop only a data packet gets an answer (its ACK)
+    if (lastHop && p.header.messageType != MSG_DATA) return;
+    // The next node won't pass it on: the hop limit ends here
+    if (!lastHop && p.header.hopCount + 1 >= p.header.maxHops) return;
+
+    if (hopWatches.size() >= RM_HOP_WATCH_MAX) hopWatches.erase(hopWatches.begin());
+    uint32_t airtime = loraAirtimeMs(RealMeshPacket::serializedSize(p), spreadingFactor);
+    HopWatch watch;
+    watch.packet = p;
+    watch.key = entry.key;
+    watch.deadline = now + 2 * airtime + RM_RELAY_JITTER_MS + RM_HOP_LISTEN_MARGIN_MS;
+    watch.resends = entry.hopResends;
+    watch.isRelay = entry.isRelay;
+    hopWatches.push_back(watch);
+}
+
+void RealMeshRouter::noteHopProgress(const MessagePacket& packet) {
+    if (hopWatches.empty()) return;
+    uint32_t key = packetKey(packet);
+    uint32_t ackedId = 0;
+    bool isAck = packet.header.messageType == MSG_ACK && packet.header.payloadLength >= sizeof(uint32_t);
+    if (isAck) memcpy(&ackedId, packet.payload, sizeof(uint32_t));
+    for (size_t i = 0; i < hopWatches.size();) {
+        const HopWatch& w = hopWatches[i];
+        // The next node relayed it (a copy that went one hop further)...
+        bool passedOn = w.key == key && packet.header.hopCount > w.packet.header.hopCount;
+        // ...or the destination answered it
+        if (!passedOn && isAck && w.packet.header.messageType == MSG_DATA &&
+            ackedId == w.packet.header.messageId) {
+            passedOn = packet.source.uuid == w.packet.destination.uuid ||
+                       packet.source.getFullAddress() == w.packet.destination.getFullAddress();
+        }
+        if (passedOn) {
+            txQueue.cancelHopResend(w.key);
+            hopWatches.erase(hopWatches.begin() + i);
+        } else {
+            i++;
+        }
+    }
+}
+
+void RealMeshRouter::processHopWatches(uint32_t now) {
+    for (size_t i = 0; i < hopWatches.size();) {
+        if ((int32_t)(now - hopWatches[i].deadline) < 0) {
+            i++;
+            continue;
+        }
+        HopWatch w = hopWatches[i];
+        hopWatches.erase(hopWatches.begin() + i);
+        // Heard nothing: send the very same packet again (same key, so nodes
+        // that did get it ignore the copy); watched again once it is on air
+        enqueue(w.packet, now + randomBelow(RM_RELAY_JITTER_MS), w.isRelay, false, (uint8_t)(w.resends + 1));
     }
 }
 
@@ -1622,6 +1743,7 @@ void RealMeshRouter::printNetworkStats() {
                   s.messagesSent, s.messagesReceived, s.messagesForwarded, s.messagesDropped);
     Serial.printf("Relays skipped: %u, delivered: %u, failed: %u\n",
                   s.relaysCancelled, s.messagesDelivered, s.messagesFailed);
+    Serial.printf("Hop resends: %u, tries never sent: %u\n", s.hopResends, s.unsentTries);
     Serial.printf("Known nodes: %u, queue: %d, pending ACKs: %d\n",
                   s.routingTableSize, (int)txQueue.size(), (int)pendingDeliveries.size());
     Serial.printf("Airtime last hour: %u ms (%u%% of budget)\n", s.airtimeUsedMs, s.networkLoad);

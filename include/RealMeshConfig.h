@@ -101,12 +101,24 @@
 #define RM_DUTY_CYCLE_PERCENT      9
 #define RM_DUTY_CYCLE_WINDOW_MS    3600000
 
-// Relaying: wait a little before passing a packet on. Nodes that heard the
-// sender weakly (likely farther away) go first; if we hear a neighbour relay
-// the same packet while we wait, we skip ours.
+// Relaying a flood: everyone who heard a packet heard it end at the same
+// moment, so relays wait in slots one packet airtime long (plus a guard).
+// Two relays in different slots never overlap, even when they can't hear
+// each other. Nodes that heard the sender weakly (likely farther away) get
+// earlier slots; if we hear a neighbour relay the same packet while we
+// wait, we skip ours.
 #define RM_RELAY_DELAY_MIN_MS      200
-#define RM_RELAY_DELAY_SPREAD_MS   2500
-#define RM_RELAY_JITTER_MS         500
+#define RM_RELAY_SNR_SLOTS         2        // weak..strong signal moves us this many slots later
+#define RM_RELAY_RANDOM_SLOTS      4        // then a random slot out of this many
+#define RM_RELAY_SLOT_GUARD_MS     300      // added to the airtime of each slot
+#define RM_RELAY_SLOT_JITTER_MS    200      // random start inside a slot (< guard)
+#define RM_RELAY_JITTER_MS         500      // direct relays and ACKs: just a little jitter
+// Hop by hop: after sending a packet along a route, listen for the next node
+// passing it on (or, at the last hop, for its ACK); send it again if that
+// doesn't come. Fixes a lost hop at once instead of after an end-to-end retry.
+#define RM_HOP_RESENDS             2        // at most this many resends per hop
+#define RM_HOP_LISTEN_MARGIN_MS    2000     // on top of two airtimes and the relay jitter
+#define RM_HOP_WATCH_MAX           16
 #define RM_TX_BUSY_BACKOFF_MS      700      // channel busy: retry after this (x attempt)
 #define RM_TX_MAX_SEND_ATTEMPTS    5
 
@@ -123,12 +135,14 @@
 // with a small packet; the data then goes along one path. Backbone nodes
 // that know the way answer for the destination. No answer: the message
 // floods as before.
-#define RM_ROUTE_WAIT_MS           20000
+#define RM_ROUTE_WAIT_MS           20000    // at least; longer at slow settings (floodRoundTripMs)
+#define RM_FLOOD_ROUND_TRIP_HOPS   3        // route and key questions: allow this many hops each way
+#define RM_FLOOD_ROUND_TRIP_BYTES  48       // typical size of such a question
 #define RM_ROUTE_PROXY_FRESH_MS    900000   // a backbone answers for a node it heard within 15 min
 // A client node that heard a backbone node within this time leaves first
 // attempts of personal floods to the backbone; retries it relays as usual
 #define RM_BACKBONE_NEAR_MS        7200000  // 2 hours
-#define RM_CLIENT_PUBLIC_DELAY_MS  1500     // public messages: clients wait this much longer than backbones
+#define RM_CLIENT_PUBLIC_DELAY_SLOTS 2      // public messages: clients wait this many slots longer than backbones
 #define RM_SEGMENT_TIMEOUT_MS      180000   // receiver forgets an unfinished message after this
 
 // Queue Configuration

@@ -527,6 +527,8 @@ String RealMeshAPI::getNetworkStats() {
     doc["messagesForwarded"] = stats.messagesForwarded;
     doc["messagesDropped"] = stats.messagesDropped;
     doc["relaysCancelled"] = stats.relaysCancelled;
+    doc["hopResends"] = stats.hopResends;
+    doc["unsentTries"] = stats.unsentTries;
     doc["messagesDelivered"] = stats.messagesDelivered;
     doc["messagesFailed"] = stats.messagesFailed;
     doc["routingTableSize"] = stats.routingTableSize;

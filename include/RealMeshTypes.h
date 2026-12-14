@@ -172,6 +172,8 @@ struct NetworkStats {
     uint32_t messagesDropped;    // duplicates, expired and overflowing queue entries
     uint32_t relaysCancelled;    // relays skipped because a neighbour relayed first
     uint32_t relaysLeftToBackbone; // client: first attempts left to a nearby backbone node
+    uint32_t unsentTries;        // own messages that left the queue without going on air
+    uint32_t hopResends;         // packets sent again because the next hop stayed silent
     uint32_t routeRequests;      // routes we asked for
     uint32_t routeAnswers;       // route requests we answered (for ourselves or for others)
     uint32_t messagesDelivered;  // our direct messages confirmed by ACK

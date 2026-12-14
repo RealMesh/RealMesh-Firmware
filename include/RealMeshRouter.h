@@ -323,11 +323,27 @@ private:
     void handleAnnounce(const MessagePacket& packet);
     void handleAckMessage(const MessagePacket& packet);
     bool queueRelay(const MessagePacket& packet, int16_t rssi, float snr);
+    uint32_t relaySlotMs(const MessagePacket& packet) const;   // one flood relay slot: airtime + guard
+    uint32_t floodRoundTripMs() const;   // a flooded question out and its answer back
 
     // Outgoing
     uint32_t originate(MessagePacket& packet, bool trackDelivery);
     bool prepareRouting(MessagePacket& packet);
-    void enqueue(const MessagePacket& packet, uint32_t notBefore, bool isRelay, bool cancelOnDuplicate);
+    void enqueue(const MessagePacket& packet, uint32_t notBefore, bool isRelay, bool cancelOnDuplicate,
+                 uint8_t hopResends = 0);
+    // Hop by hop (RM_HOP_RESENDS): what we sent along a route and are
+    // listening for the next node to pass on
+    struct HopWatch {
+        MessagePacket packet;
+        uint32_t key;
+        uint32_t deadline;
+        uint8_t resends;           // resends already made
+        bool isRelay;
+    };
+    std::vector<HopWatch> hopWatches;
+    void watchHop(const TxEntry& entry, uint32_t now);
+    void noteHopProgress(const MessagePacket& packet);
+    void processHopWatches(uint32_t now);
     void sendAck(const MessagePacket& dataPacket);
     void pumpTxQueue(uint32_t now);
     void onTransmitted(const TxEntry& entry, uint32_t now);
