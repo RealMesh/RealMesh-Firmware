@@ -272,6 +272,8 @@ void setup() {
       doc["bat"] = battery.percent();
       doc["mv"] = battery.millivolts();
     }
+    NodeTelemetry own = RealMeshNode::ownTelemetry();
+    if (own.hasTemperature()) doc["temp"] = own.temperature();
     NetworkStats stats = meshNode->getNetworkStats();
     doc["nodes"] = meshNode->getKnownNodesCount();
     doc["duty"] = stats.networkLoad;

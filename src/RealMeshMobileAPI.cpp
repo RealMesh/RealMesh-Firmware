@@ -378,6 +378,13 @@ String RealMeshAPI::processJsonCommand(const String& jsonStr) {
         return channelsCommand(command, doc);
     } else if (command == "admins" || command == "addAdmin" || command == "removeAdmin" || command == "admin") {
         return adminCommand(command, doc);
+    } else if (command == "announce") {
+        // Send battery and (if shared) position to the nodes nearby now
+        if (!meshNode) return createResponse(false, "", "Node not initialized");
+        if (!meshNode->announceNow()) return createResponse(false, "", "Sent a few minutes ago; try again later");
+        return createResponse(true, "{\"announced\":true}");
+    } else if (command == "map") {
+        return getMap(doc["offset"] | 0);
     } else if (command == "mqtt" || command == "setMqtt") {
         return mqttCommand(command, doc);
     } else if (command == "otaAbort") {
@@ -462,6 +469,7 @@ String RealMeshAPI::getNodes(size_t offset) {
         n["lastHeard"] = (now - node.lastHeardMs) / 1000;   // seconds ago
         n["stationary"] = node.status == NODE_STATIONARY;
         n["backbone"] = node.status == NODE_STATIONARY;
+        addTelemetry(n, node.address, now);
     }
     
     doc["count"] = knownNodes.size();
@@ -1053,6 +1061,8 @@ String RealMeshAPI::getSettings() {
     doc["encryptDirect"] = settings.encryptDirect();
     doc["powerSave"] = settings.powerSave();
     doc["powerSaveActive"] = meshNode->powerSaveActive();
+    doc["sharePosition"] = settings.sharePosition();
+    doc["hasPosition"] = settings.hasPosition();
     doc["keyFingerprint"] = meshNode->keyFingerprint();
     doc["knownKeys"] = meshNode->knownKeyCount();
     String result;
@@ -1111,6 +1121,13 @@ String RealMeshAPI::applySettings(const JsonDocument& doc) {
     if (doc["powerSave"].is<bool>()) {
         settings.setPowerSave(doc["powerSave"].as<bool>());   // main loop applies it
     }
+    if (doc["sharePosition"].is<bool>()) {
+        bool share = doc["sharePosition"].as<bool>();
+        bool changed = share != settings.sharePosition();
+        settings.setSharePosition(share);
+        // Let the nodes nearby see it now rather than at the next announce
+        if (changed && share && settings.hasPosition()) meshNode->announceNow();
+    }
     if (!doc["blePin"].isNull()) {
         uint32_t pin = doc["blePin"].as<uint32_t>();
         if (!isValidBlePin(pin)) {
@@ -1130,6 +1147,7 @@ String RealMeshAPI::applySettings(const JsonDocument& doc) {
     out["encryptDirect"] = settings.encryptDirect();
     out["powerSave"] = settings.powerSave();
     out["powerSaveActive"] = meshNode->powerSaveActive();
+    out["sharePosition"] = settings.sharePosition();
     out["radioProfile"] = radioProfileName(settings.radioProfile());
     out["region"] = regionName(settings.region());
     out["rebootRequired"] = settings.radioProfile() != settings.activeRadioProfile() ||
@@ -1392,5 +1410,62 @@ String RealMeshAPI::mqttCommand(const String& command, const JsonDocument& doc) 
     }
     String result;
     serializeJson(out, result);
+    return createResponse(true, result);
+}
+
+void RealMeshAPI::addTelemetry(JsonObject n, const NodeAddress& address, uint32_t now) {
+    NodeTelemetry t;
+    uint32_t heardMs = 0;
+    if (!meshNode || !meshNode->getNodeTelemetry(address, t, heardMs)) return;
+    putTelemetry(n, t);
+    n["tAge"] = (now - heardMs) / 1000;   // seconds since the announce
+}
+
+void RealMeshAPI::putTelemetry(JsonObject n, const NodeTelemetry& t) {
+    if (t.hasBattery()) {
+        n["mv"] = t.millivolts;
+        n["bat"] = t.batteryPercent;
+    }
+    if (t.hasTemperature()) n["temp"] = t.temperature();
+    if (t.hasPosition()) {
+        n["lat"] = t.latitude();
+        n["lon"] = t.longitude();
+    }
+}
+
+String RealMeshAPI::getMap(size_t offset) {
+    // {"command":"map","offset":0}: this node, then every node whose announce
+    // carried battery, temperature or a position, a few per answer
+    if (!meshNode) {
+        return createResponse(false, "", "Node not initialized");
+    }
+    JsonDocument doc;
+    uint32_t now = millis();
+    auto heard = meshNode->getHeardTelemetry();
+    if (offset == 0) {
+        JsonObject self = doc["self"].to<JsonObject>();
+        self["address"] = meshNode->getOwnAddress().getFullAddress();
+        self["backbone"] = meshNode->isStationary();
+        putTelemetry(self, RealMeshNode::ownTelemetry());
+        RealMeshSettings& settings = RealMeshSettings::instance();
+        // The owner sees the stored position even when it is not shared
+        if (settings.hasPosition()) {
+            self["lat"] = settings.latitude();
+            self["lon"] = settings.longitude();
+        }
+        self["shared"] = settings.sharePosition();
+    }
+    JsonArray nodes = doc["nodes"].to<JsonArray>();
+    const size_t pageSize = 4;
+    for (size_t i = offset; i < heard.size() && i < offset + pageSize; i++) {
+        JsonObject n = nodes.add<JsonObject>();
+        n["address"] = heard[i].address.getFullAddress();
+        putTelemetry(n, heard[i].telemetry);
+        n["tAge"] = (now - heard[i].heardMs) / 1000;
+    }
+    doc["count"] = heard.size();
+    doc["offset"] = offset;
+    String result;
+    serializeJson(doc, result);
     return createResponse(true, result);
 }

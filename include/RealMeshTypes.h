@@ -5,6 +5,7 @@
 #include <vector>
 #include <map>
 #include "RealMeshConfig.h"
+#include "RealMeshTelemetry.h"
 
 // ============================================================================
 // Core Data Types
@@ -188,6 +189,7 @@ struct NetworkStats {
 struct HeartbeatData {
     NodeAddress sender;
     NodeStatus status;
+    NodeTelemetry telemetry;   // optional (RealMeshTelemetry.h)
 };
 
 #endif // REALMESH_TYPES_H

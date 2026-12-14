@@ -32,6 +32,7 @@ void RealMeshSettings::load() {
     lon_ = prefs.getDouble("lon", 0);
     encryptDirect_ = prefs.getBool("enc", true);
     powerSave_ = prefs.getBool("psave", true);
+    sharePosition_ = prefs.getBool("shpos", false);
     prefs.end();
     activeRadioProfile_ = radioProfile_;
     activeRegion_ = region_;
@@ -68,6 +69,15 @@ bool RealMeshSettings::setPowerSave(bool on) {
     prefs.putBool("psave", on);
     prefs.end();
     powerSave_ = on;
+    return true;
+}
+
+bool RealMeshSettings::setSharePosition(bool on) {
+    Preferences prefs;
+    if (!prefs.begin(NS, false)) return false;
+    prefs.putBool("shpos", on);
+    prefs.end();
+    sharePosition_ = on;
     return true;
 }
 

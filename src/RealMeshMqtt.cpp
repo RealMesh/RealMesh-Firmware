@@ -216,6 +216,7 @@ void RealMeshMqtt::publishDiscovery() {
     const Sensor sensors[] = {
         {"battery", "Battery", "telemetry", "{{ value_json.bat }}", ",\"device_class\":\"battery\",\"unit_of_measurement\":\"%\",\"state_class\":\"measurement\""},
         {"voltage", "Battery voltage", "telemetry", "{{ (value_json.mv | float(0)) / 1000 }}", ",\"device_class\":\"voltage\",\"unit_of_measurement\":\"V\",\"state_class\":\"measurement\""},
+        {"temperature", "Chip temperature", "telemetry", "{{ value_json.temp }}", ",\"device_class\":\"temperature\",\"unit_of_measurement\":\"\u00b0C\",\"state_class\":\"measurement\",\"entity_category\":\"diagnostic\""},
         {"nodes", "Known nodes", "telemetry", "{{ value_json.nodes }}", ",\"state_class\":\"measurement\",\"icon\":\"mdi:access-point-network\""},
         {"airtime", "Airtime used", "telemetry", "{{ value_json.duty }}", ",\"unit_of_measurement\":\"%\",\"state_class\":\"measurement\",\"icon\":\"mdi:radio-tower\""},
         {"last_message", "Last message", "message", "{{ value_json.from }}: {{ value_json.text[:200] }}", ",\"icon\":\"mdi:message-text\""},

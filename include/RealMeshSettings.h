@@ -72,6 +72,10 @@ public:
     bool positionAgeKnown() const { return positionSetMs_ != 0; }
     uint32_t positionAgeSeconds() const { return positionAgeKnown() ? (millis() - positionSetMs_) / 1000 : 0; }
     bool setPosition(double lat, double lon);
+    // Put that position in this node's announces, so others see it on the
+    // map. Off unless the owner turns it on.
+    bool sharePosition() const { return sharePosition_; }
+    bool setSharePosition(bool on);
 
     // Pairing PIN for the phone. Made up once on first start, then kept.
     uint32_t blePin() const { return blePin_; }
@@ -104,4 +108,5 @@ private:
     uint32_t blePin_ = 0;
     bool encryptDirect_ = true;
     bool powerSave_ = true;
+    bool sharePosition_ = false;
 };

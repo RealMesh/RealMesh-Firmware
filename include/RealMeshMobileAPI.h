@@ -88,6 +88,9 @@ public:
     String channelsCommand(const String& command, const JsonDocument& doc);
     String adminCommand(const String& command, const JsonDocument& doc);
     String mqttCommand(const String& command, const JsonDocument& doc);
+    String getMap(size_t offset);
+    void addTelemetry(JsonObject n, const NodeAddress& address, uint32_t now);
+    void putTelemetry(JsonObject n, const NodeTelemetry& t);
     // {"command":"rangeTest","target":"a@b","count":20,"interval":30} or {"stop":true}
     String rangeTestCommand(const JsonDocument& doc);
     // Same, for the serial console; returns a line to print

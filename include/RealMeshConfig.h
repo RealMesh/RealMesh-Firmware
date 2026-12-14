@@ -90,6 +90,8 @@
 // then only rarely. Nodes learn each other from ordinary traffic.
 #define RM_ANNOUNCE_INTERVAL       21600000 // 6 hours
 #define RM_ANNOUNCE_MAX_HOPS       2
+#define RM_ANNOUNCE_MIN_GAP_MS     300000   // an announce asked for by the owner: at most every 5 min
+#define RM_TELEMETRY_MAX_NODES     32       // nodes whose battery/position we keep (from announces)
 #define RM_MESSAGE_MAX_AGE         600000   // 10 minutes
 #define RM_NAME_CONFLICT_TIMEOUT   259200000 // 72 hours
 #define RM_NETWORK_JOIN_TIMEOUT    30000    // 30 seconds

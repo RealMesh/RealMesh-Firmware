@@ -225,6 +225,9 @@ MessagePacket RealMeshPacket::createHeartbeatPacket(const NodeAddress& source, c
     packet.payload[0] = (uint8_t)heartbeat.status;
     packet.payload[1] = RM_PROTOCOL_VERSION;
     packet.header.payloadLength = 2;
+    size_t extra = RealMeshTelemetry::encode(heartbeat.telemetry, packet.payload + 2,
+                                             RM_TELEMETRY_MAX_BYTES);
+    packet.header.payloadLength = (uint8_t)(2 + extra);
     
     // Set addresses (heartbeat destination is broadcast)
     packet.source = source;

@@ -106,6 +106,18 @@ public:
     // "I'm here" announce: once after joining, then rarely (RM_ANNOUNCE_INTERVAL)
     bool sendAnnounce();
     uint32_t getLastAnnounce() const { return lastAnnounce; }
+    // Battery, temperature and position put in our announces, and what we
+    // heard in other nodes' announces (RealMeshTelemetry.h)
+    typedef std::function<NodeTelemetry()> TelemetrySource;
+    void setTelemetrySource(TelemetrySource source) { telemetrySource = source; }
+    struct HeardTelemetry {
+        NodeAddress address;
+        NodeTelemetry telemetry;
+        uint32_t heardMs;
+    };
+    // false when this node has not told us anything
+    bool getTelemetry(const NodeAddress& node, NodeTelemetry& out, uint32_t& heardMs) const;
+    const std::vector<HeardTelemetry>& getHeardTelemetry() const { return heardTelemetry; }
 
     // Longest text that can be sent to this destination (longer than one
     // packet: long texts go out in parts)
@@ -296,6 +308,10 @@ private:
     OnRouteUpdate routeCallback;
     OnDeliveryUpdate deliveryCallback;
     RandomSource randomSource;
+
+    TelemetrySource telemetrySource;
+    std::vector<HeardTelemetry> heardTelemetry;
+    void rememberTelemetry(const NodeAddress& node, const NodeTelemetry& telemetry);
 
     // Timing
     uint32_t lastAnnounce;

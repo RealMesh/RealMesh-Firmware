@@ -382,6 +382,11 @@ void RealMeshRouter::handleAnnounce(const MessagePacket& packet) {
     if (status == NODE_STATIONARY) {
         addStationaryHub(packet.source);
     }
+    NodeTelemetry telemetry;
+    if (packet.header.payloadLength > 2 &&
+        RealMeshTelemetry::decode(packet.payload + 2, packet.header.payloadLength - 2, telemetry)) {
+        rememberTelemetry(packet.source, telemetry);
+    }
 
     Serial.printf("[ROUTER] Announce from %s (%s, %d hops)\n",
                   packet.source.getFullAddress().c_str(),
@@ -944,6 +949,7 @@ bool RealMeshRouter::sendAnnounce() {
     HeartbeatData announce;
     announce.sender = ownAddress;
     announce.status = ownStatus;
+    if (telemetrySource) announce.telemetry = telemetrySource();
 
     MessagePacket packet = RealMeshPacket::createHeartbeatPacket(ownAddress, announce);
     originate(packet, false);
@@ -1620,4 +1626,42 @@ void RealMeshRouter::printNetworkStats() {
                   s.routingTableSize, (int)txQueue.size(), (int)pendingDeliveries.size());
     Serial.printf("Airtime last hour: %u ms (%u%% of budget)\n", s.airtimeUsedMs, s.networkLoad);
     Serial.printf("Average RSSI: %.1f dBm\n", s.avgRSSI);
+}
+
+// ----------------------------------------------------------------------------
+// Telemetry heard in announces
+// ----------------------------------------------------------------------------
+
+void RealMeshRouter::rememberTelemetry(const NodeAddress& node, const NodeTelemetry& telemetry) {
+    uint32_t now = millis();
+    String key = node.getFullAddress();
+    for (auto& h : heardTelemetry) {
+        if (h.address.getFullAddress() == key) {
+            h.address = node;
+            h.telemetry = telemetry;
+            h.heardMs = now;
+            return;
+        }
+    }
+    if (heardTelemetry.size() >= RM_TELEMETRY_MAX_NODES) {
+        // Forget the one heard longest ago
+        size_t oldest = 0;
+        for (size_t i = 1; i < heardTelemetry.size(); i++) {
+            if ((int32_t)(heardTelemetry[i].heardMs - heardTelemetry[oldest].heardMs) < 0) oldest = i;
+        }
+        heardTelemetry.erase(heardTelemetry.begin() + oldest);
+    }
+    heardTelemetry.push_back({node, telemetry, now});
+}
+
+bool RealMeshRouter::getTelemetry(const NodeAddress& node, NodeTelemetry& out, uint32_t& heardMs) const {
+    String key = node.getFullAddress();
+    for (const auto& h : heardTelemetry) {
+        if (h.address.getFullAddress() == key) {
+            out = h.telemetry;
+            heardMs = h.heardMs;
+            return true;
+        }
+    }
+    return false;
 }

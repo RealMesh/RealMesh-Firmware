@@ -3,6 +3,7 @@
 #include "RealMeshBattery.h"
 #include "RealMeshConfig.h"
 #include <esp_random.h>
+#include <soc/soc_caps.h>
 #include <esp_system.h>
 #include <nvs_flash.h>
 #include <nvs.h>
@@ -191,6 +192,7 @@ bool RealMeshNode::begin(const String& desiredNodeId, const String& desiredSubdo
     router->setRandomSource([](uint32_t upperBound) -> uint32_t {
         return upperBound ? esp_random() % upperBound : 0;
     });
+    router->setTelemetrySource([]() { return RealMeshNode::ownTelemetry(); });
     // Settings from the app
     router->setSpreadingFactor(radioProfileSpreadingFactor(RealMeshSettings::instance().activeRadioProfile()));
     router->setOwnStatus(RealMeshSettings::instance().stationary() ? NODE_STATIONARY : NODE_MOBILE);
@@ -1358,4 +1360,40 @@ String RealMeshNode::runAdminCommand(const String& from, const String& command) 
     String json;
     serializeJson(out, json);
     return json;
+}
+
+// ----------------------------------------------------------------------------
+// Telemetry for the map (sent in announces)
+// ----------------------------------------------------------------------------
+
+NodeTelemetry RealMeshNode::ownTelemetry() {
+    NodeTelemetry t;
+    RealMeshBattery& battery = RealMeshBattery::instance();
+    if (battery.present()) t.setBattery(battery.millivolts(), battery.percent());
+#if SOC_TEMP_SENSOR_SUPPORTED
+    t.setTemperature(temperatureRead());   // the chip's own sensor: a few degrees above the air
+#endif
+    RealMeshSettings& settings = RealMeshSettings::instance();
+    if (settings.sharePosition() && settings.hasPosition()) {
+        t.setPosition(settings.latitude(), settings.longitude());
+    }
+    return t;
+}
+
+bool RealMeshNode::announceNow() {
+    if (!router || currentState != STATE_OPERATIONAL) return false;
+    // At most once every few minutes: each announce costs airtime on every node nearby
+    if (lastAnnounce != 0 && millis() - lastAnnounce < RM_ANNOUNCE_MIN_GAP_MS) return false;
+    bool sent = router->sendAnnounce();
+    lastAnnounce = millis();
+    return sent;
+}
+
+bool RealMeshNode::getNodeTelemetry(const NodeAddress& node, NodeTelemetry& out, uint32_t& heardMs) const {
+    return router && router->getTelemetry(node, out, heardMs);
+}
+
+std::vector<RealMeshRouter::HeardTelemetry> RealMeshNode::getHeardTelemetry() const {
+    if (!router) return {};
+    return router->getHeardTelemetry();
 }

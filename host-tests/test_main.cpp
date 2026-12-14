@@ -1327,6 +1327,62 @@ static void testMqttTopics() {
     CHECK(jsonEscape(String("x\ty")) == "x y");
 }
 
+static void testTelemetry() {
+    NodeTelemetry t;
+    CHECK(t.empty());
+    uint8_t buf[RM_TELEMETRY_MAX_BYTES];
+    CHECK(RealMeshTelemetry::encode(t, buf, sizeof(buf)) == 0);
+
+    t.setBattery(3912, 68);
+    t.setTemperature(-4.26f);
+    CHECK(t.setPosition(44.8125449, 20.4612299));
+    CHECK(!NodeTelemetry().setPosition(0, 0));
+    CHECK(!NodeTelemetry().setPosition(91, 10));
+    size_t n = RealMeshTelemetry::encode(t, buf, sizeof(buf));
+    CHECK(n == 14);
+    CHECK(RealMeshTelemetry::encode(t, buf, 10) == 0);   // doesn't fit: nothing
+
+    NodeTelemetry back;
+    CHECK(RealMeshTelemetry::decode(buf, n, back));
+    CHECK(back.hasBattery() && back.millivolts == 3912 && back.batteryPercent == 68);
+    CHECK(back.hasTemperature() && back.temperatureTenths == -43);
+    CHECK(back.hasPosition() && back.latitudeE7 == 448125449 && back.longitudeE7 == 204612299);
+
+    // Cut short: what came before the cut stays
+    CHECK(RealMeshTelemetry::decode(buf, 6, back));
+    CHECK(back.hasBattery() && back.hasTemperature() && !back.hasPosition());
+    CHECK(!RealMeshTelemetry::decode(buf, 2, back));
+    // Nonsense values are dropped
+    uint8_t bad[] = {RM_TELEMETRY_BATTERY | RM_TELEMETRY_POSITION, 0x10, 0x0F, 150,
+                     0xFF, 0xFF, 0xFF, 0x7F, 0, 0, 0, 0};
+    CHECK(!RealMeshTelemetry::decode(bad, sizeof(bad), back));
+
+    // Over the air: B and C hear A's announce with its battery and
+    // position; D, three hops away, does not (announces go 2 hops)
+    Sim sim;
+    int a = sim.add("ana", "beograd", 1), b = sim.add("bora", "beograd", 2);
+    int c = sim.add("ceca", "zemun", 3), d = sim.add("deki", "zemun", 4);
+    sim.link(a, b); sim.link(b, c); sim.link(c, d);
+    sim[a].router->setTelemetrySource([]() {
+        NodeTelemetry own;
+        own.setBattery(4011, 82);
+        own.setPosition(45.2671, 19.8335);
+        return own;
+    });
+    sim[b].router->sendAnnounce();   // B says nothing about itself
+    sim[a].router->sendAnnounce();
+    sim.run(30000);
+    NodeTelemetry heard;
+    uint32_t heardMs = 0;
+    CHECK(sim[b].router->getTelemetry(sim[a].address, heard, heardMs));
+    CHECK(heard.hasBattery() && heard.batteryPercent == 82 && heard.hasPosition());
+    CHECK(heard.latitudeE7 == 452671000 && heard.longitudeE7 == 198335000);
+    CHECK(sim[c].router->getTelemetry(sim[a].address, heard, heardMs));
+    CHECK(!sim[d].router->getTelemetry(sim[a].address, heard, heardMs));
+    CHECK(!sim[a].router->getTelemetry(sim[b].address, heard, heardMs));
+    CHECK(sim[c].router->getHeardTelemetry().size() == 1);
+}
+
 int main() {
     testRoundTrip();
     testRejectsOversizedPayloadLength();
@@ -1373,6 +1429,7 @@ int main() {
     testRemoteAdmin();
     testStoreAndForward();
     testMqttTopics();
+    testTelemetry();
 
     printf("%d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;

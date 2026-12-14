@@ -131,6 +131,14 @@ public:
     // Network information
     size_t getKnownNodesCount();
     std::vector<KnownNode> getKnownNodes();
+    // Map and sensors: what this node puts in its announces, and what it
+    // heard from others (only nodes within RM_ANNOUNCE_MAX_HOPS)
+    static NodeTelemetry ownTelemetry();
+    bool getNodeTelemetry(const NodeAddress& node, NodeTelemetry& out, uint32_t& heardMs) const;
+    std::vector<RealMeshRouter::HeardTelemetry> getHeardTelemetry() const;
+    // Announce now (after the owner shares a position). False if one went
+    // out in the last RM_ANNOUNCE_MIN_GAP_MS.
+    bool announceNow();
     NetworkStats getNetworkStats();
     size_t getTxQueueSize() const { return router ? router->getTxQueueSize() : 0; }
     
