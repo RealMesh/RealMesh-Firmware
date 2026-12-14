@@ -426,6 +426,24 @@ void processCommand(const String& command) {
     changeType(args);
   } else if (cmd == "power") {
     changePower(args);
+  } else if (cmd == "region") {
+    RealMeshSettings& settings = RealMeshSettings::instance();
+    if (args.isEmpty()) {
+      Serial.printf("Region: %s (%.3f MHz, up to %d dBm, %d%% of each hour)\n",
+                    regionName(settings.activeRegion()), regionInfo(settings.activeRegion()).frequencyMHz,
+                    regionInfo(settings.activeRegion()).maxTxPowerDbm, regionInfo(settings.activeRegion()).dutyPercent);
+      Serial.print("Choices:");
+      for (uint8_t r = 0; r < REGION_COUNT; r++) Serial.printf(" %s", regionName(r));
+      Serial.println();
+    } else {
+      int r = regionFromName(args.c_str());
+      if (r < 0 || !settings.setRegion((uint8_t)r)) {
+        Serial.println("Unknown region: " + args);
+      } else {
+        Serial.printf("Region %s saved. Restart (reboot) to use it; every node in the network needs the same region.\n",
+                      regionName(r));
+      }
+    }
   } else if (cmd == "wifi") {
     controlWiFi(args);
   } else if (cmd == "ble") {
@@ -504,6 +522,7 @@ void showHelp() {
   Serial.println("  name <id> <domain> - Change node name and domain");
   Serial.println("  role <client|backbone> - Client (carried, saves power) or backbone (fixed, relays for others)");
   Serial.println("  power <save|full>  - Power saving on a client node (slower CPU and Bluetooth, no LED blink)");
+  Serial.println("  region [EU_868|US_915|ANZ_915|IN_865] - Show or set the radio region (after restart)");
   Serial.println("");
   Serial.println("Hardware:");
   Serial.println("  led on|off|toggle - Control LED state");

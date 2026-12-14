@@ -149,6 +149,8 @@ public:
     NodeStatus getOwnStatus() const { return ownStatus; }
     void setCallbacks(OnSendPacket sendCallback, OnMessageForUs messageCallback, OnRouteUpdate routeCallback);
     void setDeliveryCallback(OnDeliveryUpdate callback) { deliveryCallback = callback; }
+    void setDutyCyclePercent(uint8_t percent) { dutyCycle.setPercent(percent); }
+    uint8_t dutyCyclePercent() const { return dutyCycle.getPercent(); }
     void setRandomSource(RandomSource source) { randomSource = source; }
     // Spreading factor the radio really uses, for airtime and timeouts
     void setSpreadingFactor(uint8_t sf) { spreadingFactor = sf; }

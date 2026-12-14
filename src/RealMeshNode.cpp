@@ -140,6 +140,7 @@ bool RealMeshNode::begin(const String& desiredNodeId, const String& desiredSubdo
     
     // Initialize router
     router = new RealMeshRouter(ownAddress);
+    router->setDutyCyclePercent(regionInfo(RealMeshSettings::instance().activeRegion()).dutyPercent);
     if (!router->begin()) {
         Serial.println("[NODE] Failed to initialize router");
         changeState(STATE_ERROR);
@@ -431,7 +432,7 @@ void RealMeshNode::setStationary(bool stationary) {
 
 bool RealMeshNode::setTxPower(int8_t dbm) {
     if (!RealMeshSettings::instance().setTxPower(dbm)) return false;
-    if (radio) radio->setTxPower(dbm);
+    if (radio) radio->setTxPower(RealMeshSettings::instance().effectiveTxPower());
     return true;
 }
 

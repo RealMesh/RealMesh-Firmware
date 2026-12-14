@@ -22,6 +22,8 @@ void RealMeshSettings::load() {
     blePin_ = prefs.getUInt("pin", 0);
     radioProfile_ = prefs.getUChar("radio", RADIO_PROFILE_LONG);
     if (radioProfile_ >= RADIO_PROFILE_COUNT) radioProfile_ = RADIO_PROFILE_LONG;
+    region_ = prefs.getUChar("region", REGION_EU_868);
+    if (region_ >= REGION_COUNT) region_ = REGION_EU_868;
     txPower_ = prefs.getChar("txpow", RM_TX_POWER_DBM);
     if (txPower_ < MIN_TX_POWER || txPower_ > MAX_TX_POWER) txPower_ = RM_TX_POWER_DBM;
     stationary_ = prefs.getBool("stat", false);
@@ -32,6 +34,7 @@ void RealMeshSettings::load() {
     powerSave_ = prefs.getBool("psave", true);
     prefs.end();
     activeRadioProfile_ = radioProfile_;
+    activeRegion_ = region_;
     if (!isValidBlePin(blePin_)) {
         setBlePin(blePinFromRandom(esp_random()));
     }
@@ -75,6 +78,16 @@ bool RealMeshSettings::setRadioProfile(uint8_t profile) {
     prefs.putUChar("radio", profile);
     prefs.end();
     radioProfile_ = profile;
+    return true;
+}
+
+bool RealMeshSettings::setRegion(uint8_t region) {
+    if (region >= REGION_COUNT) return false;
+    Preferences prefs;
+    if (!prefs.begin(NS, false)) return false;
+    prefs.putUChar("region", region);
+    prefs.end();
+    region_ = region;
     return true;
 }
 

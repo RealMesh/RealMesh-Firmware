@@ -5,6 +5,7 @@
 
 #include <Arduino.h>
 #include "RealMeshConfig.h"
+#include "RealMeshRegion.h"
 
 // Radio profiles. Every node in a network must use the same one, otherwise
 // they can't hear each other. Slower profiles reach further.
@@ -46,10 +47,18 @@ public:
     uint8_t radioProfile() const { return radioProfile_; }
     uint8_t activeRadioProfile() const { return activeRadioProfile_; }
     bool setRadioProfile(uint8_t profile);
+    // Power as stored; the radio uses it capped to the region's limit
     int8_t txPower() const { return txPower_; }
+    int8_t effectiveTxPower() const { return clampTxPowerToRegion(txPower_, activeRegion_); }
+
+    // Region: frequency, power limit and duty cycle. Applied at the next
+    // start, like the radio profile.
+    uint8_t region() const { return region_; }
+    uint8_t activeRegion() const { return activeRegion_; }
+    bool setRegion(uint8_t region);
     bool setTxPower(int8_t dbm);
     // Call once the radio has been set up with the stored profile
-    void markRadioProfileActive() { activeRadioProfile_ = radioProfile_; }
+    void markRadioProfileActive() { activeRadioProfile_ = radioProfile_; activeRegion_ = region_; }
 
     // Stationary nodes (on a roof, at home) relay more and announce themselves as hubs
     bool stationary() const { return stationary_; }
@@ -84,6 +93,8 @@ private:
     RealMeshSettings() {}
     uint8_t radioProfile_ = RADIO_PROFILE_LONG;
     uint8_t activeRadioProfile_ = RADIO_PROFILE_LONG;
+    uint8_t region_ = REGION_EU_868;
+    uint8_t activeRegion_ = REGION_EU_868;
     int8_t txPower_ = RM_TX_POWER_DBM;
     bool stationary_ = false;
     bool hasPosition_ = false;

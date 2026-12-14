@@ -45,6 +45,10 @@ public:
         clear();
     }
 
+    // The region decides the share (see RealMeshRegion.h)
+    void setPercent(uint8_t p) { percent = p > 100 ? 100 : p; }
+    uint8_t getPercent() const { return percent; }
+
     void clear() {
         for (uint8_t i = 0; i < BUCKETS; i++) {
             bucketStart[i] = 0;

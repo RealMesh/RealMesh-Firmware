@@ -9,6 +9,7 @@
 #include "RealMeshSegments.h"
 #include "RealMeshKeys.h"
 #include "RealMeshRouter.h"
+#include "RealMeshRegion.h"
 #include "RealMeshSeenCache.h"
 #include "RealMeshAirtime.h"
 #include "RealMeshTxQueue.h"
@@ -1144,6 +1145,27 @@ static void testRelayedStatusReportedOnce() {
           sim[a].deliveries[2].second == DELIVERY_FAILED);
 }
 
+
+static void testRegions() {
+    CHECK(regionFromName("EU_868") == REGION_EU_868);
+    CHECK(regionFromName("us_915") == REGION_US_915);
+    CHECK(regionFromName("MARS") == -1);
+    CHECK(regionInfo(REGION_EU_868).dutyPercent == 9 && regionInfo(REGION_EU_868).legalDutyLimit);
+    CHECK(regionInfo(REGION_EU_868).frequencyMHz > 869.4f && regionInfo(REGION_EU_868).frequencyMHz < 869.65f);
+    CHECK(regionInfo(200).frequencyMHz == regionInfo(REGION_EU_868).frequencyMHz);  // unknown: EU
+    CHECK(clampTxPowerToRegion(30, REGION_EU_868) == 22);
+    CHECK(clampTxPowerToRegion(10, REGION_EU_868) == 10);
+
+    // The router's airtime budget follows the region
+    RealMeshRouter router(makeNode("ana", "beograd", 1));
+    CHECK(router.dutyCyclePercent() == RM_DUTY_CYCLE_PERCENT);
+    router.setDutyCyclePercent(regionInfo(REGION_US_915).dutyPercent);
+    CHECK(router.dutyCyclePercent() == 25);
+    RealMeshDutyCycle duty(9, 3600000);
+    duty.setPercent(25);
+    CHECK(duty.budgetMs() == 900000);
+}
+
 int main() {
     testRoundTrip();
     testRejectsOversizedPayloadLength();
@@ -1161,6 +1183,7 @@ int main() {
     testRedundantRelayCancelled();
     testDirectMessageDeliveredAndRouteLearned();
     testRelayedStatusReportedOnce();
+    testRegions();
     testOnlyChosenNeighbourRelaysDirectPackets();
     testRetriesThenFailure();
     testLostAckRetriedAndShownOnce();

@@ -396,7 +396,8 @@ String RealMeshAPI::getStatus() {
     doc["powerSave"] = meshNode->powerSaveActive();
     doc["firmware"] = RM_FIRMWARE_VERSION;
     doc["protocol"] = RM_PROTOCOL_VERSION;
-    doc["frequency"] = RM_FREQ_MHZ;
+    doc["frequency"] = regionInfo(RealMeshSettings::instance().activeRegion()).frequencyMHz;
+    doc["region"] = regionName(RealMeshSettings::instance().activeRegion());
     doc["maxPublicLength"] = meshNode->maxMessageLength("svet");
     doc["knownNodes"] = meshNode->getKnownNodesCount();
     doc["txQueue"] = meshNode->getTxQueueSize();
@@ -1009,6 +1010,12 @@ String RealMeshAPI::getSettings() {
     doc["txPower"] = settings.txPower();
     doc["txPowerMin"] = RealMeshSettings::MIN_TX_POWER;
     doc["txPowerMax"] = RealMeshSettings::MAX_TX_POWER;
+    doc["region"] = regionName(settings.region());                   // after restart
+    doc["activeRegion"] = regionName(settings.activeRegion());       // in use now
+    doc["regionMaxTxPower"] = regionInfo(settings.activeRegion()).maxTxPowerDbm;
+    doc["dutyPercent"] = regionInfo(settings.activeRegion()).dutyPercent;
+    JsonArray regions = doc["regions"].to<JsonArray>();
+    for (uint8_t r = 0; r < REGION_COUNT; r++) regions.add(regionName(r));
     doc["radioProfile"] = radioProfileName(settings.radioProfile());          // after restart
     doc["activeRadioProfile"] = radioProfileName(settings.activeRadioProfile()); // in use now
     JsonArray profiles = doc["profiles"].to<JsonArray>();
@@ -1031,8 +1038,8 @@ String RealMeshAPI::getSettings() {
 String RealMeshAPI::applySettings(const JsonDocument& doc) {
     // {"command":"setSettings", "txPower":14, "role":"backbone" (or the
     //  older "stationary":true),
-    //  "radioProfile":"medium"}: any subset. Power and role apply now;
-    // the radio profile at the next restart.
+    //  "radioProfile":"medium", "region":"EU_868"}: any subset. Power and
+    // role apply now; the radio profile and region at the next restart.
     if (!meshNode) {
         return createResponse(false, "", "Node not initialized");
     }
@@ -1066,6 +1073,13 @@ String RealMeshAPI::applySettings(const JsonDocument& doc) {
         }
     }
     
+    if (doc["region"].is<const char*>()) {
+        String wanted = doc["region"].as<const char*>();
+        int found = regionFromName(wanted.c_str());
+        if (found < 0 || !settings.setRegion((uint8_t)found)) {
+            return createResponse(false, "", "Unknown region: " + wanted);
+        }
+    }
     if (doc["encryptDirect"].is<bool>()) {
         settings.setEncryptDirect(doc["encryptDirect"].as<bool>());
     }
@@ -1092,7 +1106,9 @@ String RealMeshAPI::applySettings(const JsonDocument& doc) {
     out["powerSave"] = settings.powerSave();
     out["powerSaveActive"] = meshNode->powerSaveActive();
     out["radioProfile"] = radioProfileName(settings.radioProfile());
-    out["rebootRequired"] = settings.radioProfile() != settings.activeRadioProfile();
+    out["region"] = regionName(settings.region());
+    out["rebootRequired"] = settings.radioProfile() != settings.activeRadioProfile() ||
+                            settings.region() != settings.activeRegion();
     String result;
     serializeJson(out, result);
     return createResponse(true, result);
