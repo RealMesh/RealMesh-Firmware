@@ -30,11 +30,8 @@ public:
     // Largest text that fits in one radio packet between these two addresses
     static size_t maxPayloadFor(const NodeAddress& source, const NodeAddress& destination);
     
-    // Validate packet header checksum
-    static bool validateChecksum(const MessageHeader& header);
-    
-    // Calculate header checksum
-    static uint16_t calculateChecksum(const MessageHeader& header);
+    // CRC-16/CCITT used as the packet checksum
+    static uint16_t crc16(const uint8_t* data, size_t length);
     
     // Create different types of packets
     static MessagePacket createDataPacket(

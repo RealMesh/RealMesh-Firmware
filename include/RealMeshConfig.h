@@ -76,7 +76,7 @@
 
 // Message Configuration
 #define RM_MAX_PACKET_SIZE         255
-#define RM_HEADER_SIZE             23       // sizeof(MessageHeader)
+#define RM_HEADER_SIZE             18       // fixed wire bytes (16 header + 2 CRC); see RealMeshPacket.cpp
 #define RM_MAX_PAYLOAD_SIZE        (RM_MAX_PACKET_SIZE - RM_HEADER_SIZE) // addresses take more; see RealMeshPacket::maxPayloadFor
 #define RM_MAX_HOP_COUNT           10
 #define RM_PATH_HISTORY_SIZE       3
@@ -109,7 +109,13 @@
 #define RM_TX_MAX_SEND_ATTEMPTS    5
 
 // Reliable delivery: after the ACK timeout, retry after 5 s, 15 s, 45 s
-#define RM_MAX_PENDING_DELIVERIES  8
+#define RM_MAX_PENDING_DELIVERIES  12       // one per message part
+
+// Long messages: split into parts (see RealMeshSegments.h). 400 bytes is
+// what fits in one command from the phone.
+#define RM_MAX_MESSAGE_PARTS       4
+#define RM_MAX_MESSAGE_LENGTH      400
+#define RM_SEGMENT_TIMEOUT_MS      180000   // receiver forgets an unfinished message after this
 
 // Queue Configuration
 #define RM_QUEUE_EMERGENCY_SIZE    20
@@ -145,7 +151,7 @@
 #define RM_DEBUG_MESSAGES          1
 
 // Version Information
-#define RM_PROTOCOL_VERSION        2        // 2: checksum on send, nextHop, compact announce
+#define RM_PROTOCOL_VERSION        3        // 3: 18-byte header, CRC over whole packet, long messages in parts
 #define RM_FIRMWARE_VERSION        "0.3.0"
 
 #endif // REALMESH_CONFIG_H

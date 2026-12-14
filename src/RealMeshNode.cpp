@@ -342,7 +342,7 @@ String RealMeshNode::buildSosText() {
     }
     String text = "SOS! Treba mi pomoc. " + where;
     NodeAddress everyone;
-    size_t maxLen = router ? router->maxMessageLength(everyone) : 0;
+    size_t maxLen = router ? router->singlePacketLength(everyone) : 0;
     if (router && text.length() > maxLen) {
         text = "SOS! " + where;
     }
@@ -803,6 +803,21 @@ void RealMeshNode::onRouterMessageForUs(const MessagePacket& packet, int16_t rss
     message.id = packet.header.messageId;
     message.from = packet.source.getFullAddress();
     message.text = String((const char*)packet.payload, packet.header.payloadLength);
+    if (packet.header.routingFlags & ROUTE_SEGMENT) {
+        // One part of a long message: show it once all parts are here
+        uint16_t group;
+        uint8_t index, total;
+        if (!RealMeshSegment::readHeader(packet.payload, packet.header.payloadLength, group, index, total)) return;
+        String chunk((const char*)packet.payload + RealMeshSegment::HEADER_SIZE,
+                     packet.header.payloadLength - RealMeshSegment::HEADER_SIZE);
+        RealMeshReassembler::Result whole;
+        if (!reassembler.add(packet.source.getInternalAddress(), group, index, total, chunk,
+                             packet.header.messageId, millis(), whole)) {
+            return;
+        }
+        message.id = whole.firstMessageId;
+        message.text = whole.text;
+    }
     message.isPublic = packet.destination.nodeId.isEmpty();
     message.isEmergency = packet.header.priority == PRIORITY_EMERGENCY;
     message.hops = packet.header.hopCount + 1;

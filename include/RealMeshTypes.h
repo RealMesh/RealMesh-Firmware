@@ -38,7 +38,8 @@ enum RoutingFlags : uint8_t {
     ROUTE_SUBDOMAIN_RETRY = 0x02,
     ROUTE_FLOOD = 0x04,
     ROUTE_INTERMEDIARY_ASSIST = 0x08,
-    ROUTE_ENCRYPTED = 0x10
+    ROUTE_ENCRYPTED = 0x10,
+    ROUTE_SEGMENT = 0x20          // payload starts with a segment header (RealMeshSegments.h)
 };
 
 // Node Status
@@ -86,7 +87,7 @@ struct NodeAddress {
     }
 };
 
-// Message Header Structure (23 bytes on the wire, packed)
+// Message Header (in memory; the wire format is in RealMeshPacket.cpp)
 struct __attribute__((packed)) MessageHeader {
     uint32_t messageId;          // Unique message identifier
     uint32_t timestamp;          // Unix timestamp

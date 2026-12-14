@@ -1,5 +1,6 @@
 #include "RealMeshRouter.h"
 #include "RealMeshConfig.h"
+#include "RealMeshSegments.h"
 #include <vector>
 #include <map>
 #include <algorithm>
@@ -223,7 +224,7 @@ void RealMeshRouter::handleAckMessage(const MessagePacket& packet) {
         Serial.printf("[ROUTER] Message %08x delivered to %s\n", ackedId,
                       destination.getFullAddress().c_str());
         if (deliveryCallback) {
-            deliveryCallback(ackedId, destination, DELIVERY_DELIVERED);
+            reportDelivery(ackedId, destination, DELIVERY_DELIVERED);
         }
         return;
     }
@@ -296,6 +297,9 @@ uint32_t RealMeshRouter::sendDirectMessage(const NodeAddress& destination, const
                       message.length(), maxMessageLength(destination));
         return 0;
     }
+    if (message.length() > singlePacketLength(destination)) {
+        return sendInParts(destination, message, PRIORITY_DIRECT, true);
+    }
 
     MessagePacket packet = RealMeshPacket::createDataPacket(ownAddress, destination, message, PRIORITY_DIRECT);
     return originate(packet, true);
@@ -304,13 +308,70 @@ uint32_t RealMeshRouter::sendDirectMessage(const NodeAddress& destination, const
 uint32_t RealMeshRouter::sendPublicMessage(const String& message) {
     NodeAddress broadcast = {};  // Empty address = whole network ("svet")
     if (message.isEmpty() || message.length() > maxMessageLength(broadcast)) return 0;
+    if (message.length() > singlePacketLength(broadcast)) {
+        return sendInParts(broadcast, message, PRIORITY_PUBLIC, false);
+    }
     MessagePacket packet = RealMeshPacket::createDataPacket(ownAddress, broadcast, message, PRIORITY_PUBLIC);
     return originate(packet, false);
 }
 
+uint32_t RealMeshRouter::sendInParts(const NodeAddress& destination, const String& message,
+                                     MessagePriority priority, bool trackDelivery) {
+    size_t chunk = singlePacketLength(destination) - RealMeshSegment::HEADER_SIZE;
+    std::vector<String> parts = RealMeshSegment::split(message, chunk);
+    if (parts.empty()) return 0;
+    if (trackDelivery && pendingDeliveries.size() + parts.size() > RM_MAX_PENDING_DELIVERIES) {
+        Serial.println("[ROUTER] Too many messages waiting for delivery");
+        return 0;
+    }
+
+    uint16_t group = nextPartGroup++;
+    if (randomSource) group = (uint16_t)randomSource(65536);
+    PartGroup tracked = {0, destination, {}, false};
+    for (size_t i = 0; i < parts.size(); i++) {
+        MessagePacket packet = RealMeshPacket::createDataPacket(ownAddress, destination, parts[i], priority);
+        size_t length = packet.header.payloadLength;
+        memmove(packet.payload + RealMeshSegment::HEADER_SIZE, packet.payload, length);
+        RealMeshSegment::writeHeader(packet.payload, group, (uint8_t)i, (uint8_t)parts.size());
+        packet.header.payloadLength = (uint8_t)(length + RealMeshSegment::HEADER_SIZE);
+        packet.header.routingFlags |= ROUTE_SEGMENT;
+        uint32_t id = originate(packet, trackDelivery);
+        if (!id) return 0;
+        if (i == 0) tracked.messageId = id;
+        tracked.waiting.push_back(id);
+    }
+    Serial.printf("[ROUTER] Long message %08x in %u parts\n", tracked.messageId, (unsigned)parts.size());
+    if (trackDelivery) {
+        if (partGroups.size() >= RM_MAX_PENDING_DELIVERIES) partGroups.erase(partGroups.begin());
+        partGroups.push_back(tracked);
+    }
+    return tracked.messageId;
+}
+
+void RealMeshRouter::reportDelivery(uint32_t messageId, const NodeAddress& destination, DeliveryState state) {
+    for (size_t g = 0; g < partGroups.size(); g++) {
+        PartGroup& group = partGroups[g];
+        auto it = std::find(group.waiting.begin(), group.waiting.end(), messageId);
+        if (it == group.waiting.end()) continue;
+        group.waiting.erase(it);
+        uint32_t reportedId = group.messageId;
+        bool report = false;
+        if (state == DELIVERY_FAILED && !group.failed) {
+            group.failed = true;   // one lost part: the message can't be read
+            report = true;
+        } else if (group.waiting.empty() && !group.failed) {
+            report = true;
+        }
+        if (group.waiting.empty()) partGroups.erase(partGroups.begin() + g);
+        if (report && deliveryCallback) deliveryCallback(reportedId, destination, state);
+        return;
+    }
+    if (deliveryCallback) deliveryCallback(messageId, destination, state);
+}
+
 uint32_t RealMeshRouter::sendEmergencyMessage(const String& message, uint8_t repeats) {
     NodeAddress broadcast = {};
-    if (message.isEmpty() || message.length() > maxMessageLength(broadcast)) return 0;
+    if (message.isEmpty() || message.length() > singlePacketLength(broadcast)) return 0;
     MessagePacket packet = RealMeshPacket::createDataPacket(ownAddress, broadcast, message, PRIORITY_EMERGENCY);
     uint32_t id = originate(packet, false);
     if (id && repeats > 0) {
@@ -488,8 +549,16 @@ bool RealMeshRouter::sendAnnounce() {
     return true;
 }
 
-size_t RealMeshRouter::maxMessageLength(const NodeAddress& destination) const {
+size_t RealMeshRouter::singlePacketLength(const NodeAddress& destination) const {
     return RealMeshPacket::maxPayloadFor(ownAddress, destination);
+}
+
+size_t RealMeshRouter::maxMessageLength(const NodeAddress& destination) const {
+    size_t single = singlePacketLength(destination);
+    if (single <= RealMeshSegment::HEADER_SIZE) return single;
+    size_t inParts = RM_MAX_MESSAGE_PARTS * (single - RealMeshSegment::HEADER_SIZE);
+    size_t longest = std::min(inParts, (size_t)RM_MAX_MESSAGE_LENGTH);
+    return std::max(single, longest);
 }
 
 uint32_t RealMeshRouter::originate(MessagePacket& packet, bool trackDelivery) {
@@ -506,7 +575,7 @@ uint32_t RealMeshRouter::originate(MessagePacket& packet, bool trackDelivery) {
             pendingDeliveries.erase(pendingDeliveries.begin());
             stats.messagesFailed++;
             if (deliveryCallback) {
-                deliveryCallback(oldest.packet.header.messageId, oldest.packet.destination, DELIVERY_FAILED);
+                reportDelivery(oldest.packet.header.messageId, oldest.packet.destination, DELIVERY_FAILED);
             }
         }
         PendingDelivery pending;
@@ -652,7 +721,7 @@ void RealMeshRouter::processDeliveries(uint32_t now) {
             stats.messagesFailed++;
             Serial.printf("[ROUTER] Message %08x to %s not delivered\n", id, destination.getFullAddress().c_str());
             if (deliveryCallback) {
-                deliveryCallback(id, destination, DELIVERY_FAILED);
+                reportDelivery(id, destination, DELIVERY_FAILED);
             }
             continue;
         }

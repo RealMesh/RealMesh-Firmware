@@ -6,6 +6,7 @@
 #include "RealMeshRangeTest.h"
 #include "RealMeshInbox.h"
 #include "RealMeshPacket.h"
+#include "RealMeshSegments.h"
 #include "RealMeshRouter.h"
 #include "RealMeshSeenCache.h"
 #include "RealMeshAirtime.h"
@@ -44,22 +45,56 @@ static void testRoundTrip() {
     CHECK(String((char*)q.payload, q.header.payloadLength) == "Pomaze Bog!");
 }
 
+static void resealCrc(std::vector<uint8_t>& bytes) {
+    size_t body = bytes.size() - 2;
+    uint16_t crc = RealMeshPacket::crc16(bytes.data(), body);
+    bytes[body] = crc & 0xFF;
+    bytes[body + 1] = crc >> 8;
+}
+
 static void testRejectsOversizedPayloadLength() {
     NodeAddress a = makeNode("dale", "beograd", 1);
     MessagePacket p = RealMeshPacket::createDataPacket(a, NodeAddress{}, "hi");
     std::vector<uint8_t> bytes = RealMeshPacket::serialize(p);
 
     // A corrupt or hostile packet claims a payload larger than our buffer,
-    // with a checksum that matches the forged header
-    MessageHeader forged = p.header;
-    forged.payloadLength = 255;
-    forged.checksum = 0;
-    forged.checksum = RealMeshPacket::calculateChecksum(forged);
-    memcpy(bytes.data(), &forged, sizeof(forged));
-    bytes.resize(bytes.size() + 255, 0xAA); // enough trailing bytes to "satisfy" the length
+    // with enough trailing bytes and a checksum that matches
+    bytes[11] = 255;
+    bytes.insert(bytes.end() - 2, 255, 0xAA);
+    resealCrc(bytes);
 
     MessagePacket q;
     CHECK(!RealMeshPacket::deserialize(bytes, q));
+}
+
+static void testCompactWireFormat() {
+    NodeAddress a = makeNode("dale", "beograd", 1);
+    NodeAddress b = makeNode("nikola", "zeleznik", 2);
+    MessagePacket p = RealMeshPacket::createDataPacket(a, b, "hi");
+    std::vector<uint8_t> bytes = RealMeshPacket::serialize(p);
+    // 18 fixed + "dale"/"beograd" with UUID + "nikola"/"zeleznik" without + 2
+    CHECK(bytes.size() == 18 + (1 + 4 + 1 + 7 + 8) + (1 + 6 + 1 + 8) + 2);
+    CHECK(bytes[0] == RM_PROTOCOL_VERSION);
+    CHECK(RealMeshPacket::serializedSize(p) == bytes.size());
+
+    // Any flipped bit is caught, header or payload
+    for (size_t i = 0; i < bytes.size(); i++) {
+        std::vector<uint8_t> bad = bytes;
+        bad[i] ^= 0x04;
+        MessagePacket q;
+        CHECK(!RealMeshPacket::deserialize(bad, q));
+    }
+    // Extra or missing bytes are rejected too
+    std::vector<uint8_t> longer = bytes;
+    longer.insert(longer.end() - 2, 'x');
+    resealCrc(longer);
+    MessagePacket q;
+    CHECK(!RealMeshPacket::deserialize(longer, q));
+    // Hop count and limit share one byte
+    p.header.hopCount = 9;
+    p.header.maxHops = 10;
+    CHECK(RealMeshPacket::deserialize(RealMeshPacket::serialize(p), q));
+    CHECK(q.header.hopCount == 9 && q.header.maxHops == 10);
 }
 
 static void testUniqueIdsAcrossPacketTypes() {
@@ -220,6 +255,7 @@ struct SimNode {
     std::vector<Received> inbox;
     std::vector<std::pair<uint32_t, DeliveryState>> deliveries;
     std::vector<MessagePacket> transmitted;
+    RealMeshReassembler parts;   // what RealMeshNode does with long messages
     bool online = true;
 };
 
@@ -244,9 +280,18 @@ struct Sim {
                 return true;
             },
             [raw](const MessagePacket& p, int16_t, float) {
-                raw->inbox.push_back({p.source.getFullAddress(),
-                                      String((const char*)p.payload, p.header.payloadLength),
-                                      p.destination.nodeId.isEmpty()});
+                String text((const char*)p.payload, p.header.payloadLength);
+                if (p.header.routingFlags & ROUTE_SEGMENT) {
+                    uint16_t group; uint8_t index, total;
+                    if (!RealMeshSegment::readHeader(p.payload, p.header.payloadLength, group, index, total)) return;
+                    RealMeshReassembler::Result whole;
+                    String chunk((const char*)p.payload + RealMeshSegment::HEADER_SIZE,
+                                 p.header.payloadLength - RealMeshSegment::HEADER_SIZE);
+                    if (!raw->parts.add(p.source.getInternalAddress(), group, index, total, chunk,
+                                        p.header.messageId, millis(), whole)) return;
+                    text = whole.text;
+                }
+                raw->inbox.push_back({p.source.getFullAddress(), text, p.destination.nodeId.isEmpty()});
             },
             nullptr);
         n->router->setDeliveryCallback([raw](uint32_t id, const NodeAddress&, DeliveryState s) {
@@ -698,9 +743,83 @@ static void testBlePin() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Long messages in parts
+// ---------------------------------------------------------------------------
+
+static void testSplitAndReassemble() {
+    std::string text;
+    for (int i = 0; i < 380; i++) text += (char)('a' + i % 26);
+    std::vector<String> parts = RealMeshSegment::split(String(text), 180);
+    CHECK(parts.size() == 3);
+    size_t total = 0;
+    for (auto& p : parts) { CHECK(p.length() <= 180); total += p.length(); }
+    CHECK(total == text.size());
+    CHECK(RealMeshSegment::split(String(std::string(100, 'x')), 180).empty());   // fits one packet
+    CHECK(RealMeshSegment::split(String(std::string(2000, 'x')), 180).empty());  // too many parts
+
+    uint8_t header[4] = {0, 0, 0, 'x'};
+    RealMeshSegment::writeHeader(header, 0xBEEF, 2, 3);
+    uint16_t group; uint8_t index, count;
+    CHECK(RealMeshSegment::readHeader(header, 4, group, index, count));
+    CHECK(group == 0xBEEF && index == 2 && count == 3);
+    CHECK(!RealMeshSegment::readHeader(header, 3, group, index, count));  // no text
+
+    // Parts arrive out of order, one twice; the text comes out once, whole
+    RealMeshReassembler r;
+    RealMeshReassembler::Result out;
+    CHECK(!r.add("ana", 7, 2, 3, parts[2], 30, 0, out));
+    CHECK(!r.add("ana", 7, 0, 3, parts[0], 10, 10, out));
+    CHECK(!r.add("ana", 7, 0, 3, parts[0], 10, 20, out));
+    CHECK(!r.add("bora", 7, 1, 3, parts[1], 99, 30, out));   // same group, other sender
+    CHECK(r.add("ana", 7, 1, 3, parts[1], 20, 40, out));
+    CHECK(out.text == String(text) && out.firstMessageId == 10);
+    CHECK(r.pendingCount() == 1);
+    // A message that never finishes is forgotten
+    CHECK(!r.add("ceca", 1, 0, 2, "x", 5, 50, out));
+    CHECK(!r.add("deki", 1, 0, 2, "y", 6, 50 + RM_SEGMENT_TIMEOUT_MS + 1, out));
+    CHECK(r.pendingCount() == 1);
+}
+
+static void testLongDirectMessage() {
+    Sim sim;
+    int a = sim.add("ana", "beograd", 1), b = sim.add("bora", "beograd", 2), c = sim.add("ceca", "zemun", 3);
+    sim.link(a, b); sim.link(b, c);
+
+    size_t single = sim[a].router->singlePacketLength(sim[c].address);
+    CHECK(sim[a].router->maxMessageLength(sim[c].address) == RM_MAX_MESSAGE_LENGTH);
+    std::string text;
+    for (int i = 0; i < RM_MAX_MESSAGE_LENGTH; i++) text += (char)('A' + i % 23);
+    uint32_t id = sim[a].router->sendDirectMessage(sim[c].address, String(text));
+    CHECK(id != 0);
+    sim.run(60000);
+    CHECK(sim.countTx(a, MSG_DATA) == (RM_MAX_MESSAGE_LENGTH + single - 4) / (single - 3));
+    CHECK(sim[c].inbox.size() == 1 && sim[c].inbox[0].text == String(text));
+    CHECK(sim[a].deliveries.size() == 1 && sim[a].deliveries[0].first == id &&
+          sim[a].deliveries[0].second == DELIVERY_DELIVERED);
+    CHECK(sim[a].router->getPendingDeliveryCount() == 0);
+    CHECK(sim[a].router->sendDirectMessage(sim[c].address, String(text + "!")) == 0);  // too long
+
+    // Long text on "svet"
+    CHECK(sim[a].router->sendPublicMessage(String(text.substr(0, 300))) != 0);
+    sim.run(30000);
+    CHECK(sim[c].inbox.size() == 2 && sim[c].inbox[1].text == String(text.substr(0, 300)) &&
+          sim[c].inbox[1].broadcast);
+    CHECK(sim[b].inbox.size() == 1);
+
+    // Receiver gone: the long message fails once, not once per part
+    sim[c].online = false;
+    sim[a].deliveries.clear();
+    sim[a].router->sendDirectMessage(sim[c].address, String(text));
+    sim.run(10 * 60 * 1000);
+    CHECK(sim[a].deliveries.size() == 1 && sim[a].deliveries[0].second == DELIVERY_FAILED);
+    CHECK(sim[a].router->getPendingDeliveryCount() == 0);
+}
+
 int main() {
     testRoundTrip();
     testRejectsOversizedPayloadLength();
+    testCompactWireFormat();
     testUniqueIdsAcrossPacketTypes();
     testSeenCache();
     testChecksumComputedWhenSent();
@@ -728,6 +847,8 @@ int main() {
     testFrames();
     testBlePin();
     testRangeTest();
+    testSplitAndReassemble();
+    testLongDirectMessage();
 
     printf("%d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;

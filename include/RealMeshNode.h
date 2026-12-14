@@ -5,6 +5,7 @@
 #include "RealMeshRadio.h"
 #include "RealMeshRouter.h"
 #include "RealMeshPacket.h"
+#include "RealMeshSegments.h"
 #include <Preferences.h>
 
 // ============================================================================
@@ -109,6 +110,7 @@ private:
     // Core components
     RealMeshRadio* radio;
     RealMeshRouter* router;
+    RealMeshReassembler reassembler;   // parts of long messages being received
     Preferences preferences;
     
     // Node identity

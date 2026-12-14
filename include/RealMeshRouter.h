@@ -98,8 +98,11 @@ public:
     bool sendAnnounce();
     uint32_t getLastAnnounce() const { return lastAnnounce; }
 
-    // Longest text that fits in one packet to this destination
+    // Longest text that can be sent to this destination (longer than one
+    // packet: long texts go out in parts)
     size_t maxMessageLength(const NodeAddress& destination) const;
+    // Longest text that fits in one packet
+    size_t singlePacketLength(const NodeAddress& destination) const;
 
     // Routing table
     void addRoute(const NodeAddress& destination, const NodeAddress& nextHop, uint8_t hopCount,
@@ -182,6 +185,20 @@ private:
     std::map<String, SubdomainInfo> subdomains;   // Key: subdomain name
     std::map<uint8_t, Neighbour> neighbours;      // Key: short ID
     std::vector<PendingDelivery> pendingDeliveries;
+
+    // A long message sent in parts: reported once, delivered when every
+    // part is, failed as soon as one part fails
+    struct PartGroup {
+        uint32_t messageId;          // the ID the caller got (first part's)
+        NodeAddress destination;
+        std::vector<uint32_t> waiting;
+        bool failed;
+    };
+    std::vector<PartGroup> partGroups;
+    uint16_t nextPartGroup = 0;
+    uint32_t sendInParts(const NodeAddress& destination, const String& message,
+                         MessagePriority priority, bool trackDelivery);
+    void reportDelivery(uint32_t messageId, const NodeAddress& destination, DeliveryState state);
     std::vector<PendingRepeat> pendingRepeats;
     uint8_t spreadingFactor = RM_SPREADING_FACTOR;
     NetworkStats stats;

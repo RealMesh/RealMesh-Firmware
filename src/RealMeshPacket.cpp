@@ -33,72 +33,106 @@ void RealMeshPacket::seedMessageIds(uint32_t seed) {
     sequenceCounter = (uint16_t)(seed >> 16);
 }
 
+// Wire format, protocol 3 (18 fixed bytes, was 23):
+//   [0] version  [1..4] messageId  [5..6] sequence  [7] type  [8] priority
+//   [9] flags  [10] hopCount<<4 | maxHops  [11] payloadLength  [12] nextHop
+//   [13..15] pathHistory  then source (len+name, len+subdomain, 8-byte UUID),
+//   destination (len+name, len+subdomain, no UUID), payload, CRC-16 of all
+//   bytes before it. The timestamp no longer travels: it only fed the ID.
+static void putU16(std::vector<uint8_t>& b, uint16_t v) { b.push_back(v & 0xFF); b.push_back(v >> 8); }
+static void putU32(std::vector<uint8_t>& b, uint32_t v) { for (int i = 0; i < 4; i++) b.push_back((v >> (8 * i)) & 0xFF); }
+static uint16_t getU16(const uint8_t* p) { return (uint16_t)(p[0] | (p[1] << 8)); }
+static uint32_t getU32(const uint8_t* p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); }
+
+uint16_t RealMeshPacket::crc16(const uint8_t* data, size_t length) {
+    // CRC-16/CCITT-FALSE
+    uint16_t crc = 0xFFFF;
+    for (size_t i = 0; i < length; i++) {
+        crc ^= (uint16_t)data[i] << 8;
+        for (int b = 0; b < 8; b++) {
+            crc = (crc & 0x8000) ? (uint16_t)((crc << 1) ^ 0x1021) : (uint16_t)(crc << 1);
+        }
+    }
+    return crc;
+}
+
 std::vector<uint8_t> RealMeshPacket::serialize(const MessagePacket& packet) {
     std::vector<uint8_t> buffer;
     buffer.reserve(RM_MAX_PACKET_SIZE);
-    
-    // Serialize header (fixed size). The checksum is computed here, on what
-    // is actually sent: relays change hopCount, nextHop and pathHistory, and a
-    // checksum computed only when the packet was created no longer matches.
-    MessageHeader header = packet.header;
-    header.checksum = 0;
-    header.checksum = calculateChecksum(header);
-    const uint8_t* headerPtr = reinterpret_cast<const uint8_t*>(&header);
-    buffer.insert(buffer.end(), headerPtr, headerPtr + sizeof(MessageHeader));
-    
-    // Serialize source address
+    const MessageHeader& h = packet.header;
+
+    buffer.push_back(h.protocolVersion);
+    putU32(buffer, h.messageId);
+    putU16(buffer, h.sequenceNumber);
+    buffer.push_back(h.messageType);
+    buffer.push_back(h.priority);
+    buffer.push_back(h.routingFlags);
+    buffer.push_back((uint8_t)((std::min<uint8_t>(h.hopCount, 15) << 4) | std::min<uint8_t>(h.maxHops, 15)));
+    buffer.push_back(h.payloadLength);
+    buffer.push_back(h.nextHop);
+    buffer.insert(buffer.end(), h.pathHistory, h.pathHistory + RM_PATH_HISTORY_SIZE);
+
     serializeNodeAddress(buffer, packet.source);
-    
-    // Serialize destination address  
-    serializeNodeAddress(buffer, packet.destination);
-    
-    // Serialize payload
-    buffer.insert(buffer.end(), packet.payload, packet.payload + packet.header.payloadLength);
-    
+    serializeString(buffer, packet.destination.nodeId);
+    serializeString(buffer, packet.destination.subdomain);
+
+    buffer.insert(buffer.end(), packet.payload, packet.payload + h.payloadLength);
+
+    // The checksum covers everything relays may change (hops, nextHop,
+    // path), so it is computed here, on what is actually sent
+    putU16(buffer, crc16(buffer.data(), buffer.size()));
     return buffer;
 }
 
 bool RealMeshPacket::deserialize(const std::vector<uint8_t>& data, MessagePacket& packet) {
-    if (data.size() < sizeof(MessageHeader)) {
+    if (data.size() < RM_HEADER_SIZE) {
         return false;
     }
-    
+    size_t bodyLength = data.size() - 2;
+    uint16_t sent = getU16(data.data() + bodyLength);
+    if (crc16(data.data(), bodyLength) != sent) {
+        return false;
+    }
+
     const uint8_t* ptr = data.data();
-    size_t remaining = data.size();
-    
-    // Deserialize header
-    memcpy(&packet.header, ptr, sizeof(MessageHeader));
-    ptr += sizeof(MessageHeader);
-    remaining -= sizeof(MessageHeader);
-    
-    // Validate header checksum
-    if (!validateChecksum(packet.header)) {
-        return false;
-    }
-    
+    MessageHeader& h = packet.header;
+    h = {};
+    h.protocolVersion = ptr[0];
+    h.messageId = getU32(ptr + 1);
+    h.sequenceNumber = getU16(ptr + 5);
+    h.messageType = ptr[7];
+    h.priority = ptr[8];
+    h.routingFlags = ptr[9];
+    h.hopCount = ptr[10] >> 4;
+    h.maxHops = ptr[10] & 0x0F;
+    h.payloadLength = ptr[11];
+    h.nextHop = ptr[12];
+    memcpy(h.pathHistory, ptr + 13, RM_PATH_HISTORY_SIZE);
+    h.checksum = sent;
+    h.timestamp = millis() / 1000; // receive time; the sender's time isn't sent
+
     // Reject payloads that don't fit our buffer (payloadLength is untrusted
     // radio input; without this check memcpy below can overflow packet.payload)
-    if (packet.header.payloadLength > RM_MAX_PAYLOAD_SIZE) {
+    if (h.payloadLength > RM_MAX_PAYLOAD_SIZE) {
         return false;
     }
-    
-    // Deserialize source address
+
+    ptr += RM_HEADER_SIZE - 2;
+    size_t remaining = bodyLength - (RM_HEADER_SIZE - 2);
+
     if (!deserializeNodeAddress(ptr, remaining, packet.source)) {
         return false;
     }
-    
-    // Deserialize destination address
-    if (!deserializeNodeAddress(ptr, remaining, packet.destination)) {
+    packet.destination = NodeAddress{};
+    if (!deserializeString(ptr, remaining, packet.destination.nodeId) ||
+        !deserializeString(ptr, remaining, packet.destination.subdomain)) {
         return false;
     }
-    
-    // Deserialize payload
-    if (remaining < packet.header.payloadLength) {
+
+    if (remaining != h.payloadLength) {
         return false;
     }
-    
-    memcpy(packet.payload, ptr, packet.header.payloadLength);
-    
+    memcpy(packet.payload, ptr, h.payloadLength);
     return true;
 }
 
@@ -116,13 +150,12 @@ uint32_t RealMeshPacket::generateMessageId(const NodeAddress& source, uint32_t t
 }
 
 size_t RealMeshPacket::serializedSize(const MessagePacket& packet) {
-    auto addressSize = [](const NodeAddress& a) {
+    auto nameSize = [](const NodeAddress& a) {
         return 1 + std::min((size_t)a.nodeId.length(), (size_t)255) +
-               1 + std::min((size_t)a.subdomain.length(), (size_t)255) +
-               RM_UUID_LENGTH;
+               1 + std::min((size_t)a.subdomain.length(), (size_t)255);
     };
-    return sizeof(MessageHeader) + addressSize(packet.source) +
-           addressSize(packet.destination) + packet.header.payloadLength;
+    return RM_HEADER_SIZE + nameSize(packet.source) + RM_UUID_LENGTH +
+           nameSize(packet.destination) + packet.header.payloadLength;
 }
 
 size_t RealMeshPacket::maxPayloadFor(const NodeAddress& source, const NodeAddress& destination) {
@@ -133,25 +166,6 @@ size_t RealMeshPacket::maxPayloadFor(const NodeAddress& source, const NodeAddres
     size_t overhead = serializedSize(probe);
     if (overhead >= RM_MAX_PACKET_SIZE) return 0;
     return std::min((size_t)(RM_MAX_PACKET_SIZE - overhead), (size_t)RM_MAX_PAYLOAD_SIZE);
-}
-
-bool RealMeshPacket::validateChecksum(const MessageHeader& header) {
-    MessageHeader temp = header;
-    uint16_t originalChecksum = temp.checksum;
-    temp.checksum = 0;
-    
-    return calculateChecksum(temp) == originalChecksum;
-}
-
-uint16_t RealMeshPacket::calculateChecksum(const MessageHeader& header) {
-    const uint8_t* data = reinterpret_cast<const uint8_t*>(&header);
-    uint32_t sum = 0;
-    
-    for (size_t i = 0; i < sizeof(MessageHeader) - sizeof(uint16_t); i++) {
-        sum += data[i];
-    }
-    
-    return (uint16_t)(sum & 0xFFFF);
 }
 
 MessagePacket RealMeshPacket::createDataPacket(
@@ -188,8 +202,6 @@ MessagePacket RealMeshPacket::createDataPacket(
     packet.source = source;
     packet.destination = destination;
     
-    // Calculate checksum
-    packet.header.checksum = calculateChecksum(packet.header);
     
     return packet;
 }
@@ -218,8 +230,6 @@ MessagePacket RealMeshPacket::createHeartbeatPacket(const NodeAddress& source, c
     packet.source = source;
     packet.destination = {}; // Empty destination = broadcast
     
-    // Calculate checksum
-    packet.header.checksum = calculateChecksum(packet.header);
     
     return packet;
 }
@@ -250,8 +260,6 @@ MessagePacket RealMeshPacket::createAckPacket(
     packet.source = source;
     packet.destination = destination;
     
-    // Calculate checksum
-    packet.header.checksum = calculateChecksum(packet.header);
     
     return packet;
 }
@@ -283,8 +291,6 @@ MessagePacket RealMeshPacket::createNameConflictPacket(
     packet.source = source;
     packet.destination = conflictingNode;
     
-    // Calculate checksum
-    packet.header.checksum = calculateChecksum(packet.header);
     
     return packet;
 }
