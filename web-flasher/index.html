@@ -6,32 +6,278 @@
   <title>RealMesh: инсталирање фирмвера</title>
   <script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
   <style>
-    body { font-family: system-ui, sans-serif; max-width: 40rem; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; color: #1b1b1b; }
-    h1 { font-size: 1.6rem; }
-    .note { background: #fff4e5; border-left: 4px solid #f0a020; padding: .6rem 1rem; }
-    code { background: #f2f2f2; padding: 0 .3rem; }
-    esp-web-install-button { display: block; margin: 1.5rem 0; }
+    :root { --accent: #1f6feb; --line: #d0d7de; --soft: #f6f8fa; }
+    * { box-sizing: border-box; }
+    body { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; max-width: 46rem; margin: 0 auto; padding: 1.5rem 1rem 4rem; line-height: 1.5; color: #1f2328; }
+    h1 { font-size: 1.7rem; margin-bottom: .2rem; }
+    .lead { color: #59636e; margin-top: 0; }
+    section.step { border: 1px solid var(--line); border-radius: 12px; padding: 1rem 1.2rem; margin: 1.2rem 0; }
+    section.step h2 { font-size: 1.15rem; margin: 0 0 .6rem; display: flex; gap: .6rem; align-items: center; }
+    .num { background: var(--accent); color: #fff; border-radius: 50%; width: 1.7rem; height: 1.7rem; display: inline-flex; align-items: center; justify-content: center; font-size: .95rem; flex: none; }
+    .box { display: block; border-radius: 8px; padding: .6rem .9rem; margin: .6rem 0; }
+    .ok { background: #dafbe1; color: #0f5323; }
+    .bad { background: #ffebe9; color: #82071e; }
+    .warn { background: #fff8c5; color: #4d2d00; }
+    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr)); gap: .7rem; margin: .4rem 0; }
+    .card { border: 2px solid var(--line); border-radius: 10px; padding: .7rem .9rem; cursor: pointer; background: #fff; text-align: left; font: inherit; color: inherit; }
+    .card[aria-pressed="true"] { border-color: var(--accent); background: #ddf4ff; }
+    .card strong { display: block; margin-bottom: .2rem; }
+    .card small { color: #59636e; }
+    button.main, esp-web-install-button button { background: var(--accent); color: #fff; border: 0; border-radius: 8px; padding: .75rem 1.4rem; font-size: 1.05rem; cursor: pointer; }
+    button.second { background: #fff; color: var(--accent); border: 1px solid var(--accent); border-radius: 8px; padding: .5rem 1rem; font-size: .95rem; cursor: pointer; }
+    button:disabled { opacity: .5; cursor: default; }
+    label { display: block; margin: .5rem 0 .2rem; font-weight: 600; }
+    input[type=text] { width: 100%; padding: .5rem .6rem; border: 1px solid var(--line); border-radius: 6px; font: inherit; }
+    .row { display: flex; gap: .6rem; flex-wrap: wrap; align-items: center; margin-top: .7rem; }
+    .hint { color: #59636e; font-size: .9rem; }
+    .pin { font-size: 2rem; letter-spacing: .3rem; font-weight: 700; font-family: ui-monospace, monospace; }
+    pre#log { background: #0d1117; color: #e6edf3; border-radius: 8px; padding: .7rem; height: 14rem; overflow: auto; font-size: .8rem; white-space: pre-wrap; margin: .6rem 0 .4rem; }
+    details { margin: .5rem 0; }
+    summary { cursor: pointer; font-weight: 600; }
+    code { background: var(--soft); padding: 0 .3rem; border-radius: 4px; }
+    .hidden { display: none; }
   </style>
 </head>
 <body>
-  <h1>RealMesh фирмвер за Heltec Wireless Paper</h1>
-  <p>Верзија <strong id="version">VERSION</strong>. Прикључи чвор USB кабелом и притисни дугме испод.
-     Ради у Chrome-у и Edge-у на рачунару (Web Serial).</p>
+  <h1>RealMesh</h1>
+  <p class="lead">Инсталирај фирмвер на свој чвор за неколико минута. Верзија <strong>VERSION</strong>.</p>
 
-  <esp-web-install-button manifest="manifest.json">
-    <button slot="activate">Инсталирај RealMesh</button>
-    <span slot="unsupported">Овај прегледач не подржава Web Serial. Отвори страницу у Chrome-у или Edge-у на рачунару.</span>
-    <span slot="not-allowed">Страница мора да се отвори преко https.</span>
-  </esp-web-install-button>
+  <section class="step">
+    <h2><span class="num">1</span> Шта ти треба</h2>
+    <ul>
+      <li>Чвор <strong>Heltec Wireless Paper</strong> са антеном. Не укључуј чвор без антене, радио може да се оштети.</li>
+      <li>USB-C кабел који преноси податке (неки кабели само пуне).</li>
+      <li>Рачунар са прегледачем <strong>Chrome</strong> или <strong>Edge</strong>.</li>
+    </ul>
+    <div id="browserCheck" class="box"></div>
+  </section>
 
-  <p class="note">Сви чворови у мрежи морају да имају исту верзију фирмвера и исти радио профил,
-     иначе се неће чути.</p>
+  <section class="step">
+    <h2><span class="num">2</span> Изабери уређај и улогу</h2>
+    <div class="cards" id="devices">
+      <button class="card" aria-pressed="true" data-device="heltec_wireless_paper">
+        <strong>Heltec Wireless Paper</strong>
+        <small>ESP32-S3, LoRa 868 MHz, e-ink екран 2,13"</small>
+      </button>
+    </div>
+    <p class="hint">Остали уређаји стижу касније.</p>
+    <div class="cards" id="roles">
+      <button class="card" aria-pressed="true" data-role="client">
+        <strong>Клијентски чвор</strong>
+        <small>Носиш га са собом и користиш са телефоном. Штеди батерију.</small>
+      </button>
+      <button class="card" aria-pressed="false" data-role="backbone">
+        <strong>Магистрални чвор</strong>
+        <small>Стоји на једном месту, по могућству високо, увек укључен. Преноси поруке за остале.</small>
+      </button>
+    </div>
+    <p class="hint">Улога се уписује у кораку 4. Касније може да се промени у апликацији.</p>
+  </section>
 
-  <h2>Савети</h2>
-  <ul>
-    <li>Ако се чвор не појави у листи, држи дугме <code>PRG</code> (BOOT) док прикључујеш кабел.</li>
-    <li>Име и подешавања чвора остају сачувани. Ако при инсталацији изабереш брисање уређаја, чвор креће од почетка.</li>
-    <li>Чвор који већ има RealMesh може да се ажурира и из апликације, преко Bluetooth-а, са фајлом <code>realmesh-ota.bin</code>.</li>
-  </ul>
+  <section class="step">
+    <h2><span class="num">3</span> Инсталирај</h2>
+    <p>Прикључи чвор кабелом, притисни дугме и изабери чвор са листе.</p>
+    <esp-web-install-button manifest="manifest.json" id="install">
+      <button slot="activate">Инсталирај RealMesh VERSION</button>
+      <span slot="unsupported"></span>
+      <span slot="not-allowed"><span class="box bad">Страница мора да се отвори преко https.</span></span>
+    </esp-web-install-button>
+    <div class="box warn">Док траје инсталација, не искључуј кабел и не затварај страницу. Траје око минут.</div>
+    <p class="hint">При првој инсталацији изабери <strong>брисање уређаја</strong> (Erase). Ако чвор већ има RealMesh, остави брисање искључено и подешавања остају.</p>
+    <details>
+      <summary>Чвор се не појављује на листи</summary>
+      <ul>
+        <li>Пробај други кабел или други USB прикључак.</li>
+        <li>Држи дугме <code>PRG</code> на чвору, прикључи кабел, па пусти дугме. Чвор тада чека нови фирмвер.</li>
+        <li>Windows 10 и 11, macOS и Linux препознају чвор без драјвера. На Linux-у, ако пише да нема дозволе, додај свог корисника у групу <code>dialout</code> и пријави се поново.</li>
+        <li>Затвори друге програме који користе серијски порт (Arduino IDE, PlatformIO монитор).</li>
+      </ul>
+    </details>
+  </section>
+
+  <section class="step">
+    <h2><span class="num">4</span> Прво подешавање</h2>
+    <p>Кад се инсталација заврши, затвори прозор инсталације и повежи се са чвором овде.</p>
+    <div class="row">
+      <button class="main" id="connect">Повежи се са чвором</button>
+      <span id="connState" class="hint">Није повезано</span>
+    </div>
+
+    <div id="setup" class="hidden">
+      <label for="nodeName">Име чвора</label>
+      <input type="text" id="nodeName" placeholder="нпр. marko" maxlength="20" autocomplete="off">
+      <label for="place">Место (група чворова, нпр. град или крај)</label>
+      <input type="text" id="place" placeholder="нпр. zemun" maxlength="20" autocomplete="off">
+      <p class="hint">Од 3 до 20 знакова: латинична слова без квачица, бројеви, <code>-</code> и <code>_</code>. Адреса чвора биће <strong id="addrPreview">име@место</strong>.</p>
+      <div id="setupError" class="box bad hidden"></div>
+      <div class="row">
+        <button class="main" id="save">Сачувај и поново покрени</button>
+        <button class="second" id="showPin">Прикажи PIN</button>
+      </div>
+      <div id="pinBox" class="hidden">
+        <p>PIN за упаривање телефона:</p>
+        <div class="pin" id="pin"></div>
+        <p class="hint">PIN се види и на екрану чвора кад се телефон први пут повеже.</p>
+      </div>
+      <details>
+        <summary>Конзола чвора</summary>
+        <pre id="log"></pre>
+        <div class="row">
+          <input type="text" id="cmd" placeholder="наредба, нпр. help или status" style="flex:1">
+          <button class="second" id="sendCmd">Пошаљи</button>
+        </div>
+      </details>
+    </div>
+  </section>
+
+  <section class="step">
+    <h2><span class="num">5</span> Упари телефон</h2>
+    <ol>
+      <li>Инсталирај апликацију RealMesh за Android са <a href="https://github.com/RealMesh/RealMesh-Mobile/releases/latest">странице издања</a>.</li>
+      <li>Укључи Bluetooth и отвори апликацију. Чвор се појављује као <code>RealMesh-…</code>.</li>
+      <li>Кад телефон затражи, унеси PIN из корака 4. Тражи се само први пут.</li>
+    </ol>
+    <div class="box warn">Сви чворови у истој мрежи морају да имају исту верзију фирмвера и исти радио профил, иначе се неће чути.</div>
+    <p class="hint">Касније ажурирање може и из апликације, преко Bluetooth-а, са фајлом <a href="realmesh-ota.bin">realmesh-ota.bin</a>.</p>
+  </section>
+
+<script>
+  const $ = (id) => document.getElementById(id);
+  const NAME_RE = /^[A-Za-z0-9_-]{3,20}$/;
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  let role = 'client';
+
+  // 1. Browser check
+  const check = $('browserCheck');
+  if (!('serial' in navigator)) {
+    const mobile = /Android|iPhone|iPad/i.test(navigator.userAgent);
+    check.className = 'box bad';
+    check.textContent = mobile
+      ? 'Инсталирање ради само на рачунару. Отвори ову страницу у Chrome-у или Edge-у на рачунару.'
+      : 'Овај прегледач не може да приступи USB уређајима. Отвори страницу у Chrome-у или Edge-у.';
+    $('connect').disabled = true;
+  } else if (!window.isSecureContext) {
+    check.className = 'box bad';
+    check.textContent = 'Страница мора да се отвори преко https.';
+  } else {
+    check.className = 'box ok';
+    check.textContent = 'Прегледач је у реду.';
+  }
+
+  // 2. Device and role pickers
+  function picker(containerId, onPick) {
+    const cards = $(containerId).querySelectorAll('.card');
+    cards.forEach((c) => c.addEventListener('click', () => {
+      cards.forEach((o) => o.setAttribute('aria-pressed', o === c ? 'true' : 'false'));
+      onPick(c);
+    }));
+  }
+  picker('devices', () => {});
+  picker('roles', (c) => { role = c.dataset.role; });
+
+  // 4. Serial console and first setup
+  let port = null, writer = null, buffer = '';
+  const log = $('log');
+  const encoder = new TextEncoder();
+
+  function addLog(text) {
+    log.textContent += text;
+    if (log.textContent.length > 20000) log.textContent = log.textContent.slice(-15000);
+    log.scrollTop = log.scrollHeight;
+  }
+
+  function onLine(line) {
+    const m = line.match(/Pairing PIN:\s*(\d{6})/);
+    if (m) {
+      $('pin').textContent = m[1];
+      $('pinBox').classList.remove('hidden');
+    }
+  }
+
+  async function readLoop() {
+    const decoder = new TextDecoderStream();
+    port.readable.pipeTo(decoder.writable).catch(() => {});
+    const reader = decoder.readable.getReader();
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        addLog(value);
+        buffer += value;
+        let i;
+        while ((i = buffer.indexOf('\n')) >= 0) {
+          onLine(buffer.slice(0, i));
+          buffer = buffer.slice(i + 1);
+        }
+      }
+    } catch (e) {
+      // The node rebooted or the cable was pulled
+    }
+    $('connState').textContent = 'Веза је прекинута. Повежи се поново кад чвор стане.';
+    $('connect').disabled = false;
+    port = null; writer = null;
+  }
+
+  async function send(command) {
+    if (!writer) return;
+    addLog('> ' + command + '\n');
+    await writer.write(encoder.encode(command + '\n'));
+  }
+
+  $('connect').addEventListener('click', async () => {
+    try {
+      port = await navigator.serial.requestPort({ filters: [{ usbVendorId: 0x303a }] });
+      await port.open({ baudRate: 115200 });
+    } catch (e) {
+      port = null;
+      if (e && e.name !== 'NotFoundError') {
+        $('connState').textContent = 'Повезивање није успело. Затвори прозор инсталације и друге програме који користе чвор, па пробај поново.';
+      }
+      return;
+    }
+    writer = port.writable.getWriter();
+    $('connState').textContent = 'Повезано';
+    $('connect').disabled = true;
+    $('setup').classList.remove('hidden');
+    readLoop();
+    await wait(500);
+    send('pin');
+  });
+
+  function updatePreview() {
+    const n = $('nodeName').value.trim() || 'име';
+    const p = $('place').value.trim() || 'место';
+    $('addrPreview').textContent = n + '@' + p;
+  }
+  $('nodeName').addEventListener('input', updatePreview);
+  $('place').addEventListener('input', updatePreview);
+
+  $('save').addEventListener('click', async () => {
+    const name = $('nodeName').value.trim();
+    const place = $('place').value.trim();
+    const err = $('setupError');
+    if (!NAME_RE.test(name) || !NAME_RE.test(place)) {
+      err.textContent = 'Име и место морају да имају од 3 до 20 знакова: латинична слова, бројеви, - или _.';
+      err.classList.remove('hidden');
+      return;
+    }
+    if (!writer) {
+      err.textContent = 'Прво се повежи са чвором.';
+      err.classList.remove('hidden');
+      return;
+    }
+    err.classList.add('hidden');
+    await send('name ' + name + ' ' + place);
+    await wait(300);
+    await send('role ' + role);
+    await wait(300);
+    await send('reboot');
+    $('connState').textContent = 'Чвор се поново покреће као ' + name + '@' + place + '.';
+  });
+
+  $('showPin').addEventListener('click', () => send('pin'));
+  $('sendCmd').addEventListener('click', () => { const c = $('cmd').value.trim(); if (c) { send(c); $('cmd').value = ''; } });
+  $('cmd').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('sendCmd').click(); });
+</script>
 </body>
 </html>
