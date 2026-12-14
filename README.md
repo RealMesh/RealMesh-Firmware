@@ -57,7 +57,7 @@ See [ROADMAP.md](ROADMAP.md) for what is done and what comes next.
 - Message queue and delivery tracking
 - Direct messages encrypted end to end (X25519 key exchange, AES-128-CCM).
   Keys are pinned on first use; a changed key is reported, and both people can
-  compare a 12-digit security code (`code`)
+  compare a security code of 12 characters, like `3FA2 91C0 7D4E` (`code`)
 - Range test: a series of traceroutes to one node with loss and signal stats
 - CLI and BLE API interfaces
 
