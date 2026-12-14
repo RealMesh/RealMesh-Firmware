@@ -1204,7 +1204,7 @@ void controlMqtt(const String& args) {
   rest = space < 0 ? String("") : rest.substring(space + 1);
   rest.trim();
   // Splits the rest into words (passwords with spaces can be set from the app)
-  auto word = [&rest](int n) -> String {
+  auto argAt = [&rest](int n) -> String {
     String r = rest;
     for (int i = 0; i < n; i++) {
       int sp = r.indexOf(' ');
@@ -1218,13 +1218,13 @@ void controlMqtt(const String& args) {
   bool change = true;
   if (action == "on") cfg.enabled = true;
   else if (action == "off") cfg.enabled = false;
-  else if (action == "wifi") { cfg.ssid = word(0); cfg.wifiPass = word(1); }
+  else if (action == "wifi") { cfg.ssid = argAt(0); cfg.wifiPass = argAt(1); }
   else if (action == "server") {
-    cfg.host = word(0);
-    if (!word(1).isEmpty()) cfg.port = (uint16_t)word(1).toInt();
-    cfg.user = word(2);
-    cfg.pass = word(3);
-  } else if (action == "prefix") cfg.prefix = word(0);
+    cfg.host = argAt(0);
+    if (!argAt(1).isEmpty()) cfg.port = (uint16_t)argAt(1).toInt();
+    cfg.user = argAt(2);
+    cfg.pass = argAt(3);
+  } else if (action == "prefix") cfg.prefix = argAt(0);
   else change = false;
   if (change && !bridge.save(cfg)) {
     Serial.println("Not saved: turning it on needs Wi-Fi (mqtt wifi) and a server (mqtt server); the prefix can't hold # + / or spaces");
