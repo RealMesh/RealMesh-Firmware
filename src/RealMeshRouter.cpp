@@ -50,6 +50,7 @@ void RealMeshRouter::loop() {
 
     processDeliveries(now);
     processRepeats(now);
+    processTraces(now);
     txQueue.dropExpired(now, RM_MESSAGE_MAX_AGE);
     pumpTxQueue(now);
 
@@ -96,13 +97,19 @@ bool RealMeshRouter::processIncomingPacket(const MessagePacket& packet, int16_t 
             case MSG_DATA:
                 handleDataMessage(packet, rssi, snr);
                 // Broadcasts are for everyone: deliver, then pass them on
-                return isBroadcast(packet) ? queueRelay(packet, snr) : false;
+                return isBroadcast(packet) ? queueRelay(packet, rssi, snr) : false;
             case MSG_HEARTBEAT:
                 handleAnnounce(packet);
-                return queueRelay(packet, snr);
+                return queueRelay(packet, rssi, snr);
             case MSG_ACK:
             case MSG_NACK:
                 handleAckMessage(packet);
+                return false;
+            case MSG_TRACE:
+                handleTrace(packet, rssi, snr);
+                return false;
+            case MSG_TRACE_REPLY:
+                handleTraceReply(packet, rssi, snr);
                 return false;
             default:
                 // Control, route and name-conflict messages: phase 2 (ROADMAP.md)
@@ -112,7 +119,7 @@ bool RealMeshRouter::processIncomingPacket(const MessagePacket& packet, int16_t 
         }
     }
 
-    return queueRelay(packet, snr);
+    return queueRelay(packet, rssi, snr);
 }
 
 void RealMeshRouter::learnFromPacket(const MessagePacket& packet, int16_t rssi, float snr) {
@@ -222,7 +229,7 @@ void RealMeshRouter::handleAckMessage(const MessagePacket& packet) {
     }
 }
 
-bool RealMeshRouter::queueRelay(const MessagePacket& packet, float snr) {
+bool RealMeshRouter::queueRelay(const MessagePacket& packet, int16_t rssi, float snr) {
     // Hop limit and loops
     if (packet.header.hopCount + 1 >= packet.header.maxHops) return false;  // maxHops = farthest distance in hops
     if (isInPathHistory(packet, ownAddress)) return false;
@@ -252,6 +259,10 @@ bool RealMeshRouter::queueRelay(const MessagePacket& packet, float snr) {
         }
     }
     addToPathHistory(forward);
+    if (forward.header.messageType == MSG_TRACE || forward.header.messageType == MSG_TRACE_REPLY) {
+        // Traceroute: say who we are and how well we heard the last hop
+        appendTraceHop(forward, shortId(ownAddress), rssi, snr);
+    }
 
     uint32_t now = millis();
     uint32_t delay;
@@ -308,6 +319,136 @@ uint32_t RealMeshRouter::sendEmergencyMessage(const String& message, uint8_t rep
         pendingRepeats.push_back({packet, millis() + RM_SOS_REPEAT_INTERVAL_MS, repeats});
     }
     return id;
+}
+
+// ----------------------------------------------------------------------------
+// Traceroute
+// ----------------------------------------------------------------------------
+//
+// Request payload: one 3-byte record per node that received it on the way
+// (relays and the target): short ID, -RSSI, SNR*4.
+// Reply payload: request ID (4 bytes, little endian), number of forward
+// records, the forward records, then one record per node that received the
+// reply on the way back (relays and finally us).
+
+static const size_t TRACE_RECORD_SIZE = 3;
+static const size_t TRACE_REPLY_HEADER = 5;
+
+bool RealMeshRouter::appendTraceHop(MessagePacket& packet, uint8_t id, int16_t rssi, float snr) {
+    size_t room = RealMeshPacket::maxPayloadFor(packet.source, packet.destination);
+    size_t len = packet.header.payloadLength;
+    if (len + TRACE_RECORD_SIZE > room) return false;
+    int r = -rssi;
+    if (r < 0) r = 0;
+    if (r > 255) r = 255;
+    int q = (int)(snr * 4.0f + (snr >= 0 ? 0.5f : -0.5f));
+    if (q < -128) q = -128;
+    if (q > 127) q = 127;
+    packet.payload[len] = id;
+    packet.payload[len + 1] = (uint8_t)r;
+    packet.payload[len + 2] = (uint8_t)(int8_t)q;
+    packet.header.payloadLength = len + TRACE_RECORD_SIZE;
+    return true;
+}
+
+TraceHop RealMeshRouter::readTraceHop(const uint8_t* record) {
+    TraceHop hop;
+    hop.id = record[0];
+    hop.rssi = -(int16_t)record[1];
+    hop.snr = (int8_t)record[2] / 4.0f;
+    return hop;
+}
+
+uint32_t RealMeshRouter::sendTrace(const NodeAddress& destination) {
+    if (!destination.isValid() || destination.getFullAddress() == ownAddress.getFullAddress()) return 0;
+    if (pendingTraces.size() >= RM_MAX_PENDING_TRACES) return 0;
+    MessagePacket packet = RealMeshPacket::createDataPacket(ownAddress, destination, "", PRIORITY_DIRECT);
+    packet.header.messageType = MSG_TRACE;
+    packet.header.payloadLength = 0;
+    uint32_t id = originate(packet, false);
+    if (id) {
+        // Long enough for the request to get there and the answer to come
+        // back over the same number of hops
+        pendingTraces.push_back({id, destination, millis() + 2 * ackTimeoutFor(packet)});
+    }
+    return id;
+}
+
+void RealMeshRouter::handleTrace(const MessagePacket& packet, int16_t rssi, float snr) {
+    MessagePacket request = packet;
+    appendTraceHop(request, shortId(ownAddress), rssi, snr);
+    size_t forwardRecords = request.header.payloadLength / TRACE_RECORD_SIZE;
+
+    MessagePacket reply = RealMeshPacket::createDataPacket(ownAddress, packet.source, "", PRIORITY_DIRECT);
+    reply.header.messageType = MSG_TRACE_REPLY;
+    size_t room = RealMeshPacket::maxPayloadFor(reply.source, reply.destination);
+    if (room < TRACE_REPLY_HEADER) return;
+    size_t maxForward = (room - TRACE_REPLY_HEADER) / TRACE_RECORD_SIZE;
+    if (forwardRecords > maxForward) forwardRecords = maxForward;
+    uint32_t requestId = packet.header.messageId;
+    reply.payload[0] = requestId & 0xFF;
+    reply.payload[1] = (requestId >> 8) & 0xFF;
+    reply.payload[2] = (requestId >> 16) & 0xFF;
+    reply.payload[3] = (requestId >> 24) & 0xFF;
+    reply.payload[4] = (uint8_t)forwardRecords;
+    memcpy(reply.payload + TRACE_REPLY_HEADER, request.payload, forwardRecords * TRACE_RECORD_SIZE);
+    reply.header.payloadLength = TRACE_REPLY_HEADER + forwardRecords * TRACE_RECORD_SIZE;
+
+    Serial.printf("[ROUTER] Trace from %s, %u hops\n", packet.source.getFullAddress().c_str(),
+                  (unsigned)forwardRecords);
+    prepareRouting(reply);  // we just learned the way back from the request
+    seenPackets.checkAndRemember(ownAddress.uuid.bytes, RM_UUID_LENGTH, packetKey(reply), millis());
+    enqueue(reply, millis() + randomBelow(RM_RELAY_JITTER_MS), false, false);
+}
+
+void RealMeshRouter::handleTraceReply(const MessagePacket& packet, int16_t rssi, float snr) {
+    if (packet.header.payloadLength < TRACE_REPLY_HEADER) return;
+    const uint8_t* p = packet.payload;
+    uint32_t requestId = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+    size_t forwardRecords = p[4];
+    size_t len = packet.header.payloadLength;
+    if (TRACE_REPLY_HEADER + forwardRecords * TRACE_RECORD_SIZE > len) return;
+
+    auto it = pendingTraces.begin();
+    while (it != pendingTraces.end() && it->id != requestId) ++it;
+    if (it == pendingTraces.end()) return;  // not ours, or already timed out
+    NodeAddress target = it->target;
+    pendingTraces.erase(it);
+
+    std::vector<TraceHop> forward, back;
+    size_t offset = TRACE_REPLY_HEADER;
+    for (size_t i = 0; i < forwardRecords; i++, offset += TRACE_RECORD_SIZE) {
+        forward.push_back(readTraceHop(p + offset));
+    }
+    for (; offset + TRACE_RECORD_SIZE <= len; offset += TRACE_RECORD_SIZE) {
+        back.push_back(readTraceHop(p + offset));
+    }
+    // The last step back is how we heard the final transmitter
+    back.push_back({shortId(ownAddress), rssi, snr});
+
+    if (traceCallback) traceCallback(requestId, target, true, forward, back);
+}
+
+void RealMeshRouter::processTraces(uint32_t now) {
+    for (size_t i = 0; i < pendingTraces.size();) {
+        if ((int32_t)(now - pendingTraces[i].deadline) < 0) {
+            i++;
+            continue;
+        }
+        PendingTrace expired = pendingTraces[i];
+        pendingTraces.erase(pendingTraces.begin() + i);
+        if (traceCallback) traceCallback(expired.id, expired.target, false, {}, {});
+    }
+}
+
+NodeAddress RealMeshRouter::addressForShortId(uint8_t id) const {
+    if (id == shortId(ownAddress)) return ownAddress;
+    auto n = neighbours.find(id);
+    if (n != neighbours.end() && n->second.address.isValid()) return n->second.address;
+    for (const auto& kv : routingTable) {
+        if (shortId(kv.second.destination) == id) return kv.second.destination;
+    }
+    return NodeAddress();
 }
 
 void RealMeshRouter::processRepeats(uint32_t now) {

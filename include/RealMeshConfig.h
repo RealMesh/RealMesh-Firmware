@@ -132,6 +132,7 @@
 #define RM_MAX_RETRY_ATTEMPTS      3        // retries after the first send
 #define RM_SOS_REPEATS             2        // SOS is sent again this many times
 #define RM_SOS_REPEAT_INTERVAL_MS  30000    // ... this far apart
+#define RM_MAX_PENDING_TRACES      4        // traceroutes waiting for an answer
 #define RM_SOS_HOLD_MS             3000     // hold the USR button this long for SOS
 #define RM_CONGESTION_THRESHOLD    80       // Percentage
 #define RM_UUID_LENGTH             8        // bytes

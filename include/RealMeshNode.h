@@ -64,6 +64,10 @@ public:
     uint32_t sendMessage(const String& targetAddress, const String& message);
     uint32_t sendPublicMessage(const String& message);
     uint32_t sendEmergencyMessage(const String& message, uint8_t repeats = 0);
+    // Traceroute to name@subdomain. Returns the trace ID, or 0 (see getLastSendError)
+    uint32_t sendTrace(const String& targetAddress);
+    // Full address of a node known by its short ID, or "?xx" with its hex ID
+    String nameForShortId(uint8_t id) const;
     // SOS to everyone with the last position the phone sent, repeated a
     // few times (RM_SOS_REPEATS) so nodes that missed it hear it later
     uint32_t sendSOS();
@@ -80,6 +84,8 @@ public:
     
     void setOnMessageReceived(OnMessageReceived callback) { messageReceivedCallback = callback; }
     void setOnDeliveryUpdate(OnDeliveryUpdate callback) { deliveryUpdateCallback = callback; }
+    typedef RealMeshRouter::OnTraceResult OnTraceResult;
+    void setOnTraceResult(OnTraceResult callback) { traceResultCallback = callback; }
     void setOnNetworkEvent(OnNetworkEvent callback) { networkEventCallback = callback; }
     void setOnStateChanged(OnStateChanged callback) { stateChangedCallback = callback; }
     
@@ -143,6 +149,7 @@ private:
     OnNetworkEvent networkEventCallback;
     OnStateChanged stateChangedCallback;
     OnDeliveryUpdate deliveryUpdateCallback;
+    OnTraceResult traceResultCallback;
     
     // Initialization helpers
     bool loadStoredIdentity();

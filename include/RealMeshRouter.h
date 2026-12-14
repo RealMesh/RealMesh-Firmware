@@ -35,6 +35,14 @@ enum DeliveryState : uint8_t {
     DELIVERY_FAILED = 2
 };
 
+// One step of a traceroute: the node that heard the previous transmitter,
+// and how well it heard it.
+struct TraceHop {
+    uint8_t id;        // short ID (first UUID byte)
+    int16_t rssi;
+    float snr;
+};
+
 struct KnownNode {
     NodeAddress address;
     uint8_t hops;              // 1 = heard directly
@@ -52,6 +60,9 @@ public:
     typedef std::function<void(const String&)> OnRouteUpdate;
     typedef std::function<void(uint32_t messageId, const NodeAddress& destination, DeliveryState state)> OnDeliveryUpdate;
     typedef std::function<uint32_t(uint32_t upperBound)> RandomSource;  // returns 0..upperBound-1
+    // success = false means no answer came in time; the paths are then empty
+    typedef std::function<void(uint32_t traceId, const NodeAddress& target, bool success,
+                               const std::vector<TraceHop>& forward, const std::vector<TraceHop>& back)> OnTraceResult;
 
     RealMeshRouter(const NodeAddress& ownAddress);
 
@@ -72,6 +83,16 @@ public:
     // RM_SOS_REPEAT_INTERVAL_MS, as new copies of the same message: nodes
     // that missed it get another chance, receivers still show it once.
     uint32_t sendEmergencyMessage(const String& message, uint8_t repeats = 0);
+
+    // Traceroute: asks `destination` to answer with the path the request
+    // took. Every relay on the way there and back adds its short ID and the
+    // RSSI/SNR it heard the previous hop with. Returns the trace ID, or 0.
+    uint32_t sendTrace(const NodeAddress& destination);
+    void setTraceCallback(OnTraceResult callback) { traceCallback = callback; }
+    size_t getPendingTraceCount() const { return pendingTraces.size(); }
+
+    // Full address of a node we know by its short ID (empty if unknown)
+    NodeAddress addressForShortId(uint8_t id) const;
 
     // "I'm here" announce: once after joining, then rarely (RM_ANNOUNCE_INTERVAL)
     bool sendAnnounce();
@@ -135,6 +156,20 @@ private:
     };
     void processRepeats(uint32_t now);
 
+    struct PendingTrace {
+        uint32_t id;
+        NodeAddress target;
+        uint32_t deadline;
+    };
+    std::vector<PendingTrace> pendingTraces;
+    OnTraceResult traceCallback;
+    void processTraces(uint32_t now);
+    void handleTrace(const MessagePacket& packet, int16_t rssi, float snr);
+    void handleTraceReply(const MessagePacket& packet, int16_t rssi, float snr);
+    // Adds one hop record to a trace packet if it still fits
+    static bool appendTraceHop(MessagePacket& packet, uint8_t id, int16_t rssi, float snr);
+    static TraceHop readTraceHop(const uint8_t* record);
+
     struct Neighbour {
         NodeAddress address;
         uint32_t lastHeard;
@@ -172,7 +207,7 @@ private:
     void handleDataMessage(const MessagePacket& packet, int16_t rssi, float snr);
     void handleAnnounce(const MessagePacket& packet);
     void handleAckMessage(const MessagePacket& packet);
-    bool queueRelay(const MessagePacket& packet, float snr);
+    bool queueRelay(const MessagePacket& packet, int16_t rssi, float snr);
 
     // Outgoing
     uint32_t originate(MessagePacket& packet, bool trackDelivery);

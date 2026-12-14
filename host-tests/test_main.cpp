@@ -567,6 +567,54 @@ static void testEmergencyRepeatsShownOnce() {
     CHECK(sim.countTx(a, MSG_DATA) == 3);   // stops after the repeats
 }
 
+static void testTraceroute() {
+    // A - B - C - D in a line: the trace shows B, C, D on the way there and
+    // C, B, A on the way back, each with the signal it heard
+    Sim sim;
+    int a = sim.add("ana", "beograd", 1), b = sim.add("bora", "beograd", 2);
+    int c = sim.add("ceca", "beograd", 3), d = sim.add("deki", "zemun", 4);
+    sim.link(a, b); sim.link(b, c); sim.link(c, d);
+
+    struct Result { uint32_t id; bool ok; std::vector<TraceHop> fwd, back; };
+    std::vector<Result> results;
+    sim[a].router->setTraceCallback([&](uint32_t id, const NodeAddress&, bool ok,
+                                        const std::vector<TraceHop>& f, const std::vector<TraceHop>& bk) {
+        results.push_back({id, ok, f, bk});
+    });
+
+    uint32_t id = sim[a].router->sendTrace(sim[d].address);
+    CHECK(id != 0);
+    sim.run(60000);
+    CHECK(results.size() == 1);
+    if (results.size() == 1) {
+        const Result& r = results[0];
+        CHECK(r.id == id && r.ok);
+        CHECK(r.fwd.size() == 3);
+        CHECK(r.back.size() == 3);
+        if (r.fwd.size() == 3 && r.back.size() == 3) {
+            CHECK(r.fwd[0].id == RealMeshRouter::shortId(sim[b].address));
+            CHECK(r.fwd[1].id == RealMeshRouter::shortId(sim[c].address));
+            CHECK(r.fwd[2].id == RealMeshRouter::shortId(sim[d].address));
+            CHECK(r.back[0].id == RealMeshRouter::shortId(sim[c].address));
+            CHECK(r.back[2].id == RealMeshRouter::shortId(sim[a].address));
+            CHECK(r.fwd[0].rssi == -100 && r.fwd[0].snr == -5.0f);
+        }
+    }
+    CHECK(sim[a].router->getPendingTraceCount() == 0);
+    CHECK(sim[d].inbox.empty());   // a trace is not a message
+    // A can name the relays it saw
+    CHECK(sim[a].router->addressForShortId(RealMeshRouter::shortId(sim[d].address)).getFullAddress() == "deki@zemun");
+
+    // A node that can't be reached: the trace times out once
+    int e = sim.add("eva", "novisad", 5);
+    sim[e].online = false;
+    uint32_t lost = sim[a].router->sendTrace(sim[e].address);
+    CHECK(lost != 0);
+    sim.run(120000);
+    CHECK(results.size() == 2 && results[1].id == lost && !results[1].ok && results[1].fwd.empty());
+    CHECK(sim[a].router->getPendingTraceCount() == 0);
+}
+
 static void testBattery() {
     CHECK(lipoPercentFromMv(4300) == 100);
     CHECK(lipoPercentFromMv(4200) == 100);
@@ -625,6 +673,7 @@ int main() {
     testKnownNodesList();
     testEmergencyRepeatsShownOnce();
     testBattery();
+    testTraceroute();
     testInbox();
     testFrames();
 

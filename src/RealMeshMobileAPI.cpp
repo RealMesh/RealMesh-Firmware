@@ -287,6 +287,8 @@ String RealMeshAPI::processJsonCommand(const String& jsonStr) {
         return sendSOS();
     } else if (command == "position") {
         return setPosition(doc);
+    } else if (command == "trace") {
+        return startTrace(doc);
     } else {
         return createResponse(false, "", "Unknown command: " + command);
     }
@@ -726,6 +728,42 @@ void RealMeshAPI::notifySosSent(uint32_t messageId, const String& text) {
     doc["id"] = messageId;
     doc["message"] = text;
     doc["timestamp"] = millis() / 1000;
+    recordEvent(doc);
+}
+
+String RealMeshAPI::startTrace(const JsonDocument& doc) {
+    if (!meshNode) return createResponse(false, "", "Node not initialized");
+    String target = doc["target"] | "";
+    uint32_t id = meshNode->sendTrace(target);
+    if (!id) return createResponse(false, "", meshNode->getLastSendError());
+    JsonDocument out;
+    out["id"] = id;
+    out["target"] = target;
+    String result;
+    serializeJson(out, result);
+    return createResponse(true, result);
+}
+
+void RealMeshAPI::notifyTrace(uint32_t traceId, const NodeAddress& target, bool success,
+                              const std::vector<TraceHop>& forward, const std::vector<TraceHop>& back) {
+    JsonDocument doc;
+    doc["type"] = "trace";
+    doc["id"] = traceId;
+    doc["target"] = target.getFullAddress();
+    doc["success"] = success;
+    doc["timestamp"] = millis() / 1000;
+    auto fill = [this](JsonArray arr, const std::vector<TraceHop>& hops) {
+        for (const TraceHop& hop : hops) {
+            JsonObject o = arr.add<JsonObject>();
+            o["node"] = meshNode ? meshNode->nameForShortId(hop.id) : String(hop.id);
+            o["rssi"] = hop.rssi;
+            o["snr"] = hop.snr;
+        }
+    };
+    if (success) {
+        fill(doc["forward"].to<JsonArray>(), forward);
+        fill(doc["back"].to<JsonArray>(), back);
+    }
     recordEvent(doc);
 }
 

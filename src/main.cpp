@@ -219,6 +219,21 @@ void setup() {
     }
   });
   
+  // Traceroute answers go to the serial console and the phone
+  meshNode->setOnTraceResult([](uint32_t id, const NodeAddress& target, bool success,
+                                const std::vector<TraceHop>& forward, const std::vector<TraceHop>& back) {
+    if (!success) {
+      Serial.printf("Trace %08x to %s: no answer\n", id, target.getFullAddress().c_str());
+    } else {
+      Serial.printf("Trace %08x to %s:\n  there:", id, target.getFullAddress().c_str());
+      for (const TraceHop& h : forward) Serial.printf(" -> %s (%d dBm, %.1f dB)", meshNode->nameForShortId(h.id).c_str(), h.rssi, h.snr);
+      Serial.print("\n  back: ");
+      for (const TraceHop& h : back) Serial.printf(" -> %s (%d dBm, %.1f dB)", meshNode->nameForShortId(h.id).c_str(), h.rssi, h.snr);
+      Serial.println();
+    }
+    if (mobileAPI) mobileAPI->notifyTrace(id, target, success, forward, back);
+  });
+
   // Start BLE for mobile API by default
   // Use node's address if set, otherwise use last 4 characters of MAC address
   String deviceName;
@@ -262,6 +277,7 @@ void setup() {
   Serial.println("  help      - Show available commands");
   Serial.println("  status    - Show node status");
   Serial.println("  send <addr> <msg> - Send message (use 'svet' for public)");
+  Serial.println("  trace <addr>     - Show the path to a node and the signal on each hop");
   Serial.println("  broadcast <msg>   - Send to public channel");
   Serial.println("  scan      - Scan for nodes");
   Serial.println("  reboot    - Restart device");
@@ -389,6 +405,11 @@ void processCommand(const String& command) {
     sendMessage(args);
   } else if (cmd == "broadcast") {
     broadcastMessage(args);
+  } else if (cmd == "trace") {
+    if (!meshNode) return;
+    uint32_t id = meshNode->sendTrace(args);
+    if (id) Serial.printf("Trace %08x sent to %s, waiting for the answer...\n", id, args.c_str());
+    else Serial.println("Trace not sent: " + meshNode->getLastSendError());
   } else if (cmd == "scan") {
     scanNetwork();
   } else if (cmd == "reboot") {

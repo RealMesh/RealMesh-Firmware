@@ -45,6 +45,9 @@ public:
     void notifySosSent(uint32_t messageId, const String& text);
     // Battery warning level changed (low, critical, or back to ok)
     void notifyBattery();
+    // Traceroute finished (or timed out)
+    void notifyTrace(uint32_t traceId, const NodeAddress& target, bool success,
+                     const std::vector<TraceHop>& forward, const std::vector<TraceHop>& back);
     
     // JSON API methods
     String processJsonCommand(const String& jsonStr);
@@ -61,6 +64,7 @@ public:
     String applySettings(const JsonDocument& doc);
     String scheduleReboot();
     String setPosition(const JsonDocument& doc);
+    String startTrace(const JsonDocument& doc);
     
 private:
     RealMeshNode* meshNode;

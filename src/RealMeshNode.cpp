@@ -166,6 +166,12 @@ bool RealMeshNode::begin(const String& desiredNodeId, const String& desiredSubdo
             deliveryUpdateCallback(messageId, destination.getFullAddress(), delivered);
         }
     });
+    router->setTraceCallback([this](uint32_t id, const NodeAddress& target, bool success,
+                                    const std::vector<TraceHop>& forward, const std::vector<TraceHop>& back) {
+        logEvent("INFO", String("Trace ") + String(id, HEX) + " to " + target.getFullAddress() +
+                 (success ? ": " + String(forward.size()) + " hops there, " + String(back.size()) + " back" : ": no answer"));
+        if (traceResultCallback) traceResultCallback(id, target, success, forward, back);
+    });
     router->setRandomSource([](uint32_t upperBound) -> uint32_t {
         return upperBound ? esp_random() % upperBound : 0;
     });
@@ -347,6 +353,36 @@ String RealMeshNode::buildSosText() {
         if (!router || withBattery.length() <= maxLen) text = withBattery;
     }
     return text;
+}
+
+uint32_t RealMeshNode::sendTrace(const String& targetAddress) {
+    lastSendError = "";
+    if (!router || currentState == STATE_ERROR) {
+        lastSendError = "node not running";
+        return 0;
+    }
+    NodeAddress target = parseAddress(targetAddress);
+    if (!target.isValid()) {
+        lastSendError = "invalid address, use name@subdomain";
+        return 0;
+    }
+    if (target.getFullAddress() == ownAddress.getFullAddress()) {
+        lastSendError = "that is this node's own address";
+        return 0;
+    }
+    uint32_t id = router->sendTrace(target);
+    if (!id) lastSendError = "too many traces running, try again soon";
+    return id;
+}
+
+String RealMeshNode::nameForShortId(uint8_t id) const {
+    if (router) {
+        NodeAddress a = router->addressForShortId(id);
+        if (a.isValid()) return a.getFullAddress();
+    }
+    char buf[6];
+    snprintf(buf, sizeof(buf), "?%02x", id);
+    return String(buf);
 }
 
 uint32_t RealMeshNode::sendSOS() {

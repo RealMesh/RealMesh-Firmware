@@ -19,7 +19,9 @@ enum MessageType : uint8_t {
     MSG_NACK = 0x05,
     MSG_ROUTE_REQUEST = 0x06,
     MSG_ROUTE_REPLY = 0x07,
-    MSG_NAME_CONFLICT = 0x08
+    MSG_NAME_CONFLICT = 0x08,
+    MSG_TRACE = 0x09,          // traceroute request: each relay adds itself and its link quality
+    MSG_TRACE_REPLY = 0x0A     // traceroute answer: the path there, then the path back
 };
 
 // Message Priority
