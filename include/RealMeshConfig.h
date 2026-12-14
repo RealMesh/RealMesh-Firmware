@@ -146,6 +146,6 @@
 
 // Version Information
 #define RM_PROTOCOL_VERSION        2        // 2: checksum on send, nextHop, compact announce
-#define RM_FIRMWARE_VERSION        "0.2.0"
+#define RM_FIRMWARE_VERSION        "0.3.0"
 
 #endif // REALMESH_CONFIG_H

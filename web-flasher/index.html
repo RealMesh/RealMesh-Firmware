@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="sr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>RealMesh: инсталирање фирмвера</title>
+  <script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 40rem; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; color: #1b1b1b; }
+    h1 { font-size: 1.6rem; }
+    .note { background: #fff4e5; border-left: 4px solid #f0a020; padding: .6rem 1rem; }
+    code { background: #f2f2f2; padding: 0 .3rem; }
+    esp-web-install-button { display: block; margin: 1.5rem 0; }
+  </style>
+</head>
+<body>
+  <h1>RealMesh фирмвер за Heltec Wireless Paper</h1>
+  <p>Верзија <strong id="version">VERSION</strong>. Прикључи чвор USB кабелом и притисни дугме испод.
+     Ради у Chrome-у и Edge-у на рачунару (Web Serial).</p>
+
+  <esp-web-install-button manifest="manifest.json">
+    <button slot="activate">Инсталирај RealMesh</button>
+    <span slot="unsupported">Овај прегледач не подржава Web Serial. Отвори страницу у Chrome-у или Edge-у на рачунару.</span>
+    <span slot="not-allowed">Страница мора да се отвори преко https.</span>
+  </esp-web-install-button>
+
+  <p class="note">Сви чворови у мрежи морају да имају исту верзију фирмвера и исти радио профил,
+     иначе се неће чути.</p>
+
+  <h2>Савети</h2>
+  <ul>
+    <li>Ако се чвор не појави у листи, држи дугме <code>PRG</code> (BOOT) док прикључујеш кабел.</li>
+    <li>Име и подешавања чвора остају сачувани. Ако при инсталацији изабереш брисање уређаја, чвор креће од почетка.</li>
+    <li>Чвор који већ има RealMesh може да се ажурира и из апликације, преко Bluetooth-а, са фајлом <code>realmesh-ota.bin</code>.</li>
+  </ul>
+</body>
+</html>

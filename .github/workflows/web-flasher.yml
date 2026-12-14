@@ -1,0 +1,61 @@
+name: Web flasher
+
+# Builds the firmware and publishes the install page on GitHub Pages.
+# Needs Pages turned on once: Settings > Pages > Source: GitHub Actions.
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.platformio
+            ~/.cache/pip
+          key: pio-${{ runner.os }}-${{ hashFiles('platformio.ini') }}
+      - name: Install PlatformIO
+        run: pip install --upgrade platformio
+      - name: Build
+        run: pio run -e heltec_wireless_paper
+      - name: Assemble the page
+        run: |
+          set -e
+          B=.pio/build/heltec_wireless_paper
+          VERSION=$(grep -oP 'RM_FIRMWARE_VERSION\s+"\K[^"]+' include/RealMeshConfig.h)
+          mkdir -p site
+          cp web-flasher/index.html web-flasher/manifest.json site/
+          sed -i "s/VERSION/$VERSION/g" site/index.html site/manifest.json
+          cp $B/bootloader.bin $B/partitions.bin site/
+          cp "$(find ~/.platformio/packages -name boot_app0.bin | head -n 1)" site/boot_app0.bin
+          cp $B/firmware.bin site/realmesh-ota.bin
+          ls -l site
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
