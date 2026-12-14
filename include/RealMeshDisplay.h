@@ -273,41 +273,43 @@ public:
     void end();
     
     // Button state
-    bool isUSRPressed() const { return usrPressed; }
-    bool isPRGPressed() const { return prgPressed; }
+    bool isUSRPressed() const { return usr.pressed; }
+    bool isPRGPressed() const { return prg.pressed; }
     
-    // Event callbacks
+    // Event callbacks. Press and long press fire on release; hold fires
+    // while the button is still down, once it has been held for `ms`
+    // (a hold then suppresses the press/long press on release).
     typedef std::function<void()> ButtonCallback;
-    void setUSRPressCallback(ButtonCallback callback) { usrPressCallback = callback; }
-    void setPRGPressCallback(ButtonCallback callback) { prgPressCallback = callback; }
-    void setUSRLongPressCallback(ButtonCallback callback) { usrLongPressCallback = callback; }
-    void setPRGLongPressCallback(ButtonCallback callback) { prgLongPressCallback = callback; }
+    void setUSRPressCallback(ButtonCallback callback) { usr.press = callback; }
+    void setPRGPressCallback(ButtonCallback callback) { prg.press = callback; }
+    void setUSRLongPressCallback(ButtonCallback callback) { usr.longPress = callback; }
+    void setPRGLongPressCallback(ButtonCallback callback) { prg.longPress = callback; }
+    void setUSRHoldCallback(uint32_t ms, ButtonCallback callback) { usr.holdMs = ms; usr.hold = callback; }
     
     // Processing loop
     void loop();
     
 private:
-    // Button states
-    bool usrPressed;
-    bool prgPressed;
-    bool usrLastState;
-    bool prgLastState;
-    uint32_t usrPressTime;
-    uint32_t prgPressTime;
-    uint32_t lastDebounceTime;
+    struct Button {
+        uint8_t pin = 0;
+        bool pressed = false;       // debounced state
+        bool lastReading = false;   // raw state on the previous loop
+        uint32_t changedAt = 0;     // when the raw state last changed
+        uint32_t pressTime = 0;
+        bool holdFired = false;
+        uint32_t holdMs = 0;
+        ButtonCallback press;
+        ButtonCallback longPress;
+        ButtonCallback hold;
+    };
+    Button usr;
+    Button prg;
     
     // Configuration
     static const uint32_t DEBOUNCE_DELAY = 50;
     static const uint32_t LONG_PRESS_DELAY = 1000;
     
-    // Callbacks
-    ButtonCallback usrPressCallback;
-    ButtonCallback prgPressCallback;
-    ButtonCallback usrLongPressCallback;
-    ButtonCallback prgLongPressCallback;
-    
-    void processButton(uint8_t pin, bool& currentState, bool& lastState, uint32_t& pressTime, 
-                      ButtonCallback pressCallback, ButtonCallback longPressCallback);
+    void processButton(Button& button);
 };
 
 // Global instances

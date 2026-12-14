@@ -49,6 +49,7 @@ void RealMeshRouter::loop() {
     uint32_t now = millis();
 
     processDeliveries(now);
+    processRepeats(now);
     txQueue.dropExpired(now, RM_MESSAGE_MAX_AGE);
     pumpTxQueue(now);
 
@@ -296,11 +297,40 @@ uint32_t RealMeshRouter::sendPublicMessage(const String& message) {
     return originate(packet, false);
 }
 
-uint32_t RealMeshRouter::sendEmergencyMessage(const String& message) {
+uint32_t RealMeshRouter::sendEmergencyMessage(const String& message, uint8_t repeats) {
     NodeAddress broadcast = {};
     if (message.isEmpty() || message.length() > maxMessageLength(broadcast)) return 0;
     MessagePacket packet = RealMeshPacket::createDataPacket(ownAddress, broadcast, message, PRIORITY_EMERGENCY);
-    return originate(packet, false);
+    uint32_t id = originate(packet, false);
+    if (id && repeats > 0) {
+        // Only the newest emergency keeps repeating
+        pendingRepeats.clear();
+        pendingRepeats.push_back({packet, millis() + RM_SOS_REPEAT_INTERVAL_MS, repeats});
+    }
+    return id;
+}
+
+void RealMeshRouter::processRepeats(uint32_t now) {
+    for (size_t i = 0; i < pendingRepeats.size();) {
+        PendingRepeat& r = pendingRepeats[i];
+        if ((int32_t)(now - r.dueMs) < 0) {
+            i++;
+            continue;
+        }
+        // Same message ID, new sequence number: relays pass the new copy on,
+        // nodes that already have the message don't show it again
+        r.packet.header.sequenceNumber++;
+        prepareRouting(r.packet);
+        seenPackets.checkAndRemember(ownAddress.uuid.bytes, RM_UUID_LENGTH, packetKey(r.packet), now);
+        enqueue(r.packet, now, false, false);
+        r.left--;
+        if (r.left == 0) {
+            pendingRepeats.erase(pendingRepeats.begin() + i);
+        } else {
+            r.dueMs = now + RM_SOS_REPEAT_INTERVAL_MS;
+            i++;
+        }
+    }
 }
 
 bool RealMeshRouter::sendAnnounce() {

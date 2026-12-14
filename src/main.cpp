@@ -7,6 +7,7 @@
 #include "RealMeshNode.h"
 #include "RealMeshDisplay.h"
 #include "RealMeshMobileAPI.h"
+#include "RealMeshSettings.h"
 
 // Display is managed through displayManager
 
@@ -51,6 +52,8 @@ String formatUptime(uint32_t seconds);
 
 void setup() {
   Serial.begin(115200);
+  // Radio profile, transmit power, last position: needed before the radio starts
+  RealMeshSettings::instance().load();
   delay(100);
   
   Serial.println("=== RealMesh Node Starting ===");
@@ -77,6 +80,24 @@ void setup() {
     Serial.println("USR button pressed - next screen");
     if (displayManager) {
       displayManager->nextScreen();
+    }
+  });
+  
+  // Holding USR for 3 seconds sends an SOS to everyone
+  buttonManager->setUSRHoldCallback(RM_SOS_HOLD_MS, []() {
+    Serial.println("USR button held - SOS");
+    if (!meshNode) return;
+    String text = meshNode->buildSosText();
+    uint32_t id = meshNode->sendSOS();
+    if (displayManager) {
+      displayManager->showTemporaryMessage(id ? "SOS poslat" : "SOS NIJE poslat",
+        id ? text : meshNode->getLastSendError(), id ? DISPLAY_MSG_WARNING : DISPLAY_MSG_ERROR, 10000);
+    }
+    if (ledManager) {
+      if (id) ledManager->flashWarning(6); else ledManager->flashError(3);
+    }
+    if (id && mobileAPI) {
+      mobileAPI->notifySosSent(id, text);
     }
   });
   

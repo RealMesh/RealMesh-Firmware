@@ -1,0 +1,70 @@
+#pragma once
+
+// Settings the user can change from the app, kept in flash (NVS) so they
+// survive a restart, plus the phone's last known position for SOS.
+
+#include <Arduino.h>
+#include "RealMeshConfig.h"
+
+// Radio profiles. Every node in a network must use the same one, otherwise
+// they can't hear each other. Slower profiles reach further.
+enum RadioProfile : uint8_t {
+    RADIO_PROFILE_LONG = 0,     // SF12, BW125: furthest, slowest (default)
+    RADIO_PROFILE_MEDIUM = 1,   // SF10, BW125: about 4x less airtime
+    RADIO_PROFILE_FAST = 2,     // SF9,  BW125: about 8x less airtime
+    RADIO_PROFILE_COUNT
+};
+
+inline uint8_t radioProfileSpreadingFactor(uint8_t profile) {
+    switch (profile) {
+        case RADIO_PROFILE_MEDIUM: return 10;
+        case RADIO_PROFILE_FAST: return 9;
+        default: return 12;
+    }
+}
+
+inline const char* radioProfileName(uint8_t profile) {
+    switch (profile) {
+        case RADIO_PROFILE_MEDIUM: return "medium";
+        case RADIO_PROFILE_FAST: return "fast";
+        default: return "long";
+    }
+}
+
+class RealMeshSettings {
+public:
+    static RealMeshSettings& instance();
+
+    void load();
+
+    // Radio: applied at the next start (the radio is set up once at boot)
+    uint8_t radioProfile() const { return radioProfile_; }
+    uint8_t activeRadioProfile() const { return activeRadioProfile_; }
+    bool setRadioProfile(uint8_t profile);
+    int8_t txPower() const { return txPower_; }
+    bool setTxPower(int8_t dbm);
+    // Call once the radio has been set up with the stored profile
+    void markRadioProfileActive() { activeRadioProfile_ = radioProfile_; }
+
+    // Last position the phone sent. Kept across restarts; the age is only
+    // known for a position set since this start.
+    bool hasPosition() const { return hasPosition_; }
+    double latitude() const { return lat_; }
+    double longitude() const { return lon_; }
+    bool positionAgeKnown() const { return positionSetMs_ != 0; }
+    uint32_t positionAgeSeconds() const { return positionAgeKnown() ? (millis() - positionSetMs_) / 1000 : 0; }
+    bool setPosition(double lat, double lon);
+
+    static constexpr int8_t MIN_TX_POWER = 2;
+    static constexpr int8_t MAX_TX_POWER = 22;
+
+private:
+    RealMeshSettings() {}
+    uint8_t radioProfile_ = RADIO_PROFILE_LONG;
+    uint8_t activeRadioProfile_ = RADIO_PROFILE_LONG;
+    int8_t txPower_ = RM_TX_POWER_DBM;
+    bool hasPosition_ = false;
+    double lat_ = 0;
+    double lon_ = 0;
+    uint32_t positionSetMs_ = 0;
+};

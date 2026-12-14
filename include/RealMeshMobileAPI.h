@@ -41,6 +41,8 @@ public:
     // "type" field; answers to commands carry "success" instead.
     void notifyMessageReceived(const ReceivedMessage& message);
     void notifyDelivery(uint32_t messageId, const String& to, bool delivered);
+    // This node sent an SOS (from its button or from the app)
+    void notifySosSent(uint32_t messageId, const String& text);
     
     // JSON API methods
     String processJsonCommand(const String& jsonStr);
@@ -52,6 +54,8 @@ public:
     String controlDisplay(const JsonDocument& doc);
     String changeName(const JsonDocument& doc);
     String getInbox(const JsonDocument& doc);
+    String sendSOS();
+    String setPosition(const JsonDocument& doc);
     
 private:
     RealMeshNode* meshNode;

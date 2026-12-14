@@ -1,5 +1,6 @@
 #include "RealMeshMobileAPI.h"
 #include "RealMeshConfig.h"
+#include "RealMeshSettings.h"
 #include <esp_gap_ble_api.h>
 #include <esp_gatts_api.h>
 #include <esp_random.h>
@@ -269,6 +270,10 @@ String RealMeshAPI::processJsonCommand(const String& jsonStr) {
         return changeName(doc);
     } else if (command == "inbox") {
         return getInbox(doc);
+    } else if (command == "sos") {
+        return sendSOS();
+    } else if (command == "position") {
+        return setPosition(doc);
     } else {
         return createResponse(false, "", "Unknown command: " + command);
     }
@@ -292,6 +297,13 @@ String RealMeshAPI::getStatus() {
     doc["txQueue"] = meshNode->getTxQueueSize();
     doc["boot"] = inbox.boot();
     doc["inboxLast"] = inbox.lastSeq();
+    RealMeshSettings& settings = RealMeshSettings::instance();
+    if (settings.hasPosition()) {
+        JsonObject pos = doc["position"].to<JsonObject>();
+        pos["lat"] = settings.latitude();
+        pos["lon"] = settings.longitude();
+        if (settings.positionAgeKnown()) pos["age"] = settings.positionAgeSeconds();
+    }
     
     String result;
     serializeJson(doc, result);
@@ -649,5 +661,44 @@ void RealMeshAPI::notifyDelivery(uint32_t messageId, const String& to, bool deli
     doc["id"] = messageId;
     doc["to"] = to;
     doc["status"] = delivered ? "delivered" : "failed";
+    recordEvent(doc);
+}
+
+String RealMeshAPI::sendSOS() {
+    if (!meshNode) {
+        return createResponse(false, "", "Node not initialized");
+    }
+    String text = meshNode->buildSosText();
+    uint32_t id = meshNode->sendSOS();
+    if (!id) {
+        return createResponse(false, "", "SOS not sent: " + meshNode->getLastSendError());
+    }
+    JsonDocument doc;
+    doc["id"] = id;
+    doc["text"] = text;
+    doc["repeats"] = RM_SOS_REPEATS;
+    String result;
+    serializeJson(doc, result);
+    return createResponse(true, result);
+}
+
+String RealMeshAPI::setPosition(const JsonDocument& doc) {
+    // {"command":"position","lat":44.8,"lon":20.4}: the phone's position,
+    // kept for an SOS sent from the node's button
+    if (!doc["lat"].is<double>() || !doc["lon"].is<double>()) {
+        return createResponse(false, "", "lat and lon required");
+    }
+    if (!RealMeshSettings::instance().setPosition(doc["lat"].as<double>(), doc["lon"].as<double>())) {
+        return createResponse(false, "", "Invalid position");
+    }
+    return createResponse(true, "{\"stored\":true}");
+}
+
+void RealMeshAPI::notifySosSent(uint32_t messageId, const String& text) {
+    JsonDocument doc;
+    doc["type"] = "sos";
+    doc["id"] = messageId;
+    doc["message"] = text;
+    doc["timestamp"] = millis() / 1000;
     recordEvent(doc);
 }

@@ -68,7 +68,10 @@ public:
     // (too long, invalid address).
     uint32_t sendDirectMessage(const NodeAddress& destination, const String& message);
     uint32_t sendPublicMessage(const String& message);
-    uint32_t sendEmergencyMessage(const String& message);
+    // An emergency broadcast can be sent again `repeats` times, every
+    // RM_SOS_REPEAT_INTERVAL_MS, as new copies of the same message: nodes
+    // that missed it get another chance, receivers still show it once.
+    uint32_t sendEmergencyMessage(const String& message, uint8_t repeats = 0);
 
     // "I'm here" announce: once after joining, then rarely (RM_ANNOUNCE_INTERVAL)
     bool sendAnnounce();
@@ -122,6 +125,13 @@ private:
         uint32_t ackDeadline;      // valid once transmitted
     };
 
+    struct PendingRepeat {
+        MessagePacket packet;
+        uint32_t dueMs;
+        uint8_t left;
+    };
+    void processRepeats(uint32_t now);
+
     struct Neighbour {
         NodeAddress address;
         uint32_t lastHeard;
@@ -134,6 +144,7 @@ private:
     std::map<String, SubdomainInfo> subdomains;   // Key: subdomain name
     std::map<uint8_t, Neighbour> neighbours;      // Key: short ID
     std::vector<PendingDelivery> pendingDeliveries;
+    std::vector<PendingRepeat> pendingRepeats;
     NetworkStats stats;
 
     RealMeshSeenCache<RM_SEEN_CACHE_SIZE> seenPackets;       // on-air copies (relay dedupe)

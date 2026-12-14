@@ -1,4 +1,5 @@
 #include "RealMeshNode.h"
+#include "RealMeshSettings.h"
 #include "RealMeshConfig.h"
 #include <esp_random.h>
 #include <esp_system.h>
@@ -300,16 +301,47 @@ uint32_t RealMeshNode::sendPublicMessage(const String& message) {
     return id;
 }
 
-uint32_t RealMeshNode::sendEmergencyMessage(const String& message) {
+uint32_t RealMeshNode::sendEmergencyMessage(const String& message, uint8_t repeats) {
     lastSendError = "";
     // Emergency messages can be sent in any state except ERROR
     if (!router || currentState == STATE_ERROR) {
         lastSendError = "node not running";
         return 0;
     }
-    uint32_t id = router->sendEmergencyMessage(message);
+    uint32_t id = router->sendEmergencyMessage(message, repeats);
     if (!id) lastSendError = "message refused";
     return id;
+}
+
+String RealMeshNode::buildSosText() {
+    // Plain ASCII so the e-ink screens of other nodes can show it
+    RealMeshSettings& settings = RealMeshSettings::instance();
+    String where;
+    if (settings.hasPosition()) {
+        char coords[48];
+        snprintf(coords, sizeof(coords), "%.5f,%.5f", settings.latitude(), settings.longitude());
+        where = String("Pozicija ") + coords;
+        if (settings.positionAgeKnown()) {
+            uint32_t minutes = settings.positionAgeSeconds() / 60;
+            where += minutes < 1 ? String(" (sada)") : " (pre " + String(minutes) + " min)";
+        } else {
+            where += " (od pre restarta)";
+        }
+    } else {
+        where = "Pozicija nepoznata";
+    }
+    String text = "SOS! Treba mi pomoc. " + where;
+    NodeAddress everyone;
+    if (router && text.length() > router->maxMessageLength(everyone)) {
+        text = "SOS! " + where;
+    }
+    return text;
+}
+
+uint32_t RealMeshNode::sendSOS() {
+    String text = buildSosText();
+    Serial.printf("[NODE] Sending SOS: %s\n", text.c_str());
+    return sendEmergencyMessage(text, RM_SOS_REPEATS);
 }
 
 size_t RealMeshNode::maxMessageLength(const String& targetAddress) {

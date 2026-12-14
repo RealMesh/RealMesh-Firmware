@@ -1,0 +1,71 @@
+#include "RealMeshSettings.h"
+#include <Preferences.h>
+#include <math.h>
+
+namespace {
+const char* NS = "rmcfg";
+}
+
+RealMeshSettings& RealMeshSettings::instance() {
+    static RealMeshSettings settings;
+    return settings;
+}
+
+void RealMeshSettings::load() {
+    Preferences prefs;
+    if (!prefs.begin(NS, true)) {
+        return;   // nothing stored yet: defaults
+    }
+    radioProfile_ = prefs.getUChar("radio", RADIO_PROFILE_LONG);
+    if (radioProfile_ >= RADIO_PROFILE_COUNT) radioProfile_ = RADIO_PROFILE_LONG;
+    txPower_ = prefs.getChar("txpow", RM_TX_POWER_DBM);
+    if (txPower_ < MIN_TX_POWER || txPower_ > MAX_TX_POWER) txPower_ = RM_TX_POWER_DBM;
+    hasPosition_ = prefs.getBool("haspos", false);
+    lat_ = prefs.getDouble("lat", 0);
+    lon_ = prefs.getDouble("lon", 0);
+    prefs.end();
+    activeRadioProfile_ = radioProfile_;
+}
+
+bool RealMeshSettings::setRadioProfile(uint8_t profile) {
+    if (profile >= RADIO_PROFILE_COUNT) return false;
+    Preferences prefs;
+    if (!prefs.begin(NS, false)) return false;
+    prefs.putUChar("radio", profile);
+    prefs.end();
+    radioProfile_ = profile;
+    return true;
+}
+
+bool RealMeshSettings::setTxPower(int8_t dbm) {
+    if (dbm < MIN_TX_POWER || dbm > MAX_TX_POWER) return false;
+    Preferences prefs;
+    if (!prefs.begin(NS, false)) return false;
+    prefs.putChar("txpow", dbm);
+    prefs.end();
+    txPower_ = dbm;
+    return true;
+}
+
+bool RealMeshSettings::setPosition(double lat, double lon) {
+    if (lat < -90 || lat > 90 || lon < -180 || lon > 180) return false;
+    lat_ = lat;
+    lon_ = lon;
+    hasPosition_ = true;
+    positionSetMs_ = millis();
+    if (positionSetMs_ == 0) positionSetMs_ = 1;
+    // Flash wears out: only write when the position moved noticeably
+    // (about 100 m) since what is stored
+    Preferences prefs;
+    if (prefs.begin(NS, false)) {
+        double storedLat = prefs.getDouble("lat", 1000);
+        double storedLon = prefs.getDouble("lon", 1000);
+        if (fabs(storedLat - lat) > 0.001 || fabs(storedLon - lon) > 0.001 || !prefs.getBool("haspos", false)) {
+            prefs.putDouble("lat", lat);
+            prefs.putDouble("lon", lon);
+            prefs.putBool("haspos", true);
+        }
+        prefs.end();
+    }
+    return true;
+}

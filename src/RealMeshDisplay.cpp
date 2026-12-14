@@ -648,17 +648,18 @@ void RealMeshLEDManager::setLEDInternal(bool on) {
 // Button Manager Implementation
 // ============================================================================
 
-RealMeshButtonManager::RealMeshButtonManager()
-    : usrPressed(false), prgPressed(false), usrLastState(false), prgLastState(false),
-      usrPressTime(0), prgPressTime(0), lastDebounceTime(0) {
+RealMeshButtonManager::RealMeshButtonManager() {
+    usr.pin = USR_BUTTON_PIN;
+    prg.pin = PRG_BUTTON_PIN;
 }
 
 void RealMeshButtonManager::begin() {
     pinMode(USR_BUTTON_PIN, INPUT_PULLUP);
     pinMode(PRG_BUTTON_PIN, INPUT_PULLUP);
     
-    usrLastState = digitalRead(USR_BUTTON_PIN);
-    prgLastState = digitalRead(PRG_BUTTON_PIN);
+    // Buttons are active low
+    usr.lastReading = usr.pressed = digitalRead(USR_BUTTON_PIN) == LOW;
+    prg.lastReading = prg.pressed = digitalRead(PRG_BUTTON_PIN) == LOW;
     
     Serial.println("Button manager initialized");
 }
@@ -668,43 +669,39 @@ void RealMeshButtonManager::end() {
 }
 
 void RealMeshButtonManager::loop() {
-    processButton(USR_BUTTON_PIN, usrPressed, usrLastState, usrPressTime, 
-                 usrPressCallback, usrLongPressCallback);
-    processButton(PRG_BUTTON_PIN, prgPressed, prgLastState, prgPressTime,
-                 prgPressCallback, prgLongPressCallback);
+    processButton(usr);
+    processButton(prg);
 }
 
-void RealMeshButtonManager::processButton(uint8_t pin, bool& currentState, bool& lastState, uint32_t& pressTime,
-                                        ButtonCallback pressCallback, ButtonCallback longPressCallback) {
-    bool reading = digitalRead(pin) == LOW; // Active low
+void RealMeshButtonManager::processButton(Button& b) {
+    bool reading = digitalRead(b.pin) == LOW; // Active low
     uint32_t now = millis();
     
-    // Debounce
-    if (reading != lastState) {
-        lastDebounceTime = now;
+    if (reading != b.lastReading) {
+        b.changedAt = now;
+        b.lastReading = reading;
     }
     
-    if ((now - lastDebounceTime) > DEBOUNCE_DELAY) {
-        if (reading != currentState) {
-            currentState = reading;
-            
-            if (currentState) {
-                // Button pressed
-                pressTime = now;
-            } else {
-                // Button released
-                uint32_t pressDuration = now - pressTime;
-                
-                if (pressDuration >= LONG_PRESS_DELAY && longPressCallback) {
-                    longPressCallback();
-                } else if (pressDuration >= 50 && pressCallback) { // Minimum press duration
-                    pressCallback();
-                }
+    if (now - b.changedAt > DEBOUNCE_DELAY && reading != b.pressed) {
+        b.pressed = reading;
+        if (b.pressed) {
+            b.pressTime = now;
+            b.holdFired = false;
+        } else if (!b.holdFired) {
+            uint32_t pressDuration = now - b.pressTime;
+            if (pressDuration >= LONG_PRESS_DELAY && b.longPress) {
+                b.longPress();
+            } else if (b.press) {
+                b.press();
             }
         }
     }
     
-    lastState = reading;
+    // Still held long enough for the hold action
+    if (b.pressed && !b.holdFired && b.hold && b.holdMs > 0 && now - b.pressTime >= b.holdMs) {
+        b.holdFired = true;
+        b.hold();
+    }
 }
 
 // ============================================================================

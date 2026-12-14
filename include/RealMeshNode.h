@@ -62,7 +62,11 @@ public:
     // "svet" or "@" as target sends to everyone.
     uint32_t sendMessage(const String& targetAddress, const String& message);
     uint32_t sendPublicMessage(const String& message);
-    uint32_t sendEmergencyMessage(const String& message);
+    uint32_t sendEmergencyMessage(const String& message, uint8_t repeats = 0);
+    // SOS to everyone with the last position the phone sent, repeated a
+    // few times (RM_SOS_REPEATS) so nodes that missed it hear it later
+    uint32_t sendSOS();
+    String buildSosText();
     size_t maxMessageLength(const String& targetAddress);
     // Why the last send was refused (empty if it wasn't)
     String getLastSendError() const { return lastSendError; }

@@ -547,6 +547,25 @@ static void testFrames() {
     CHECK(joined == longJson);
 }
 
+static void testEmergencyRepeatsShownOnce() {
+    // A - B - C. The SOS goes out three times; everyone shows it once,
+    // and B passes on every copy so a node that missed one gets the next.
+    Sim sim;
+    int a = sim.add("ana", "beograd", 1), b = sim.add("bora", "beograd", 2), c = sim.add("ceca", "beograd", 3);
+    sim.link(a, b); sim.link(b, c);
+
+    CHECK(sim[a].router->sendEmergencyMessage("SOS test", 2) != 0);
+    sim.run(5000);
+    CHECK(sim[c].inbox.size() == 1);
+    sim.run(2 * RM_SOS_REPEAT_INTERVAL_MS + 10000);
+    CHECK(sim.countTx(a, MSG_DATA) == 3);
+    CHECK(sim.countTx(b, MSG_DATA) == 3);
+    CHECK(sim[b].inbox.size() == 1);
+    CHECK(sim[c].inbox.size() == 1);
+    sim.run(3 * RM_SOS_REPEAT_INTERVAL_MS);
+    CHECK(sim.countTx(a, MSG_DATA) == 3);   // stops after the repeats
+}
+
 int main() {
     testRoundTrip();
     testRejectsOversizedPayloadLength();
@@ -570,6 +589,7 @@ int main() {
     testDutyCycleHoldsQueue();
     testRefusesBadMessages();
     testKnownNodesList();
+    testEmergencyRepeatsShownOnce();
     testInbox();
     testFrames();
 
