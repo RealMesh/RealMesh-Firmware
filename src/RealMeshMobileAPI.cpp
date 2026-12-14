@@ -220,6 +220,8 @@ void RealMeshAPI::loop() {
     processPendingCommands();
     RealMeshOta::instance().loop();
 
+    runRangeTest();
+
     uint8_t pairing = pendingPairingEvent.exchange(PAIRING_NONE);
     if (pairing != PAIRING_NONE && onPairing) {
         onPairing((PairingEvent)pairing);
@@ -365,6 +367,8 @@ String RealMeshAPI::processJsonCommand(const String& jsonStr) {
         return otaStatus();
     } else if (command == "otaEnd") {
         return otaEnd();
+    } else if (command == "rangeTest") {
+        return rangeTestCommand(doc);
     } else if (command == "forgetPhones") {
         return forgetPhonesCommand();
     } else if (command == "otaAbort") {
@@ -873,6 +877,36 @@ String RealMeshAPI::startTrace(const JsonDocument& doc) {
 
 void RealMeshAPI::notifyTrace(uint32_t traceId, const NodeAddress& target, bool success,
                               const std::vector<TraceHop>& forward, const std::vector<TraceHop>& back) {
+    if (rangeTest.owns(traceId)) {
+        // A range test probe: how the target heard the last hop on the way
+        // there, and how this node heard the last hop on the way back
+        bool ok = success && !forward.empty() && !back.empty();
+        int16_t rssiBack = ok ? back.back().rssi : 0;
+        float snrBack = ok ? back.back().snr : 0;
+        rangeTest.probeFinished(traceId, ok, rssiBack, snrBack);
+        JsonDocument probe;
+        probe["type"] = "rangeProbe";
+        probe["target"] = target.getFullAddress();
+        probe["id"] = traceId;
+        probe["success"] = ok;
+        if (ok) {
+            probe["hops"] = forward.size();
+            probe["rssiThere"] = forward.back().rssi;
+            probe["snrThere"] = forward.back().snr;
+            probe["rssiBack"] = rssiBack;
+            probe["snrBack"] = snrBack;
+        }
+        addRangeStats(probe);
+        Serial.printf("Range probe to %s: %s", target.getFullAddress().c_str(), ok ? "answered" : "lost");
+        if (ok) Serial.printf(", %d hop(s), there %d dBm / back %d dBm", (int)forward.size(), forward.back().rssi, rssiBack);
+        Serial.printf(" (%u of %u lost)\n", rangeTest.stats().sent - rangeTest.stats().answered, rangeTest.stats().sent);
+        // Probes are live data only; they would crowd out messages in the mailbox
+        String json;
+        serializeJson(probe, json);
+        if (bleEnabled && bleServer && bleServer->getConnectedCount() > 0) sendFramed(json);
+        if (rangeTest.finished()) finishRangeTest(false);
+        return;
+    }
     JsonDocument doc;
     doc["type"] = "trace";
     doc["id"] = traceId;
@@ -1020,4 +1054,95 @@ String RealMeshAPI::forgetPhonesCommand() {
     forgetPhonesAtMs = millis() + 1500;
     if (forgetPhonesAtMs == 0) forgetPhonesAtMs = 1;
     return createResponse(true, out);
+}
+
+void RealMeshAPI::addRangeStats(JsonDocument& doc) {
+    const RangeTestStats& st = rangeTest.stats();
+    doc["sent"] = st.sent;
+    doc["answered"] = st.answered;
+    doc["count"] = rangeTest.count();
+    doc["lossPercent"] = st.lossPercent();
+    if (st.answered) {
+        doc["avgRssi"] = st.avgRssi();
+        doc["minRssi"] = st.minRssi;
+        doc["maxRssi"] = st.maxRssi;
+        doc["avgSnr"] = st.avgSnr();
+    }
+}
+
+void RealMeshAPI::runRangeTest() {
+    if (!meshNode || !rangeTest.due(millis())) return;
+    uint32_t id = meshNode->sendTrace(rangeTest.target());
+    uint16_t n = rangeTest.probeStarted(id, millis());
+    if (!id) {
+        Serial.printf("Range probe %u not sent: %s\n", n, meshNode->getLastSendError().c_str());
+        if (rangeTest.finished()) finishRangeTest(false);
+    }
+}
+
+void RealMeshAPI::finishRangeTest(bool stopped) {
+    JsonDocument doc;
+    doc["type"] = "rangeTest";
+    doc["target"] = rangeTest.target();
+    doc["stopped"] = stopped;
+    addRangeStats(doc);
+    const RangeTestStats& st = rangeTest.stats();
+    Serial.printf("Range test to %s %s: %u answered of %u (%u%% lost)",
+                  rangeTest.target().c_str(), stopped ? "stopped" : "done",
+                  st.answered, st.sent, st.lossPercent());
+    if (st.answered) Serial.printf(", RSSI %d..%d dBm, SNR %.1f dB avg", st.minRssi, st.maxRssi, st.avgSnr());
+    Serial.println();
+    rangeTest.stop();
+    recordEvent(doc);
+}
+
+String RealMeshAPI::startRangeTest(const String& target, uint16_t count, uint32_t intervalSec) {
+    if (!meshNode) return "Node not initialized";
+    int at = target.indexOf('@');
+    if (at <= 0 || at == (int)target.length() - 1 || target == meshNode->getOwnAddress().getFullAddress()) {
+        return "Give the address of another node, like deki@zemun";
+    }
+    if (rangeTest.active()) finishRangeTest(true);
+    rangeTest.start(target, count, intervalSec * 1000, millis());
+    return "";
+}
+
+String RealMeshAPI::stopRangeTest() {
+    if (!rangeTest.active()) return "No range test running";
+    finishRangeTest(true);
+    return "";
+}
+
+String RealMeshAPI::rangeTestCommand(const JsonDocument& doc) {
+    if (doc["stop"] == true) {
+        String error = stopRangeTest();
+        if (!error.isEmpty()) return createResponse(false, "", error);
+        return createResponse(true, "{\"stopped\":true}");
+    }
+    if (doc["target"].isNull()) {
+        // No target: report the test that runs (if any)
+        JsonDocument out;
+        out["active"] = rangeTest.active();
+        if (rangeTest.active()) {
+            out["target"] = rangeTest.target();
+            out["interval"] = rangeTest.intervalMs() / 1000;
+            addRangeStats(out);
+        }
+        String result;
+        serializeJson(out, result);
+        return createResponse(true, result);
+    }
+    String target = doc["target"] | "";
+    uint16_t count = doc["count"] | 20;
+    uint32_t interval = doc["interval"] | 30;
+    String error = startRangeTest(target, count, interval);
+    if (!error.isEmpty()) return createResponse(false, "", error);
+    JsonDocument out;
+    out["active"] = true;
+    out["target"] = target;
+    out["count"] = rangeTest.count();
+    out["interval"] = rangeTest.intervalMs() / 1000;
+    String result;
+    serializeJson(out, result);
+    return createResponse(true, result);
 }

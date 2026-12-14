@@ -15,6 +15,7 @@
 #include "RealMeshNode.h"
 #include "RealMeshDisplay.h"
 #include "RealMeshInbox.h"
+#include "RealMeshRangeTest.h"
 
 // Forward declaration for friend class
 class RealMeshBLECharacteristicCallbacks;
@@ -80,6 +81,11 @@ public:
     String otaStatus();
     String otaEnd();
     String forgetPhonesCommand();
+    // {"command":"rangeTest","target":"a@b","count":20,"interval":30} or {"stop":true}
+    String rangeTestCommand(const JsonDocument& doc);
+    // Same, for the serial console; returns a line to print
+    String startRangeTest(const String& target, uint16_t count, uint32_t intervalSec);
+    String stopRangeTest();
     
 private:
     RealMeshNode* meshNode;
@@ -106,6 +112,11 @@ private:
     
     std::function<void(PairingEvent)> onPairing;
     std::atomic<uint8_t> pendingPairingEvent{PAIRING_NONE};
+
+    RealMeshRangeTest rangeTest;
+    void runRangeTest();
+    void finishRangeTest(bool stopped);
+    void addRangeStats(JsonDocument& doc);
 
     uint32_t rebootAtMs = 0;
     uint32_t forgetPhonesAtMs = 0;   // restart requested by the app (0 = none)

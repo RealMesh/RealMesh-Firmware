@@ -428,6 +428,28 @@ void processCommand(const String& command) {
     uint32_t id = meshNode->sendTrace(args);
     if (id) Serial.printf("Trace %08x sent to %s, waiting for the answer...\n", id, args.c_str());
     else Serial.println("Trace not sent: " + meshNode->getLastSendError());
+  } else if (cmd == "range") {
+    if (!mobileAPI) return;
+    if (args == "stop") {
+      String e = mobileAPI->stopRangeTest();
+      if (!e.isEmpty()) Serial.println(e);
+      return;
+    }
+    // range <addr> [count] [interval seconds]
+    String a = args + " ";
+    int s1 = a.indexOf(' ');
+    String target = a.substring(0, s1);
+    String rest = a.substring(s1 + 1);
+    rest.trim();
+    int count = 20, interval = 30;
+    if (rest.length()) {
+      int s2 = rest.indexOf(' ');
+      count = rest.substring(0, s2 < 0 ? rest.length() : s2).toInt();
+      if (s2 > 0) interval = rest.substring(s2 + 1).toInt();
+    }
+    String e = mobileAPI->startRangeTest(target, count > 0 ? count : 20, interval > 0 ? interval : 30);
+    if (e.isEmpty()) Serial.printf("Range test to %s started\n", target.c_str());
+    else Serial.println(e);
   } else if (cmd == "pin") {
     controlPin(args);
   } else if (cmd == "forget") {
@@ -476,6 +498,9 @@ void showHelp() {
   Serial.println("");
   Serial.println("Network:");
   Serial.println("  scan              - Scan for nearby nodes");
+  Serial.println("  trace <addr>      - Path to a node with the signal per hop");
+  Serial.println("  range <addr> [n] [s] - Range test: n probes every s seconds");
+  Serial.println("  range stop        - Stop the range test");
   Serial.println("");
   Serial.println("📱 Mobile Connection:");
   Serial.println("   Open the RealMesh app; the phone asks for the PIN once");

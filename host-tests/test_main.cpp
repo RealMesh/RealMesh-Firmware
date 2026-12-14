@@ -3,6 +3,7 @@
 #include "Arduino.h"
 #include "RealMeshBattery.h"
 #include "RealMeshSettings.h"
+#include "RealMeshRangeTest.h"
 #include "RealMeshInbox.h"
 #include "RealMeshPacket.h"
 #include "RealMeshRouter.h"
@@ -649,6 +650,42 @@ static void testBattery() {
     CHECK(filter.value() >= 3600 && filter.value() <= 3602);
 }
 
+static void testRangeTest() {
+    RealMeshRangeTest t;
+    CHECK(!t.active());
+    t.start("deki@zemun", 3, 1000, 5000);   // interval clamps to the 10 s minimum
+    CHECK(t.active());
+    CHECK(t.intervalMs() == RealMeshRangeTest::MIN_INTERVAL_MS);
+    CHECK(t.due(5000));
+    CHECK(t.probeStarted(11, 5000) == 1);
+    CHECK(!t.due(5000));
+    CHECK(!t.due(14999));
+    CHECK(t.due(15000));
+    t.probeStarted(0, 15000);               // could not be sent: lost
+    CHECK(t.stats().sent == 1);
+    CHECK(t.owns(11));
+    CHECK(!t.owns(12));
+    CHECK(t.probeFinished(11, true, -90, 5.0f));
+    CHECK(!t.probeFinished(11, true, -90, 5.0f));   // only once
+    t.probeStarted(12, 25000);
+    CHECK(!t.due(40000));                   // all three started
+    CHECK(!t.finished());
+    t.probeFinished(12, true, -110, -3.0f);
+    CHECK(t.finished());
+    CHECK(t.stats().sent == 3);
+    CHECK(t.stats().answered == 2);
+    CHECK(t.stats().lossPercent() == 33);
+    CHECK(t.stats().minRssi == -110);
+    CHECK(t.stats().maxRssi == -90);
+    CHECK(t.stats().avgRssi() == -100);
+    CHECK(t.stats().avgSnr() > 0.9f && t.stats().avgSnr() < 1.1f);
+    t.stop();
+    CHECK(!t.active());
+    t.start("a@b", 500, 9999999, 0);
+    CHECK(t.count() == RealMeshRangeTest::MAX_COUNT);
+    CHECK(t.intervalMs() == RealMeshRangeTest::MAX_INTERVAL_MS);
+}
+
 static void testBlePin() {
     CHECK(isValidBlePin(100000));
     CHECK(isValidBlePin(999999));
@@ -690,6 +727,7 @@ int main() {
     testInbox();
     testFrames();
     testBlePin();
+    testRangeTest();
 
     printf("%d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;
