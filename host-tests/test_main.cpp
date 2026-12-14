@@ -4,7 +4,11 @@
 #include "RealMeshPacket.h"
 #include "RealMeshRouter.h"
 #include "RealMeshSeenCache.h"
+#include "RealMeshAirtime.h"
+#include "RealMeshTxQueue.h"
 #include <vector>
+#include <memory>
+#include <set>
 
 uint32_t fakeMillis = 1000;
 FakeSerial Serial;
@@ -81,99 +85,413 @@ static void testSeenCache() {
     CHECK(!cache.checkAndRemember(u2, 8, 100, 2100));
 }
 
-struct RouterHarness {
-    NodeAddress self;
-    RealMeshRouter router;
-    std::vector<MessagePacket> sent;
-    std::vector<MessagePacket> delivered;
+// ---------------------------------------------------------------------------
+// Packet format
+// ---------------------------------------------------------------------------
 
-    explicit RouterHarness(const NodeAddress& me) : self(me), router(me) {
-        router.setCallbacks(
-            [this](const MessagePacket& p) { sent.push_back(p); return true; },
-            [this](const MessagePacket& p) { delivered.push_back(p); },
-            [](const String&) {});
-        router.begin();
+static void testChecksumComputedWhenSent() {
+    // Relays change hopCount, nextHop and pathHistory after the packet was
+    // created. The checksum must match what goes on air, or the next node
+    // rejects every relayed packet.
+    NodeAddress a = makeNode("dale", "beograd", 1);
+    MessagePacket p = RealMeshPacket::createDataPacket(a, NodeAddress{}, "relay me");
+    p.header.hopCount = 3;
+    p.header.nextHop = 0x42;
+    p.header.pathHistory[0] = 0x99;
+    MessagePacket q;
+    CHECK(RealMeshPacket::deserialize(RealMeshPacket::serialize(p), q));
+    CHECK(q.header.hopCount == 3 && q.header.nextHop == 0x42 && q.header.pathHistory[0] == 0x99);
+}
+
+static void testSeededIdsDifferAfterReboot() {
+    NodeAddress a = makeNode("dale", "beograd", 1);
+    RealMeshPacket::seedMessageIds(111);
+    uint32_t first = RealMeshPacket::generateMessageId(a, 5, 1);
+    RealMeshPacket::seedMessageIds(222);  // "reboot" with another random seed
+    uint32_t second = RealMeshPacket::generateMessageId(a, 5, 1);
+    CHECK(first != second);
+    CHECK(first != 0 && second != 0);
+}
+
+static void testMessageLengthLimit() {
+    NodeAddress a = makeNode("dale", "beograd", 1);
+    NodeAddress b = makeNode("nikola", "zeleznik", 2);
+    size_t max = RealMeshPacket::maxPayloadFor(a, b);
+    MessagePacket p = RealMeshPacket::createDataPacket(a, b, String(std::string(400, 'x')));
+    CHECK(p.header.payloadLength == max);
+    CHECK(RealMeshPacket::serialize(p).size() == RM_MAX_PACKET_SIZE);
+    CHECK(RealMeshPacket::serializedSize(p) == RM_MAX_PACKET_SIZE);
+}
+
+// ---------------------------------------------------------------------------
+// Airtime and duty cycle
+// ---------------------------------------------------------------------------
+
+static void testAirtime() {
+    // Reference values from the Semtech LoRa calculator (SF12, 125 kHz, 4/5,
+    // 8 symbol preamble, explicit header, CRC on, low data rate optimisation)
+    CHECK(loraAirtimeMs(20, 12, 125.0, 5, 8) == 1319);
+    CHECK(loraAirtimeMs(255, 12, 125.0, 5, 8) == 9020);
+    // SF7: no low data rate optimisation
+    CHECK(loraAirtimeMs(20, 7, 125.0, 5, 8) == 57);
+}
+
+static void testDutyCycleBudget() {
+    RealMeshDutyCycle budget(10, 3600000);   // 360 s per hour
+    CHECK(budget.budgetMs() == 360000);
+    CHECK(budget.canTransmit(0, 9000));
+    for (int i = 0; i < 40; i++) budget.record(i * 1000, 9000);  // 360 s used
+    CHECK(budget.usedMs(60000) == 360000);
+    CHECK(budget.loadPercent(60000) == 100);
+    CHECK(!budget.canTransmit(60000, 1000));
+    // An hour later the window has moved on
+    CHECK(budget.canTransmit(3600000 + 60000, 9000));
+    CHECK(budget.usedMs(3600000 + 60000) == 0);
+}
+
+// ---------------------------------------------------------------------------
+// Transmit queue
+// ---------------------------------------------------------------------------
+
+static TxEntry entryWith(MessagePriority priority, uint32_t key, uint32_t queuedAt, bool relay = false) {
+    TxEntry e = {};
+    e.packet.header.priority = priority;
+    e.key = key;
+    e.queuedAt = queuedAt;
+    e.notBefore = queuedAt;
+    e.isRelay = relay;
+    e.cancelOnDuplicate = relay;
+    return e;
+}
+
+static void testTxQueuePriorities() {
+    RealMeshTxQueue q;
+    q.push(entryWith(PRIORITY_PUBLIC, 1, 0));
+    q.push(entryWith(PRIORITY_CONTROL, 2, 1));
+    q.push(entryWith(PRIORITY_DIRECT, 3, 2));
+    q.push(entryWith(PRIORITY_EMERGENCY, 4, 3));
+    uint32_t order[4];
+    for (int i = 0; i < 4; i++) {
+        int idx = q.nextReady(10);
+        order[i] = q.at(idx).key;
+        q.removeAt(idx);
+    }
+    CHECK(order[0] == 4 && order[1] == 3 && order[2] == 2 && order[3] == 1);
+    CHECK(q.nextReady(10) == -1);
+
+    // Waiting entries are skipped until their time comes
+    TxEntry later = entryWith(PRIORITY_EMERGENCY, 9, 0);
+    later.notBefore = 500;
+    q.push(later);
+    q.push(entryWith(PRIORITY_PUBLIC, 8, 0));
+    CHECK(q.at(q.nextReady(100)).key == 8);
+    CHECK(q.at(q.nextReady(600)).key == 9);
+}
+
+static void testTxQueueLimitsAndCancel() {
+    RealMeshTxQueue q;
+    for (uint32_t i = 0; i < RM_QUEUE_PUBLIC_SIZE + 2; i++) q.push(entryWith(PRIORITY_PUBLIC, 100 + i, i));
+    CHECK(q.size() == RM_QUEUE_PUBLIC_SIZE);
+    CHECK(!q.contains(100) && !q.contains(101));   // oldest dropped
+    CHECK(q.contains(100 + RM_QUEUE_PUBLIC_SIZE + 1));
+
+    q.push(entryWith(PRIORITY_PUBLIC, 777, 50, true));
+    CHECK(q.cancelRelay(777));
+    CHECK(!q.contains(777));
+    CHECK(!q.cancelRelay(105));                     // our own message is never cancelled
+
+    q.dropExpired(50 + RM_MESSAGE_MAX_AGE + 1, RM_MESSAGE_MAX_AGE);
+    CHECK(q.empty());
+}
+
+// ---------------------------------------------------------------------------
+// Simulated network: routers connected by a "who hears whom" table
+// ---------------------------------------------------------------------------
+
+struct Received { String from; String text; bool broadcast; };
+
+struct SimNode {
+    NodeAddress address;
+    std::unique_ptr<RealMeshRouter> router;
+    std::vector<Received> inbox;
+    std::vector<std::pair<uint32_t, DeliveryState>> deliveries;
+    std::vector<MessagePacket> transmitted;
+    bool online = true;
+};
+
+struct Sim {
+    std::vector<std::unique_ptr<SimNode>> nodes;
+    std::set<std::pair<int, int>> links;
+    std::vector<std::pair<int, std::vector<uint8_t>>> air;  // (transmitter, bytes)
+    uint32_t rngState = 7;
+    bool channelBusy = false;
+
+    int add(const char* id, const char* sub, uint8_t seed) {
+        auto n = std::unique_ptr<SimNode>(new SimNode());
+        n->address = makeNode(id, sub, seed);
+        n->router.reset(new RealMeshRouter(n->address));
+        int index = (int)nodes.size();
+        SimNode* raw = n.get();
+        n->router->setCallbacks(
+            [this, index, raw](const MessagePacket& p) {
+                if (channelBusy) return false;
+                raw->transmitted.push_back(p);
+                air.push_back({index, RealMeshPacket::serialize(p)});
+                return true;
+            },
+            [raw](const MessagePacket& p, int16_t, float) {
+                raw->inbox.push_back({p.source.getFullAddress(),
+                                      String((const char*)p.payload, p.header.payloadLength),
+                                      p.destination.nodeId.isEmpty()});
+            },
+            nullptr);
+        n->router->setDeliveryCallback([raw](uint32_t id, const NodeAddress&, DeliveryState s) {
+            raw->deliveries.push_back({id, s});
+        });
+        n->router->setRandomSource([this](uint32_t upper) {
+            rngState = rngState * 1664525u + 1013904223u;
+            return (rngState >> 8) % upper;
+        });
+        n->router->begin();
+        nodes.push_back(std::move(n));
+        return index;
+    }
+
+    void link(int a, int b) { links.insert({a, b}); links.insert({b, a}); }
+    bool hears(int rx, int tx) const { return links.count({tx, rx}) > 0; }
+    SimNode& operator[](int i) { return *nodes[i]; }
+
+    // Advance time in 50 ms steps, running every node and the air between them
+    void run(uint32_t ms) {
+        for (uint32_t t = 0; t < ms; t += 50) {
+            fakeMillis += 50;
+            for (size_t i = 0; i < nodes.size(); i++) {
+                if (nodes[i]->online) nodes[i]->router->loop();
+            }
+            auto onAir = air;
+            air.clear();
+            for (auto& tx : onAir) {
+                for (size_t rx = 0; rx < nodes.size(); rx++) {
+                    if ((int)rx == tx.first || !nodes[rx]->online || !hears((int)rx, tx.first)) continue;
+                    MessagePacket p;
+                    if (!RealMeshPacket::deserialize(tx.second, p)) {
+                        printf("FAIL node %d could not decode a packet from node %d\n", (int)rx, tx.first);
+                        failures++;
+                        continue;
+                    }
+                    nodes[rx]->router->processIncomingPacket(p, -100, -5.0f);
+                }
+            }
+        }
+    }
+
+    size_t countTx(int node, MessageType type) {
+        size_t n = 0;
+        for (auto& p : nodes[node]->transmitted) if (p.header.messageType == type) n++;
+        return n;
     }
 };
 
-static MessagePacket asFlood(MessagePacket p) {
-    p.header.routingFlags = ROUTE_FLOOD;
-    p.header.checksum = 0;
-    p.header.checksum = RealMeshPacket::calculateChecksum(p.header);
-    return p;
+static void testBroadcastAcrossChain() {
+    // A - B - C: A and C can't hear each other
+    Sim sim;
+    int a = sim.add("ana", "beograd", 1), b = sim.add("bora", "beograd", 2), c = sim.add("ceca", "beograd", 3);
+    sim.link(a, b); sim.link(b, c);
+
+    CHECK(sim[a].router->sendPublicMessage("Zdravo svete") != 0);
+    sim.run(10000);
+
+    CHECK(sim[b].inbox.size() == 1);
+    CHECK(sim[c].inbox.size() == 1);
+    CHECK(sim[c].inbox.size() == 1 && sim[c].inbox[0].text == "Zdravo svete" && sim[c].inbox[0].broadcast);
+    CHECK(sim[a].inbox.empty());                      // own echo ignored
+    CHECK(sim.countTx(b, MSG_DATA) == 1);             // relayed exactly once
+    CHECK(sim.countTx(c, MSG_DATA) == 1);             // C relays too (could be more nodes behind it)
+    CHECK(sim.countTx(a, MSG_ACK) + sim.countTx(b, MSG_ACK) + sim.countTx(c, MSG_ACK) == 0);  // no ACKs for broadcasts
 }
 
-static void testBroadcastIsDeliveredAndRelayedOnce() {
-    NodeAddress me = makeNode("relay", "beograd", 10);
-    NodeAddress origin = makeNode("dale", "beograd", 20);
-    RouterHarness h(me);
+static void testRedundantRelayCancelled() {
+    // A reaches C through B or D; B and D hear each other. Only one of
+    // them needs to relay; the other hears it and skips its own.
+    Sim sim;
+    int a = sim.add("ana", "beograd", 1), b = sim.add("bora", "beograd", 2);
+    int c = sim.add("ceca", "beograd", 3), d = sim.add("deki", "beograd", 4);
+    sim.link(a, b); sim.link(a, d); sim.link(b, d); sim.link(b, c); sim.link(d, c);
 
-    MessagePacket bc = asFlood(RealMeshPacket::createDataPacket(origin, NodeAddress{}, "svima", PRIORITY_PUBLIC));
-    h.router.processIncomingPacket(bc, -80, 5.0f);
+    sim[a].router->sendPublicMessage("jednom je dosta");
+    sim.run(10000);
 
-    CHECK(h.delivered.size() == 1);
-    // Exactly one transmission: the relay, and no ACK for a broadcast
-    CHECK(h.sent.size() == 1);
-    if (!h.sent.empty()) {
-        CHECK(h.sent[0].header.messageType == MSG_DATA);
-        CHECK(h.sent[0].header.hopCount == 1);
-        CHECK(h.sent[0].source.getFullAddress() == "dale@beograd");
+    CHECK(sim[c].inbox.size() == 1);
+    CHECK(sim.countTx(b, MSG_DATA) + sim.countTx(d, MSG_DATA) == 1);
+    NetworkStats sb = sim[b].router->getNetworkStats(), sd = sim[d].router->getNetworkStats();
+    CHECK(sb.relaysCancelled + sd.relaysCancelled == 1);
+}
+
+static void testDirectMessageDeliveredAndRouteLearned() {
+    Sim sim;
+    int a = sim.add("ana", "beograd", 1), b = sim.add("bora", "beograd", 2), c = sim.add("ceca", "zemun", 3);
+    sim.link(a, b); sim.link(b, c);
+
+    // No routes yet: the first message floods, C answers with an ACK
+    uint32_t id = sim[a].router->sendDirectMessage(sim[c].address, "prva");
+    CHECK(id != 0);
+    sim.run(15000);
+    CHECK(sim[c].inbox.size() == 1 && sim[c].inbox[0].text == "prva" && !sim[c].inbox[0].broadcast);
+    CHECK(sim[a].deliveries.size() == 1 && sim[a].deliveries[0].first == id &&
+          sim[a].deliveries[0].second == DELIVERY_DELIVERED);
+    CHECK(sim[b].inbox.empty());                      // B relays but doesn't read it
+
+    // A learned: C is 2 hops away through B. A has only heard B relaying,
+    // so it knows B by its short ID, which is all a directed packet needs.
+    RoutingEntry* route = sim[a].router->findRoute(sim[c].address);
+    CHECK(route != nullptr);
+    CHECK(route && route->hopCount == 2 && route->nextHopId == RealMeshRouter::shortId(sim[b].address));
+
+    // The second message goes straight along that path
+    sim[a].transmitted.clear();
+    uint32_t id2 = sim[a].router->sendDirectMessage(sim[c].address, "druga");
+    sim.run(15000);
+    CHECK(sim[a].transmitted.size() == 1);
+    CHECK(!sim[a].transmitted.empty() && (sim[a].transmitted[0].header.routingFlags & ROUTE_DIRECT) &&
+          sim[a].transmitted[0].header.nextHop == RealMeshRouter::shortId(sim[b].address));
+    CHECK(sim[c].inbox.size() == 2);
+    CHECK(sim[a].deliveries.size() == 2 && sim[a].deliveries[1].first == id2 &&
+          sim[a].deliveries[1].second == DELIVERY_DELIVERED);
+}
+
+static void testOnlyChosenNeighbourRelaysDirectPackets() {
+    // A has a route to C via B. D also hears A but is not on the path.
+    Sim sim;
+    int a = sim.add("ana", "beograd", 1), b = sim.add("bora", "beograd", 2);
+    int c = sim.add("ceca", "beograd", 3), d = sim.add("deki", "beograd", 4);
+    sim.link(a, b); sim.link(b, c); sim.link(a, d); sim.link(d, c);
+    sim[a].router->addRoute(sim[c].address, sim[b].address, 2);
+    sim[b].router->addRoute(sim[c].address, sim[c].address, 1);
+
+    sim[a].router->sendDirectMessage(sim[c].address, "samo preko Bore");
+    sim.run(15000);
+
+    CHECK(sim[c].inbox.size() == 1);
+    CHECK(sim.countTx(b, MSG_DATA) == 1);
+    CHECK(sim.countTx(d, MSG_DATA) == 0);
+    CHECK(sim[a].deliveries.size() == 1 && sim[a].deliveries[0].second == DELIVERY_DELIVERED);
+}
+
+static void testRetriesThenFailure() {
+    Sim sim;
+    int a = sim.add("ana", "beograd", 1), b = sim.add("bora", "beograd", 2);
+    sim.link(a, b);
+    sim[b].online = false;   // B is switched off
+
+    uint32_t id = sim[a].router->sendDirectMessage(sim[b].address, "ima li koga?");
+    sim.run(10 * 60 * 1000);
+
+    CHECK(sim.countTx(a, MSG_DATA) == 1 + RM_MAX_RETRY_ATTEMPTS);
+    CHECK(sim[a].deliveries.size() == 1 && sim[a].deliveries[0].first == id &&
+          sim[a].deliveries[0].second == DELIVERY_FAILED);
+    CHECK(sim[a].router->getPendingDeliveryCount() == 0);
+    // Every retry has the same message ID but a new on-air sequence number
+    CHECK(sim[a].transmitted.size() >= 2 &&
+          sim[a].transmitted[0].header.messageId == sim[a].transmitted[1].header.messageId &&
+          sim[a].transmitted[0].header.sequenceNumber != sim[a].transmitted[1].header.sequenceNumber);
+}
+
+static void testLostAckRetriedAndShownOnce() {
+    Sim sim;
+    int a = sim.add("ana", "beograd", 1), b = sim.add("bora", "beograd", 2);
+    sim.link(a, b);
+
+    sim[a].router->sendDirectMessage(sim[b].address, "stize li?");
+    // B can hear A, but A can't hear B for a while: the first ACK is lost
+    sim.links.erase({b, a});
+    sim.run(12000);
+    CHECK(sim[b].inbox.size() == 1);
+    CHECK(sim[a].deliveries.empty());
+    sim.links.insert({b, a});
+    sim.run(60000);
+
+    CHECK(sim[b].inbox.size() == 1);                  // the retry is not shown twice
+    CHECK(sim.countTx(b, MSG_ACK) >= 2);              // ...but it is ACKed again
+    CHECK(sim[a].deliveries.size() == 1 && sim[a].deliveries[0].second == DELIVERY_DELIVERED);
+}
+
+static void testHopLimit() {
+    // Chain of 5 with an announce (max 2 hops): only the first 3 nodes hear it
+    Sim sim;
+    int n[5];
+    const char* names[5] = {"n0", "n1", "n2", "n3", "n4"};
+    for (int i = 0; i < 5; i++) n[i] = sim.add(names[i], "lanac", (uint8_t)(10 + i));
+    for (int i = 0; i < 4; i++) sim.link(n[i], n[i + 1]);
+
+    sim[n[0]].router->sendAnnounce();
+    sim.run(20000);
+    CHECK(sim[n[1]].router->findRoute(sim[n[0]].address) != nullptr);
+    CHECK(sim[n[2]].router->findRoute(sim[n[0]].address) != nullptr);
+    RoutingEntry* r2 = sim[n[2]].router->findRoute(sim[n[0]].address);
+    CHECK(r2 && r2->hopCount == 2);
+    CHECK(sim[n[3]].router->findRoute(sim[n[0]].address) == nullptr);
+    CHECK(sim.countTx(n[2], MSG_HEARTBEAT) == 0);
+}
+
+static void testChannelBusyBackoff() {
+    Sim sim;
+    int a = sim.add("ana", "beograd", 1), b = sim.add("bora", "beograd", 2);
+    sim.link(a, b);
+    sim.channelBusy = true;
+    sim[a].router->sendPublicMessage("cekam red");
+    sim.run(1500);
+    CHECK(sim[b].inbox.empty());
+    CHECK(sim[a].router->getTxQueueSize() == 1);   // still waiting, not lost
+    sim.channelBusy = false;
+    sim.run(5000);
+    CHECK(sim[b].inbox.size() == 1);
+}
+
+static void testDutyCycleHoldsQueue() {
+    Sim sim;
+    int a = sim.add("ana", "beograd", 1), b = sim.add("bora", "beograd", 2);
+    sim.link(a, b);
+    // Fill most of A's hourly budget with long public messages
+    String longText(std::string(150, 'x'));
+    int accepted = 0;
+    for (int i = 0; i < 60; i++) {
+        if (sim[a].router->sendPublicMessage(longText)) accepted++;
+        sim.run(1000);
     }
-
-    // The same broadcast relayed to us by another neighbour is ignored
-    MessagePacket copy = bc;
-    copy.header.hopCount = 1;
-    copy.header.checksum = 0;
-    copy.header.checksum = RealMeshPacket::calculateChecksum(copy.header);
-    h.router.processIncomingPacket(copy, -90, 2.0f);
-    CHECK(h.delivered.size() == 1);
-    CHECK(h.sent.size() == 1);
+    NetworkStats s = sim[a].router->getNetworkStats();
+    CHECK(s.airtimeUsedMs <= RM_DUTY_CYCLE_WINDOW_MS * RM_DUTY_CYCLE_PERCENT / 100);
+    CHECK(s.networkLoad >= 90);
+    CHECK(sim[a].router->getTxQueueSize() > 0);    // the rest waits for budget
 }
 
-static void testOwnEchoIgnored() {
-    NodeAddress me = makeNode("dale", "beograd", 20);
-    RouterHarness h(me);
-    MessagePacket mine = asFlood(RealMeshPacket::createDataPacket(me, NodeAddress{}, "echo", PRIORITY_PUBLIC));
-    mine.header.hopCount = 1;
-    h.router.processIncomingPacket(mine, -70, 8.0f);
-    CHECK(h.delivered.empty());
-    CHECK(h.sent.empty());
+static void testRefusesBadMessages() {
+    Sim sim;
+    int a = sim.add("ana", "beograd", 1), b = sim.add("bora", "beograd", 2);
+    size_t max = sim[a].router->maxMessageLength(sim[b].address);
+    CHECK(sim[a].router->sendDirectMessage(sim[b].address, String(std::string(max + 1, 'x'))) == 0);
+    CHECK(sim[a].router->sendDirectMessage(sim[b].address, String(std::string(max, 'x'))) != 0);
+    CHECK(sim[a].router->sendDirectMessage(sim[a].address, "sebi") == 0);
+    CHECK(sim[a].router->sendDirectMessage(sim[b].address, "") == 0);
 }
 
-static void testDirectMessageAcked() {
-    NodeAddress me = makeNode("nikola", "beograd", 30);
-    NodeAddress origin = makeNode("dale", "beograd", 20);
-    RouterHarness h(me);
-    MessagePacket dm = RealMeshPacket::createDataPacket(origin, me, "samo tebi");
-    h.router.processIncomingPacket(dm, -60, 9.0f);
-    CHECK(h.delivered.size() == 1);
-    CHECK(h.sent.size() == 1);
-    if (!h.sent.empty()) {
-        CHECK(h.sent[0].header.messageType == MSG_ACK);
-        uint32_t acked = 0;
-        memcpy(&acked, h.sent[0].payload, sizeof(acked));
-        CHECK(acked == dm.header.messageId);
-        CHECK(h.sent[0].destination.getFullAddress() == "dale@beograd");
+static void testKnownNodesList() {
+    Sim sim;
+    int a = sim.add("ana", "beograd", 1), b = sim.add("bora", "beograd", 2), c = sim.add("ceca", "zemun", 3);
+    sim.link(a, b); sim.link(b, c);
+    sim[b].router->setOwnStatus(NODE_STATIONARY);    // announces itself
+    sim.run(5000);
+    sim[c].router->sendPublicMessage("ja sam Ceca");
+    sim.run(10000);
+
+    std::vector<KnownNode> nodes = sim[a].router->getKnownNodes();
+    CHECK(nodes.size() == 2);
+    bool sawB = false, sawC = false;
+    for (auto& n : nodes) {
+        if (n.address.getFullAddress() == "bora@beograd") { sawB = true; CHECK(n.hops == 1 && n.status == NODE_STATIONARY); }
+        if (n.address.getFullAddress() == "ceca@zemun") { sawC = true; CHECK(n.hops == 2); }
     }
-}
-
-static void testFloodForOthersRelayedOnceRespectingHopLimit() {
-    NodeAddress me = makeNode("relay", "beograd", 10);
-    NodeAddress origin = makeNode("dale", "beograd", 20);
-    NodeAddress target = makeNode("far", "beograd", 40);
-    RouterHarness h(me);
-
-    MessagePacket dm = asFlood(RealMeshPacket::createDataPacket(origin, target, "daleko"));
-    h.router.processIncomingPacket(dm, -80, 5.0f);
-    CHECK(h.delivered.empty());
-    CHECK(h.sent.size() == 1);
-
-    MessagePacket tooFar = asFlood(RealMeshPacket::createDataPacket(origin, target, "predaleko"));
-    tooFar.header.hopCount = tooFar.header.maxHops;
-    tooFar.header.checksum = 0;
-    tooFar.header.checksum = RealMeshPacket::calculateChecksum(tooFar.header);
-    h.router.processIncomingPacket(tooFar, -80, 5.0f);
-    CHECK(h.sent.size() == 1);
+    CHECK(sawB && sawC);
+    CHECK(sim[a].router->isStationaryHub(sim[b].address));
 }
 
 int main() {
@@ -181,10 +499,25 @@ int main() {
     testRejectsOversizedPayloadLength();
     testUniqueIdsAcrossPacketTypes();
     testSeenCache();
-    testBroadcastIsDeliveredAndRelayedOnce();
-    testOwnEchoIgnored();
-    testDirectMessageAcked();
-    testFloodForOthersRelayedOnceRespectingHopLimit();
+    testChecksumComputedWhenSent();
+    testSeededIdsDifferAfterReboot();
+    testMessageLengthLimit();
+    testAirtime();
+    testDutyCycleBudget();
+    testTxQueuePriorities();
+    testTxQueueLimitsAndCancel();
+    testBroadcastAcrossChain();
+    testRedundantRelayCancelled();
+    testDirectMessageDeliveredAndRouteLearned();
+    testOnlyChosenNeighbourRelaysDirectPackets();
+    testRetriesThenFailure();
+    testLostAckRetriedAndShownOnce();
+    testHopLimit();
+    testChannelBusyBackoff();
+    testDutyCycleHoldsQueue();
+    testRefusesBadMessages();
+    testKnownNodesList();
+
     printf("%d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }

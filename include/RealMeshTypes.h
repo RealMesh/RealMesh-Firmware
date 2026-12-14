@@ -84,7 +84,7 @@ struct NodeAddress {
     }
 };
 
-// Message Header Structure (32 bytes)
+// Message Header Structure (23 bytes on the wire, packed)
 struct __attribute__((packed)) MessageHeader {
     uint32_t messageId;          // Unique message identifier
     uint32_t timestamp;          // Unix timestamp
@@ -96,8 +96,8 @@ struct __attribute__((packed)) MessageHeader {
     uint8_t hopCount;            // Current hop count
     uint8_t maxHops;             // Maximum allowed hops
     uint8_t payloadLength;       // Payload size in bytes
-    uint8_t reserved;            // Reserved for future use
-    uint8_t pathHistory[RM_PATH_HISTORY_SIZE]; // Last 3 hop node IDs
+    uint8_t nextHop;             // Short ID of the only node that may relay a ROUTE_DIRECT packet (0 = none)
+    uint8_t pathHistory[RM_PATH_HISTORY_SIZE]; // Short IDs of the last 3 transmitters, newest first
     uint16_t checksum;           // Header checksum
 };
 
@@ -113,25 +113,19 @@ struct MessagePacket {
     }
 };
 
-// Routing Table Entry
+// Routing Table Entry: one per node we have heard from (directly or via relays)
 struct RoutingEntry {
     NodeAddress destination;
-    NodeAddress nextHop;
-    NodeAddress backupHop;
-    uint32_t lastUsed;           // Last successful use timestamp
-    uint16_t hopCount;           // Number of hops to destination
-    uint8_t signalStrength;      // RSSI of last transmission
-    uint8_t reliability;         // Success rate (0-100)
+    NodeAddress nextHop;         // neighbour to hand packets for destination to (may be empty until it announces itself)
+    uint8_t nextHopId;           // that neighbour's short ID, all that ROUTE_DIRECT needs
+    uint32_t lastHeard;          // last time we heard anything from destination
+    uint32_t lastUsed;           // last time we sent through this route
+    uint16_t hopCount;           // 1 = direct neighbour
+    int16_t rssi;                // RSSI of the last packet heard from destination
+    float snr;                   // SNR of the last packet heard from destination
+    uint8_t reliability;         // 0-100, raised by ACKs, lowered by timeouts
+    uint8_t status;              // NodeStatus from the node's last announce
     bool isValid;
-};
-
-// Intermediary Memory Entry
-struct IntermediaryEntry {
-    NodeAddress nodeA;           // First node in connection
-    NodeAddress nodeB;           // Second node in connection
-    uint32_t lastBridged;        // Last time we bridged these nodes
-    uint16_t bridgeCount;        // Number of times we've bridged them
-    bool isActive;
 };
 
 // Subdomain Info
@@ -165,21 +159,21 @@ struct NetworkStats {
     uint32_t messagesSent;
     uint32_t messagesReceived;
     uint32_t messagesForwarded;
-    uint32_t messagesDropped;
+    uint32_t messagesDropped;    // duplicates, expired and overflowing queue entries
+    uint32_t relaysCancelled;    // relays skipped because a neighbour relayed first
+    uint32_t messagesDelivered;  // our direct messages confirmed by ACK
+    uint32_t messagesFailed;     // our direct messages that got no ACK after all retries
     uint32_t routingTableSize;
-    uint32_t lastHeartbeat;
+    uint32_t lastHeartbeat;      // last announce we sent (millis)
+    uint32_t airtimeUsedMs;      // our transmit time in the last hour
     float avgRSSI;
-    uint8_t networkLoad;         // 0-100 percentage
+    uint8_t networkLoad;         // 0-100: share of our hourly airtime budget used
 };
 
-// Heartbeat Data Structure
+// Announce ("I'm here") data. Sent once after joining and then rarely.
 struct HeartbeatData {
     NodeAddress sender;
     NodeStatus status;
-    std::vector<NodeAddress> directContacts;
-    std::vector<String> bridgedSubdomains;
-    NetworkStats stats;
-    uint32_t uptime;
 };
 
 #endif // REALMESH_TYPES_H

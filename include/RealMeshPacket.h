@@ -20,6 +20,16 @@ public:
     // Calculate message ID based on source and content
     static uint32_t generateMessageId(const NodeAddress& source, uint32_t timestamp, uint16_t sequence);
     
+    // Seed message IDs with a random number at boot, so a node that restarts
+    // doesn't reuse the IDs its neighbours still remember as already seen
+    static void seedMessageIds(uint32_t seed);
+    
+    // Size of the packet once serialized (what actually goes on air)
+    static size_t serializedSize(const MessagePacket& packet);
+    
+    // Largest text that fits in one radio packet between these two addresses
+    static size_t maxPayloadFor(const NodeAddress& source, const NodeAddress& destination);
+    
     // Validate packet header checksum
     static bool validateChecksum(const MessageHeader& header);
     
@@ -50,12 +60,6 @@ public:
         const NodeAddress& source,
         const NodeAddress& conflictingNode,
         const String& reason
-    );
-    
-    static MessagePacket createRouteRequestPacket(
-        const NodeAddress& source,
-        const NodeAddress& destination,
-        uint8_t maxHops = RM_MAX_HOP_COUNT
     );
     
     // Utility functions

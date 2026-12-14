@@ -11,6 +11,19 @@
 // Node Identity and Management System
 // ============================================================================
 
+// A message handed to the application (display, BLE app, serial console)
+struct ReceivedMessage {
+    uint32_t id;
+    String from;           // full address of the sender
+    String text;
+    bool isPublic;         // sent to "svet" (everyone)
+    bool isEmergency;
+    uint8_t hops;          // 1 = heard straight from the sender
+    int16_t rssi;
+    float snr;
+    uint32_t receivedAtMs; // millis()
+};
+
 class RealMeshNode {
 public:
     // Node states
@@ -45,27 +58,34 @@ public:
     void setStationary(bool stationary);
     bool isStationary() const { return router ? router->getOwnStatus() == NODE_STATIONARY : false; }
     
-    // Messaging interface
-    bool sendMessage(const String& targetAddress, const String& message);
-    bool sendPublicMessage(const String& message);
-    bool sendEmergencyMessage(const String& message);
+    // Messaging interface. Each returns the message ID (0 = refused).
+    // "svet" or "@" as target sends to everyone.
+    uint32_t sendMessage(const String& targetAddress, const String& message);
+    uint32_t sendPublicMessage(const String& message);
+    uint32_t sendEmergencyMessage(const String& message);
+    size_t maxMessageLength(const String& targetAddress);
+    // Why the last send was refused (empty if it wasn't)
+    String getLastSendError() const { return lastSendError; }
     
     // Event callbacks
-    typedef std::function<void(const String& from, const String& message)> OnMessageReceived;
+    typedef std::function<void(const ReceivedMessage& message)> OnMessageReceived;
+    typedef std::function<void(uint32_t messageId, const String& to, bool delivered)> OnDeliveryUpdate;
     typedef std::function<void(const String& event, const String& details)> OnNetworkEvent;
     typedef std::function<void(NodeState oldState, NodeState newState)> OnStateChanged;
     
     void setOnMessageReceived(OnMessageReceived callback) { messageReceivedCallback = callback; }
+    void setOnDeliveryUpdate(OnDeliveryUpdate callback) { deliveryUpdateCallback = callback; }
     void setOnNetworkEvent(OnNetworkEvent callback) { networkEventCallback = callback; }
     void setOnStateChanged(OnStateChanged callback) { stateChangedCallback = callback; }
     
     // Network information
     size_t getKnownNodesCount();
-    std::vector<String> getKnownNodes();
+    std::vector<KnownNode> getKnownNodes();
     NetworkStats getNetworkStats();
+    size_t getTxQueueSize() const { return router ? router->getTxQueueSize() : 0; }
     
     // Configuration
-    void setAutoHeartbeat(bool enabled) { autoHeartbeat = enabled; }
+    void setAutoAnnounce(bool enabled) { autoAnnounce = enabled; }
     void setVerboseLogging(bool enabled) { verboseLogging = enabled; }
     
     // Debug and maintenance
@@ -100,21 +120,24 @@ private:
     bool discoveryComplete;
     
     // Timing and maintenance
-    uint32_t lastHeartbeat;
+    uint32_t lastAnnounce;
     uint32_t lastMaintenanceRun;
     uint32_t nodeStartTime;
     
     // Node statistics
     NodeStats nodeStats;
     
+    String lastSendError;
+    
     // Configuration
-    bool autoHeartbeat;
+    bool autoAnnounce;
     bool verboseLogging;
     
     // Callbacks
     OnMessageReceived messageReceivedCallback;
     OnNetworkEvent networkEventCallback;
     OnStateChanged stateChangedCallback;
+    OnDeliveryUpdate deliveryUpdateCallback;
     
     // Initialization helpers
     bool loadStoredIdentity();
@@ -134,7 +157,6 @@ private:
     void startNetworkDiscovery();
     void broadcastPresence();
     void handleDiscoveryTimeout();
-    void processDiscoveryResponse(const MessagePacket& packet);
     
     // State management
     void changeState(NodeState newState);
@@ -143,12 +165,11 @@ private:
     // Radio and router callbacks
     void onRadioMessageReceived(const MessagePacket& packet, int16_t rssi, float snr);
     void onRadioTransmitComplete(bool success, const String& error);
-    void onRouterMessageForUs(const MessagePacket& packet);
+    void onRouterMessageForUs(const MessagePacket& packet, int16_t rssi, float snr);
     void onRouteUpdate(const String& update);
     
     // Maintenance tasks
     void runPeriodicMaintenance();
-    void cleanupOldData();
     void updateNodeStatistics();
     
     // Utility functions

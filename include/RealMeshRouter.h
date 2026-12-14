@@ -4,133 +4,186 @@
 #include "RealMeshTypes.h"
 #include "RealMeshPacket.h"
 #include "RealMeshSeenCache.h"
+#include "RealMeshTxQueue.h"
+#include "RealMeshAirtime.h"
 #include <map>
 #include <vector>
 #include <functional>
 
 // ============================================================================
-// Advanced Routing Engine
+// Routing Engine
 // ============================================================================
+//
+// How packets move (see ROADMAP.md, phase 1):
+//
+// - Every packet carries the short ID of whoever transmitted it last
+//   (pathHistory[0]). From that, each node learns "X is reachable through
+//   neighbour Y in N hops" just by listening. No periodic heartbeats.
+// - A direct message to a node with a known route goes out as ROUTE_DIRECT
+//   with nextHop set: only that neighbour relays it, and it picks the next
+//   hop the same way. Unknown destinations and broadcasts are flooded,
+//   limited by maxHops.
+// - Flood relays wait a short random time (longer when the sender was heard
+//   strongly) and are dropped if a neighbour relays the same packet first.
+// - Everything we send goes through one priority queue and an hourly airtime
+//   budget that keeps the node inside the EU duty-cycle limit.
+// - Direct messages are confirmed by ACK and retried; the application is told
+//   whether each one was delivered.
+
+enum DeliveryState : uint8_t {
+    DELIVERY_DELIVERED = 1,
+    DELIVERY_FAILED = 2
+};
+
+struct KnownNode {
+    NodeAddress address;
+    uint8_t hops;              // 1 = heard directly
+    int16_t rssi;
+    float snr;
+    uint32_t lastHeardMs;      // millis() when last heard
+    NodeStatus status;
+};
 
 class RealMeshRouter {
 public:
     // Callback types
     typedef std::function<bool(const MessagePacket&)> OnSendPacket;
-    typedef std::function<void(const MessagePacket&)> OnMessageForUs;
+    typedef std::function<void(const MessagePacket&, int16_t rssi, float snr)> OnMessageForUs;
     typedef std::function<void(const String&)> OnRouteUpdate;
-    
-    // Constructor
+    typedef std::function<void(uint32_t messageId, const NodeAddress& destination, DeliveryState state)> OnDeliveryUpdate;
+    typedef std::function<uint32_t(uint32_t upperBound)> RandomSource;  // returns 0..upperBound-1
+
     RealMeshRouter(const NodeAddress& ownAddress);
-    
-    // Initialize routing engine
+
     bool begin();
-    
-    // Process incoming packet (returns true if we should forward it)
+
+    // Call often from the main loop: sends queued packets, handles ACK
+    // timeouts and retries, cleans up old routes
+    void loop();
+
+    // Process a packet from the radio. Returns true if we queued a relay.
     bool processIncomingPacket(const MessagePacket& packet, int16_t rssi, float snr);
-    
-    // Route an outgoing message
-    bool routeMessage(const NodeAddress& destination, const String& message, MessagePriority priority = PRIORITY_DIRECT);
-    
-    // Send different types of messages
-    bool sendDirectMessage(const NodeAddress& destination, const String& message);
-    bool sendPublicMessage(const String& message);
-    bool sendEmergencyMessage(const String& message);
-    bool sendHeartbeat();
-    
-    // Routing table management
-    void addRoute(const NodeAddress& destination, const NodeAddress& nextHop, uint8_t hopCount = 1);
+
+    // Queue a message. Returns its message ID, or 0 if it was refused
+    // (too long, invalid address).
+    uint32_t sendDirectMessage(const NodeAddress& destination, const String& message);
+    uint32_t sendPublicMessage(const String& message);
+    uint32_t sendEmergencyMessage(const String& message);
+
+    // "I'm here" announce: once after joining, then rarely (RM_ANNOUNCE_INTERVAL)
+    bool sendAnnounce();
+    uint32_t getLastAnnounce() const { return lastAnnounce; }
+
+    // Longest text that fits in one packet to this destination
+    size_t maxMessageLength(const NodeAddress& destination) const;
+
+    // Routing table
+    void addRoute(const NodeAddress& destination, const NodeAddress& nextHop, uint8_t hopCount,
+                  int16_t rssi = 0, float snr = 0);
     void removeRoute(const NodeAddress& destination);
-    void updateRouteQuality(const NodeAddress& destination, int16_t rssi, bool success);
+    void updateRouteQuality(const NodeAddress& destination, bool success);
     RoutingEntry* findRoute(const NodeAddress& destination);
-    
-    // Subdomain management
-    void updateSubdomainInfo(const String& subdomain, const std::vector<NodeAddress>& nodes);
-    std::vector<NodeAddress> getSubdomainNodes(const String& subdomain);
-    bool isStationaryHub(const NodeAddress& node);
+    std::vector<KnownNode> getKnownNodes() const;
+
+    // Subdomain hubs (stationary nodes announce themselves)
+    bool isStationaryHub(const NodeAddress& node) const;
     void addStationaryHub(const NodeAddress& hub);
-    
-    // Intermediary bridge management
-    void recordBridge(const NodeAddress& nodeA, const NodeAddress& nodeB);
-    bool canBridge(const NodeAddress& nodeA, const NodeAddress& nodeB);
-    std::vector<NodeAddress> findBridgeNodes(const String& targetSubdomain);
-    
+
     // Network analysis
     size_t getRoutingTableSize() const { return routingTable.size(); }
     size_t getSubdomainCount() const { return subdomains.size(); }
-    size_t getIntermediaryCount() const { return intermediaryMemory.size(); }
-    NetworkStats getNetworkStats() const { return stats; }
-    
+    size_t getTxQueueSize() const { return txQueue.size(); }
+    size_t getPendingDeliveryCount() const { return pendingDeliveries.size(); }
+    NetworkStats getNetworkStats() const;
+
     // Configuration
     void setOwnStatus(NodeStatus status);
     NodeStatus getOwnStatus() const { return ownStatus; }
     void setCallbacks(OnSendPacket sendCallback, OnMessageForUs messageCallback, OnRouteUpdate routeCallback);
-    
+    void setDeliveryCallback(OnDeliveryUpdate callback) { deliveryCallback = callback; }
+    void setRandomSource(RandomSource source) { randomSource = source; }
+
+    // Short on-air ID of a node (first UUID byte; 0 means "none")
+    static uint8_t shortId(const NodeAddress& address) { return address.uuid.bytes[0]; }
+
     // Debugging
     void printRoutingTable();
     void printSubdomainInfo();
-    void printIntermediaryMemory();
     void printNetworkStats();
-    
+
 private:
+    void addRouteVia(const NodeAddress& destination, uint8_t nextHopId, const NodeAddress& nextHop,
+                     uint8_t hopCount, int16_t rssi, float snr);
+    struct PendingDelivery {
+        MessagePacket packet;
+        uint8_t retries;           // retries already queued
+        bool awaitingTransmit;     // queued, not on air yet
+        bool sentViaRoute;         // last attempt used a learned route
+        uint32_t ackDeadline;      // valid once transmitted
+    };
+
+    struct Neighbour {
+        NodeAddress address;
+        uint32_t lastHeard;
+    };
+
     // Core data
     NodeAddress ownAddress;
     NodeStatus ownStatus;
     std::map<String, RoutingEntry> routingTable;  // Key: full address
     std::map<String, SubdomainInfo> subdomains;   // Key: subdomain name
-    std::vector<IntermediaryEntry> intermediaryMemory;
+    std::map<uint8_t, Neighbour> neighbours;      // Key: short ID
+    std::vector<PendingDelivery> pendingDeliveries;
     NetworkStats stats;
-    
-    // Duplicate detection for flooded packets (source UUID + message ID)
-    RealMeshSeenCache<RM_SEEN_CACHE_SIZE> seenPackets;
-    
+
+    RealMeshSeenCache<RM_SEEN_CACHE_SIZE> seenPackets;       // on-air copies (relay dedupe)
+    RealMeshSeenCache<RM_SEEN_CACHE_SIZE> deliveredMessages; // messages handed to the app
+    RealMeshTxQueue txQueue;
+    RealMeshDutyCycle dutyCycle;
+
     // Callbacks
     OnSendPacket sendCallback;
     OnMessageForUs messageCallback;
     OnRouteUpdate routeCallback;
-    
+    OnDeliveryUpdate deliveryCallback;
+    RandomSource randomSource;
+
     // Timing
-    uint32_t lastHeartbeat;
+    uint32_t lastAnnounce;
     uint32_t lastRoutingTableCleanup;
-    
-    // Message processing helpers
-    bool handleDataMessage(const MessagePacket& packet, int16_t rssi);
-    bool handleControlMessage(const MessagePacket& packet, int16_t rssi);
-    bool handleHeartbeatMessage(const MessagePacket& packet, int16_t rssi);
-    bool handleAckMessage(const MessagePacket& packet, int16_t rssi);
-    bool handleNameConflictMessage(const MessagePacket& packet, int16_t rssi);
-    
-    // Routing logic
-    bool routePacketDirect(MessagePacket& packet);
-    bool routePacketSubdomain(MessagePacket& packet);
-    bool routePacketFlood(MessagePacket& packet);
-    bool shouldForwardPacket(const MessagePacket& packet);
-    void updatePathFromPacket(const MessagePacket& packet, int16_t rssi);
-    
-    // Subdomain routing intelligence
-    std::vector<NodeAddress> findSubdomainHelpers(const String& targetSubdomain);
-    bool isInOurSubdomain(const NodeAddress& address);
-    void broadcastToSubdomain(const MessagePacket& packet);
-    
-    // Route discovery
-    void initiateRouteDiscovery(const NodeAddress& destination);
-    void handleRouteRequest(const MessagePacket& packet);
-    void handleRouteReply(const MessagePacket& packet);
-    
+
+    // Incoming
+    void learnFromPacket(const MessagePacket& packet, int16_t rssi, float snr);
+    void handleDataMessage(const MessagePacket& packet, int16_t rssi, float snr);
+    void handleAnnounce(const MessagePacket& packet);
+    void handleAckMessage(const MessagePacket& packet);
+    bool queueRelay(const MessagePacket& packet, float snr);
+
+    // Outgoing
+    uint32_t originate(MessagePacket& packet, bool trackDelivery);
+    bool prepareRouting(MessagePacket& packet);
+    void enqueue(const MessagePacket& packet, uint32_t notBefore, bool isRelay, bool cancelOnDuplicate);
+    void sendAck(const MessagePacket& dataPacket);
+    void pumpTxQueue(uint32_t now);
+    void onTransmitted(const TxEntry& entry, uint32_t now);
+    void processDeliveries(uint32_t now);
+    void removeQueuedCopies(uint32_t messageId);
+    uint32_t ackTimeoutFor(const MessagePacket& packet);
+
     // Table maintenance
-    void cleanupRoutingTable();
-    void cleanupIntermediaryMemory();
-    void updateNetworkStats();
-    bool isRouteExpired(const RoutingEntry& entry);
-    
+    void cleanupRoutingTable(uint32_t now);
+    bool isRouteExpired(const RoutingEntry& entry) const;
+
     // Utility functions
-    String addressToKey(const NodeAddress& address);
-    bool isValidPacket(const MessagePacket& packet);
-    bool isPacketForUs(const MessagePacket& packet);
-    bool isBroadcast(const MessagePacket& packet);
-    bool isOwnPacket(const MessagePacket& packet);
-    void addToPathHistory(MessagePacket& packet);
-    bool isInPathHistory(const MessagePacket& packet, const NodeAddress& address);
-    uint8_t calculateHopDistance(const NodeAddress& destination);
+    static uint32_t packetKey(const MessagePacket& packet);
+    uint32_t randomBelow(uint32_t upperBound);
+    String addressToKey(const NodeAddress& address) const;
+    bool isValidPacket(const MessagePacket& packet) const;
+    bool isPacketForUs(const MessagePacket& packet) const;
+    bool isBroadcast(const MessagePacket& packet) const;
+    bool isOwnPacket(const MessagePacket& packet) const;
+    void addToPathHistory(MessagePacket& packet) const;
+    bool isInPathHistory(const MessagePacket& packet, const NodeAddress& address) const;
 };
 
 #endif // REALMESH_ROUTER_H

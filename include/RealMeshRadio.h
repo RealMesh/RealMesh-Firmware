@@ -44,6 +44,7 @@ public:
     uint32_t getMessagesReceived() const { return messagesReceived; }
     uint32_t getTransmitErrors() const { return transmitErrors; }
     uint32_t getReceiveErrors() const { return receiveErrors; }
+    uint32_t getChannelBusyCount() const { return channelBusyCount; }
     
     // Channel management
     bool setFrequency(float freq);
@@ -76,6 +77,7 @@ private:
     uint32_t messagesSent;
     uint32_t messagesReceived;
     uint32_t transmitErrors;
+    uint32_t channelBusyCount;   // sends postponed because someone else was transmitting
     uint32_t receiveErrors;
     uint32_t bytesTransmitted;
     uint32_t bytesReceived;

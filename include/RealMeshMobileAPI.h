@@ -36,13 +36,15 @@ public:
     bool isWiFiEnabled() const { return wifiEnabled; }
     String getBLEDeviceName() const { return bleDeviceName; }
     
-    // Message notification (called when messages are received)
-    void notifyMessageReceived(const String& from, const String& message);
+    // Notifications pushed to the app without a request. They carry a
+    // "type" field; answers to commands carry "success" instead.
+    void notifyMessageReceived(const ReceivedMessage& message);
+    void notifyDelivery(uint32_t messageId, const String& to, bool delivered);
     
     // JSON API methods
     String processJsonCommand(const String& jsonStr);
     String getStatus();
-    String getNodes();
+    String getNodes(size_t offset = 0);   // one page of nodes, closest first
     String sendMessage(const String& address, const String& message);
     String getNetworkStats();
     String controlLED(const JsonDocument& doc);
@@ -74,6 +76,8 @@ private:
     
     // Helper methods
     String createResponse(bool success, const String& data = "", const String& error = "");
+    void sendNotification(const String& json);
+    String currentRequestId;   // echoed back as "rid" so the app can match answers
     void handleTcpClient();
     void handleBLEClient();
     void processPendingCommands();

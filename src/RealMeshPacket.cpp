@@ -11,17 +11,39 @@
 // One sequence counter for every packet type this node creates. Separate
 // counters per type made data, ACK and heartbeat packets created in the same
 // second get identical message IDs, which breaks duplicate detection.
+static uint16_t sequenceCounter = 0;
+static uint32_t messageIdSeed = 0;
+
 static uint16_t nextSequenceNumber() {
-    static uint16_t sequenceCounter = 0;
     return ++sequenceCounter;
+}
+
+// 32-bit mixer (murmur3 finalizer): spreads small input changes over all bits
+static uint32_t mix32(uint32_t x) {
+    x ^= x >> 16;
+    x *= 0x85ebca6bu;
+    x ^= x >> 13;
+    x *= 0xc2b2ae35u;
+    x ^= x >> 16;
+    return x;
+}
+
+void RealMeshPacket::seedMessageIds(uint32_t seed) {
+    messageIdSeed = seed;
+    sequenceCounter = (uint16_t)(seed >> 16);
 }
 
 std::vector<uint8_t> RealMeshPacket::serialize(const MessagePacket& packet) {
     std::vector<uint8_t> buffer;
     buffer.reserve(RM_MAX_PACKET_SIZE);
     
-    // Serialize header (fixed size)
-    const uint8_t* headerPtr = reinterpret_cast<const uint8_t*>(&packet.header);
+    // Serialize header (fixed size). The checksum is computed here, on what
+    // is actually sent: relays change hopCount, nextHop and pathHistory, and a
+    // checksum computed only when the packet was created no longer matches.
+    MessageHeader header = packet.header;
+    header.checksum = 0;
+    header.checksum = calculateChecksum(header);
+    const uint8_t* headerPtr = reinterpret_cast<const uint8_t*>(&header);
     buffer.insert(buffer.end(), headerPtr, headerPtr + sizeof(MessageHeader));
     
     // Serialize source address
@@ -81,19 +103,36 @@ bool RealMeshPacket::deserialize(const std::vector<uint8_t>& data, MessagePacket
 }
 
 uint32_t RealMeshPacket::generateMessageId(const NodeAddress& source, uint32_t timestamp, uint16_t sequence) {
-    // Create unique message ID based on source UUID, timestamp, and sequence
-    uint32_t id = 0;
-    
-    // XOR first 4 bytes of UUID
-    for (int i = 0; i < 4; i++) {
-        id ^= (source.uuid.bytes[i] << (i * 8));
+    // Unique per source: duplicate detection keys on (source UUID, message ID),
+    // so the ID only has to differ between this node's own messages. The boot
+    // seed keeps IDs from repeating after a restart.
+    uint32_t id = messageIdSeed;
+    for (int i = 0; i < RM_UUID_LENGTH; i++) {
+        id = mix32(id ^ source.uuid.bytes[i]);
     }
-    
-    // Mix in timestamp and sequence
-    id ^= timestamp;
-    id ^= (sequence << 16);
-    
-    return id;
+    id = mix32(id ^ timestamp);
+    id = mix32(id ^ sequence);
+    return id == 0 ? 1 : id;
+}
+
+size_t RealMeshPacket::serializedSize(const MessagePacket& packet) {
+    auto addressSize = [](const NodeAddress& a) {
+        return 1 + std::min((size_t)a.nodeId.length(), (size_t)255) +
+               1 + std::min((size_t)a.subdomain.length(), (size_t)255) +
+               RM_UUID_LENGTH;
+    };
+    return sizeof(MessageHeader) + addressSize(packet.source) +
+           addressSize(packet.destination) + packet.header.payloadLength;
+}
+
+size_t RealMeshPacket::maxPayloadFor(const NodeAddress& source, const NodeAddress& destination) {
+    MessagePacket probe = {};
+    probe.source = source;
+    probe.destination = destination;
+    probe.header.payloadLength = 0;
+    size_t overhead = serializedSize(probe);
+    if (overhead >= RM_MAX_PACKET_SIZE) return 0;
+    return std::min((size_t)(RM_MAX_PACKET_SIZE - overhead), (size_t)RM_MAX_PAYLOAD_SIZE);
 }
 
 bool RealMeshPacket::validateChecksum(const MessageHeader& header) {
@@ -136,9 +175,10 @@ MessagePacket RealMeshPacket::createDataPacket(
     packet.header.sequenceNumber = nextSequenceNumber();
     packet.header.messageId = generateMessageId(source, packet.header.timestamp, packet.header.sequenceNumber);
     
-    // Copy message to payload
-    size_t messageLen = std::min((size_t)message.length(), (size_t)RM_MAX_PAYLOAD_SIZE - 1);
-    message.getBytes(packet.payload, messageLen + 1);
+    // Copy message to payload (callers check length first; this only
+    // guarantees the packet never grows past one radio frame)
+    size_t messageLen = std::min((size_t)message.length(), maxPayloadFor(source, destination));
+    memcpy(packet.payload, message.c_str(), messageLen);
     packet.header.payloadLength = messageLen;
     
     // Clear path history
@@ -161,30 +201,18 @@ MessagePacket RealMeshPacket::createHeartbeatPacket(const NodeAddress& source, c
     packet.header.protocolVersion = RM_PROTOCOL_VERSION;
     packet.header.messageType = MSG_HEARTBEAT;
     packet.header.priority = PRIORITY_CONTROL;
-    packet.header.routingFlags = ROUTE_FLOOD; // Heartbeats are always flooded
+    packet.header.routingFlags = ROUTE_FLOOD; // Announces are always flooded
     packet.header.hopCount = 0;
-    packet.header.maxHops = 3; // Limited flood for heartbeats
+    packet.header.maxHops = RM_ANNOUNCE_MAX_HOPS; // ...but only nearby
     packet.header.timestamp = millis() / 1000;
     packet.header.sequenceNumber = nextSequenceNumber();
     packet.header.messageId = generateMessageId(source, packet.header.timestamp, packet.header.sequenceNumber);
     
-    // Serialize heartbeat data to JSON
-    JsonDocument doc;
-    doc["status"] = heartbeat.status;
-    doc["uptime"] = heartbeat.uptime;
-    doc["contacts"] = heartbeat.directContacts.size();
-    doc["bridges"] = heartbeat.bridgedSubdomains.size();
-    doc["sent"] = heartbeat.stats.messagesSent;
-    doc["recv"] = heartbeat.stats.messagesReceived;
-    doc["rssi"] = heartbeat.stats.avgRSSI;
-    doc["load"] = heartbeat.stats.networkLoad;
-    
-    String jsonString;
-    serializeJson(doc, jsonString);
-    
-    size_t jsonLen = std::min((size_t)jsonString.length(), (size_t)RM_MAX_PAYLOAD_SIZE - 1);
-    jsonString.getBytes(packet.payload, jsonLen + 1);
-    packet.header.payloadLength = jsonLen;
+    // Announce payload stays tiny: every byte costs about 0.26 ms of airtime
+    // per hop at SF12. The sender's address is already in the packet.
+    packet.payload[0] = (uint8_t)heartbeat.status;
+    packet.payload[1] = RM_PROTOCOL_VERSION;
+    packet.header.payloadLength = 2;
     
     // Set addresses (heartbeat destination is broadcast)
     packet.source = source;

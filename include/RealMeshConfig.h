@@ -5,8 +5,11 @@
 // RealMesh Configuration
 // ============================================================================
 
-// Radio Configuration (Maximum settings for PoC)
-#define RM_FREQ_MHZ                 868.0
+// Radio Configuration
+// 869.525 MHz sits in the EU 869.40-869.65 MHz sub-band (ETSI EN 300 220,
+// ERC/REC 70-03 band 54): 10% duty cycle and up to 500 mW ERP, instead of
+// 1% / 25 mW on 868.0 MHz. BW 125 kHz centred here stays inside the band.
+#define RM_FREQ_MHZ                 869.525
 #define RM_BANDWIDTH_KHZ           125.0
 #define RM_SPREADING_FACTOR        12
 #define RM_CODING_RATE             5
@@ -26,8 +29,8 @@
     #define RM_LORA_DIO1               14
     #define RM_LORA_BUSY               13
     
-    // Display (E-Ink) - Using RealMeshEinkDisplay.h pin definitions
-    // Pins are defined in RealMeshEinkDisplay.h - working configuration
+    // Display (E-Ink) - pins come from build flags in platformio.ini
+    // (kept below for reference)
     /*
     #define PIN_EINK_CS 4      // ✅ Arduino Forum confirmed
     #define PIN_EINK_BUSY 20   // ✅ DISCOVERED: Hardware variant (not GPIO 7)
@@ -73,8 +76,8 @@
 
 // Message Configuration
 #define RM_MAX_PACKET_SIZE         255
-#define RM_HEADER_SIZE             32
-#define RM_MAX_PAYLOAD_SIZE        (RM_MAX_PACKET_SIZE - RM_HEADER_SIZE)
+#define RM_HEADER_SIZE             23       // sizeof(MessageHeader)
+#define RM_MAX_PAYLOAD_SIZE        (RM_MAX_PACKET_SIZE - RM_HEADER_SIZE) // addresses take more; see RealMeshPacket::maxPayloadFor
 #define RM_MAX_HOP_COUNT           10
 #define RM_PATH_HISTORY_SIZE       3
 
@@ -83,30 +86,50 @@
 #define RM_ACK_TIMEOUT_FLOOD       30000    // 30 seconds
 #define RM_RETRY_INTERVAL_BASE     5000     // 5 seconds
 #define RM_RETRY_INTERVAL_MAX      45000    // 45 seconds
-#define RM_HEARTBEAT_STATIONARY    15000    // 15 seconds (was 5 minutes - too slow!)
-#define RM_HEARTBEAT_MOBILE        30000    // 30 seconds (was 15 minutes - too slow!)
+// No periodic heartbeats (DESIGN.md): a node listens first, announces once,
+// then only rarely. Nodes learn each other from ordinary traffic.
+#define RM_ANNOUNCE_INTERVAL       21600000 // 6 hours
+#define RM_ANNOUNCE_MAX_HOPS       2
 #define RM_MESSAGE_MAX_AGE         600000   // 10 minutes
 #define RM_NAME_CONFLICT_TIMEOUT   259200000 // 72 hours
 #define RM_NETWORK_JOIN_TIMEOUT    30000    // 30 seconds
+
+// Airtime budget: share of any rolling hour this node may transmit.
+// 10% is the legal limit on 869.4-869.65 MHz; keep some margin.
+#define RM_DUTY_CYCLE_PERCENT      9
+#define RM_DUTY_CYCLE_WINDOW_MS    3600000
+
+// Relaying: wait a little before passing a packet on. Nodes that heard the
+// sender weakly (likely farther away) go first; if we hear a neighbour relay
+// the same packet while we wait, we skip ours.
+#define RM_RELAY_DELAY_MIN_MS      200
+#define RM_RELAY_DELAY_SPREAD_MS   2500
+#define RM_RELAY_JITTER_MS         500
+#define RM_TX_BUSY_BACKOFF_MS      700      // channel busy: retry after this (x attempt)
+#define RM_TX_MAX_SEND_ATTEMPTS    5
+
+// Reliable delivery: after the ACK timeout, retry after 5 s, 15 s, 45 s
+#define RM_MAX_PENDING_DELIVERIES  8
 
 // Queue Configuration
 #define RM_QUEUE_EMERGENCY_SIZE    20
 #define RM_QUEUE_DIRECT_SIZE       10
 #define RM_QUEUE_PUBLIC_SIZE       5
 #define RM_QUEUE_CONTROL_SIZE      15
+#define RM_QUEUE_RELAY_SIZE        10
 
 // Duplicate detection (flooded packets seen from several neighbours)
 #define RM_SEEN_CACHE_SIZE         64
 #define RM_SEEN_CACHE_MAX_AGE      RM_MESSAGE_MAX_AGE
 
 // Routing Table Configuration
-#define RM_MAX_ROUTING_ENTRIES     1000
+#define RM_MAX_KNOWN_NODES         100      // routing table size (RAM: ~150 B per node)
 #define RM_MAX_SUBDOMAIN_NODES     200
 #define RM_MAX_INTERMEDIARY_MEMORY 500
 
 // Network Configuration
 #define RM_NETWORK_JOIN_RETRIES    3
-#define RM_MAX_RETRY_ATTEMPTS      3
+#define RM_MAX_RETRY_ATTEMPTS      3        // retries after the first send
 #define RM_CONGESTION_THRESHOLD    80       // Percentage
 #define RM_UUID_LENGTH             8        // bytes
 #define RM_NAME_TIMEOUT_MS         30000    // Name conflict timeout (30 seconds)
@@ -118,7 +141,7 @@
 #define RM_DEBUG_MESSAGES          1
 
 // Version Information
-#define RM_PROTOCOL_VERSION        1
-#define RM_FIRMWARE_VERSION        "0.1.0"
+#define RM_PROTOCOL_VERSION        2        // 2: checksum on send, nextHop, compact announce
+#define RM_FIRMWARE_VERSION        "0.2.0"
 
 #endif // REALMESH_CONFIG_H

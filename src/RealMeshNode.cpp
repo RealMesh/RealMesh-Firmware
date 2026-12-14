@@ -27,19 +27,22 @@ RealMeshNode::RealMeshNode() :
     hasValidIdentity(false),
     nameConflictStartTime(0),
     nameConflictRetries(0),
+    nameConflictActive(false),
     lastDiscoveryBroadcast(0),
     discoveryStartTime(0),
     discoveryComplete(false),
-    lastHeartbeat(0),
+    lastAnnounce(0),
     lastMaintenanceRun(0),
     nodeStartTime(0),
-    autoHeartbeat(true),
+    autoAnnounce(true),
     verboseLogging(false),
     messageReceivedCallback(nullptr),
     networkEventCallback(nullptr),
-    stateChangedCallback(nullptr) {
+    stateChangedCallback(nullptr),
+    deliveryUpdateCallback(nullptr) {
     
     nodeStartTime = millis();
+    nodeStats = {};
 }
 
 bool RealMeshNode::begin(const String& desiredNodeId, const String& desiredSubdomain) {
@@ -113,6 +116,10 @@ bool RealMeshNode::begin(const String& desiredNodeId, const String& desiredSubdo
                  ownAddress.getFullAddress().c_str(),
                  ownAddress.uuid.toString().c_str());
     
+    // Message IDs must not repeat after a reboot, or other nodes would take
+    // our new messages for copies they have already seen
+    RealMeshPacket::seedMessageIds(esp_random());
+    
     // Initialize radio
     radio = new RealMeshRadio();
     if (!radio->begin()) {
@@ -142,13 +149,24 @@ bool RealMeshNode::begin(const String& desiredNodeId, const String& desiredSubdo
         [this](const MessagePacket& packet) -> bool {
             return radio->sendPacket(packet);
         },
-        [this](const MessagePacket& packet) {
-            this->onRouterMessageForUs(packet);
+        [this](const MessagePacket& packet, int16_t rssi, float snr) {
+            this->onRouterMessageForUs(packet, rssi, snr);
         },
         [this](const String& update) {
             this->onRouteUpdate(update);
         }
     );
+    router->setDeliveryCallback([this](uint32_t messageId, const NodeAddress& destination, DeliveryState state) {
+        bool delivered = state == DELIVERY_DELIVERED;
+        logEvent("INFO", String("Message ") + String(messageId, HEX) + (delivered ? " delivered to " : " NOT delivered to ") +
+                 destination.getFullAddress());
+        if (deliveryUpdateCallback) {
+            deliveryUpdateCallback(messageId, destination.getFullAddress(), delivered);
+        }
+    });
+    router->setRandomSource([](uint32_t upperBound) -> uint32_t {
+        return upperBound ? esp_random() % upperBound : 0;
+    });
     
     // Start network discovery
     startNetworkDiscovery();
@@ -160,9 +178,12 @@ bool RealMeshNode::begin(const String& desiredNodeId, const String& desiredSubdo
 void RealMeshNode::loop() {
     if (currentState == STATE_ERROR) return;
     
-    // Process radio
+    // Receive, then let the router send what is queued and handle retries
     if (radio) {
         radio->processIncoming();
+    }
+    if (router) {
+        router->loop();
     }
     
     // Handle state-specific processing
@@ -173,12 +194,13 @@ void RealMeshNode::loop() {
             
         case STATE_DISCOVERING:
             handleDiscoveryTimeout();
-            // Fall through to operational tasks
+            break;
             
         case STATE_OPERATIONAL:
-            // Send periodic heartbeats
-            if (autoHeartbeat && router) {
-                router->sendHeartbeat();
+            // Announce rarely: routes are learned from ordinary traffic, so
+            // there's no need to spend airtime on heartbeats
+            if (autoAnnounce && router && millis() - lastAnnounce > RM_ANNOUNCE_INTERVAL) {
+                broadcastPresence();
             }
             break;
             
@@ -219,49 +241,82 @@ void RealMeshNode::shutdown() {
     Serial.println("[NODE] Shutdown complete");
 }
 
-bool RealMeshNode::sendMessage(const String& targetAddress, const String& message) {
-    if (currentState != STATE_OPERATIONAL || !router) {
-        logEvent("ERROR", "Cannot send message - node not operational");
-        return false;
+static bool isPublicTarget(const String& target) {
+    // "svet" = Serbian for "world/everyone" - the public channel
+    return target == "svet" || target == "@" || target.isEmpty();
+}
+
+uint32_t RealMeshNode::sendMessage(const String& targetAddress, const String& message) {
+    lastSendError = "";
+    if (!router || currentState == STATE_ERROR) {
+        lastSendError = "node not running";
+        return 0;
+    }
+    // Messages can be sent while the node is still listening after boot:
+    // they wait in the queue and go out as usual
+    
+    if (message.isEmpty()) {
+        lastSendError = "empty message";
+        return 0;
     }
     
-    // Check if this is a broadcast to public channel
-    // "svet" = Serbian for "world/everyone" - broadcasts to public channel
-    if (targetAddress == "svet" || targetAddress == "@") {
-        logEvent("INFO", "Broadcasting to public channel (svet)");
-        return router->sendPublicMessage(message);
+    if (isPublicTarget(targetAddress)) {
+        return sendPublicMessage(message);
     }
     
     NodeAddress target = parseAddress(targetAddress);
     if (!target.isValid()) {
+        lastSendError = "invalid address, use name@subdomain";
         logEvent("ERROR", "Invalid target address: " + targetAddress);
-        return false;
+        return 0;
+    }
+    if (target.getFullAddress() == ownAddress.getFullAddress()) {
+        lastSendError = "that is this node's own address";
+        return 0;
+    }
+    if (message.length() > router->maxMessageLength(target)) {
+        lastSendError = "message too long (max " + String(router->maxMessageLength(target)) + " bytes)";
+        return 0;
     }
     
-    return router->sendDirectMessage(target, message);
+    uint32_t id = router->sendDirectMessage(target, message);
+    if (!id) lastSendError = "message refused";
+    return id;
 }
 
-bool RealMeshNode::sendPublicMessage(const String& message) {
-    if (currentState != STATE_OPERATIONAL || !router) {
-        logEvent("ERROR", "Cannot send public message - node not operational");
-        return false;
+uint32_t RealMeshNode::sendPublicMessage(const String& message) {
+    lastSendError = "";
+    if (!router || currentState == STATE_ERROR) {
+        lastSendError = "node not running";
+        return 0;
     }
-    
-    return router->sendPublicMessage(message);
+    NodeAddress everyone;
+    if (message.length() > router->maxMessageLength(everyone)) {
+        lastSendError = "message too long (max " + String(router->maxMessageLength(everyone)) + " bytes)";
+        return 0;
+    }
+    uint32_t id = router->sendPublicMessage(message);
+    if (!id) lastSendError = "message refused";
+    return id;
 }
 
-bool RealMeshNode::sendEmergencyMessage(const String& message) {
-    if (!router) {
-        logEvent("ERROR", "Cannot send emergency message - router not initialized");
-        return false;
-    }
-    
+uint32_t RealMeshNode::sendEmergencyMessage(const String& message) {
+    lastSendError = "";
     // Emergency messages can be sent in any state except ERROR
-    if (currentState == STATE_ERROR) {
-        return false;
+    if (!router || currentState == STATE_ERROR) {
+        lastSendError = "node not running";
+        return 0;
     }
-    
-    return router->sendEmergencyMessage(message);
+    uint32_t id = router->sendEmergencyMessage(message);
+    if (!id) lastSendError = "message refused";
+    return id;
+}
+
+size_t RealMeshNode::maxMessageLength(const String& targetAddress) {
+    if (!router) return 0;
+    NodeAddress target;
+    if (!isPublicTarget(targetAddress)) target = parseAddress(targetAddress);
+    return router->maxMessageLength(target);
 }
 
 void RealMeshNode::setStationary(bool stationary) {
@@ -573,31 +628,29 @@ void RealMeshNode::startNetworkDiscovery() {
     discoveryStartTime = millis();
     discoveryComplete = false;
     
-    logEvent("INFO", "Starting network discovery");
-    broadcastPresence();
+    // Listen first: whatever neighbours send in the meantime already fills
+    // the routing table. One announce follows at the end.
+    logEvent("INFO", "Listening to the network");
 }
 
 void RealMeshNode::broadcastPresence() {
     if (!router) return;
     
-    // Send heartbeat to announce our presence
-    router->sendHeartbeat();
-    lastDiscoveryBroadcast = millis();
-    
-    logEvent("INFO", "Broadcasted presence announcement");
+    if (router->sendAnnounce()) {
+        logEvent("INFO", "Announced this node");
+    }
+    lastAnnounce = millis();
+    lastDiscoveryBroadcast = lastAnnounce;
 }
 
 void RealMeshNode::handleDiscoveryTimeout() {
-    // Broadcast presence every 3 seconds during discovery (more aggressive)
-    if (millis() - lastDiscoveryBroadcast > 3000) {
-        broadcastPresence();
-    }
-    
-    // Complete discovery after 30 seconds
     if (millis() - discoveryStartTime > RM_NETWORK_JOIN_TIMEOUT) {
         discoveryComplete = true;
+        if (autoAnnounce) {
+            broadcastPresence();
+        }
         changeState(STATE_OPERATIONAL);
-        logEvent("INFO", "Network discovery completed");
+        logEvent("INFO", "Joined the network, " + String(getKnownNodesCount()) + " nodes heard");
     }
 }
 
@@ -655,11 +708,22 @@ void RealMeshNode::onRadioMessageReceived(const MessagePacket& packet, int16_t r
     }
 }
 
-void RealMeshNode::onRouterMessageForUs(const MessagePacket& packet) {
-    if (packet.header.messageType == MSG_DATA && messageReceivedCallback) {
-        String message((char*)packet.payload, packet.header.payloadLength);
-        messageReceivedCallback(packet.source.getFullAddress(), message);
-    }
+void RealMeshNode::onRouterMessageForUs(const MessagePacket& packet, int16_t rssi, float snr) {
+    if (packet.header.messageType != MSG_DATA) return;
+    nodeStats.messagesReceived++;
+    if (!messageReceivedCallback) return;
+    
+    ReceivedMessage message;
+    message.id = packet.header.messageId;
+    message.from = packet.source.getFullAddress();
+    message.text = String((const char*)packet.payload, packet.header.payloadLength);
+    message.isPublic = packet.destination.nodeId.isEmpty();
+    message.isEmergency = packet.header.priority == PRIORITY_EMERGENCY;
+    message.hops = packet.header.hopCount + 1;
+    message.rssi = rssi;
+    message.snr = snr;
+    message.receivedAtMs = millis();
+    messageReceivedCallback(message);
 }
 
 void RealMeshNode::onRouteUpdate(const String& update) {
@@ -670,7 +734,6 @@ void RealMeshNode::onRouteUpdate(const String& update) {
 
 void RealMeshNode::runPeriodicMaintenance() {
     updateNodeStatistics();
-    cleanupOldData();
     
     if (verboseLogging) {
         logEvent("DEBUG", "Periodic maintenance completed");
@@ -723,7 +786,8 @@ void RealMeshNode::printNetworkInfo() {
     if (router) {
         Serial.printf("Routing entries: %d\n", router->getRoutingTableSize());
         Serial.printf("Known subdomains: %d\n", router->getSubdomainCount());
-        Serial.printf("Intermediary bridges: %d\n", router->getIntermediaryCount());
+        Serial.printf("Waiting to send: %d, awaiting ACK: %d\n",
+                      router->getTxQueueSize(), router->getPendingDeliveryCount());
         
         // Print routing table
         router->printRoutingTable();
@@ -806,28 +870,9 @@ void RealMeshNode::startNameConflictResolution() {
 }
 
 void RealMeshNode::updateNodeStatistics() {
-    // Update various node statistics
+    // Routing table and caches clean themselves up in router->loop()
     nodeStats.uptimeSeconds = millis() / 1000;
-    nodeStats.messagesReceived++;
-    nodeStats.lastHeartbeat = millis();
-    
-    // Log stats periodically (every 10 minutes)
-    static unsigned long lastStatsLog = 0;
-    if (millis() - lastStatsLog > 600000) {
-        Serial.println("[STATS] Node statistics updated");
-        lastStatsLog = millis();
-    }
-}
-
-void RealMeshNode::cleanupOldData() {
-    // Clean up old routing entries, message cache, etc.
-    Serial.println("[CLEANUP] Cleaning up old data");
-    
-    // This would typically clean up:
-    // - Old routing entries
-    // - Message cache
-    // - Expired node information
-    // Implementation depends on data structures used
+    nodeStats.lastHeartbeat = lastAnnounce;
 }
 
 void RealMeshNode::handleNameConflictTimeout() {
@@ -854,15 +899,9 @@ size_t RealMeshNode::getKnownNodesCount() {
     return router->getRoutingTableSize();
 }
 
-std::vector<String> RealMeshNode::getKnownNodes() {
-    std::vector<String> nodes;
+std::vector<KnownNode> RealMeshNode::getKnownNodes() {
     if (!router) {
-        return nodes;
+        return {};
     }
-    
-    // This would typically iterate through the routing table
-    // For now, return a simple placeholder until routing table access is implemented
-    nodes.push_back(getOwnAddress().getFullAddress());
-    
-    return nodes;
+    return router->getKnownNodes();
 }

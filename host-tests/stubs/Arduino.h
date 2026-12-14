@@ -7,6 +7,8 @@
 #include <stdarg.h>
 #include <string>
 #include <algorithm>
+#include <stdlib.h>
+#include <ctype.h>
 
 #define HEX 16
 #define DEC 10
@@ -45,6 +47,13 @@ public:
         size_t b = s_.find_last_not_of(" \t\r\n");
         s_ = (a == std::string::npos) ? "" : s_.substr(a, b - a + 1);
     }
+    bool concat(const char* p, size_t n) { s_.append(p, n); return true; }
+    bool concat(const char* p) { s_ += p; return true; }
+    bool concat(char c) { s_ += c; return true; }
+    void remove(size_t index, size_t count = 1) { if (index < s_.size()) s_.erase(index, count); }
+    void toLowerCase() { for (auto& c : s_) c = (char)tolower((unsigned char)c); }
+    long toInt() const { return atol(s_.c_str()); }
+    bool startsWith(const String& p) const { return s_.compare(0, p.s_.size(), p.s_) == 0; }
     String& operator+=(const String& o) { s_ += o.s_; return *this; }
     String& operator+=(const char* o) { s_ += o; return *this; }
     String& operator+=(char c) { s_ += c; return *this; }
@@ -80,8 +89,23 @@ struct FakeSerial {
     void println(const String& s) { if (!quiet) puts(s.c_str()); }
     void println(const char* s = "") { if (!quiet) puts(s); }
     void print(const String& s) { if (!quiet) fputs(s.c_str(), stdout); }
+    // Enough for the firmware's console code to compile in syntax checks
+    template <class T> void println(const T&) {}
+    template <class T> void print(const T&) {}
+    void begin(unsigned long) {}
+    int available() { return 0; }
+    int read() { return -1; }
+    size_t write(uint8_t) { return 1; }
+    size_t write(const char*) { return 0; }
 };
 extern FakeSerial Serial;
 
 using std::min;
 using std::max;
+
+// Deterministic stand-in for Arduino random(max)
+inline long random(long upper) {
+    static uint32_t state = 12345;
+    state = state * 1103515245u + 12345u;
+    return upper > 0 ? (long)((state >> 8) % (uint32_t)upper) : 0;
+}

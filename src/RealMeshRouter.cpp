@@ -1,313 +1,713 @@
 #include "RealMeshRouter.h"
 #include "RealMeshConfig.h"
-#include <ArduinoJson.h>
 #include <vector>
 #include <map>
 #include <algorithm>
 
 // ============================================================================
-// Advanced Routing Engine Implementation
+// Routing Engine Implementation (see the overview in RealMeshRouter.h)
 // ============================================================================
+
+// Wait before each retry of an unacknowledged direct message (DESIGN.md)
+static const uint32_t RETRY_DELAYS_MS[] = { 5000, 15000, 45000 };
+static const size_t RETRY_DELAY_COUNT = sizeof(RETRY_DELAYS_MS) / sizeof(RETRY_DELAYS_MS[0]);
 
 RealMeshRouter::RealMeshRouter(const NodeAddress& ownAddress) :
     ownAddress(ownAddress),
     ownStatus(NODE_MOBILE),
     seenPackets(RM_SEEN_CACHE_MAX_AGE),
+    deliveredMessages(RM_SEEN_CACHE_MAX_AGE),
+    dutyCycle(RM_DUTY_CYCLE_PERCENT, RM_DUTY_CYCLE_WINDOW_MS),
     sendCallback(nullptr),
     messageCallback(nullptr),
     routeCallback(nullptr),
-    lastHeartbeat(0),
+    deliveryCallback(nullptr),
+    randomSource(nullptr),
+    lastAnnounce(0),
     lastRoutingTableCleanup(0) {
-    
-    // Initialize network stats
+
     stats = {};
-    stats.lastHeartbeat = millis();
 }
 
 bool RealMeshRouter::begin() {
     Serial.printf("[ROUTER] Starting routing engine for %s\n", ownAddress.getFullAddress().c_str());
-    
-    // Initialize our own subdomain info
+
     SubdomainInfo& ourSubdomain = subdomains[ownAddress.subdomain];
     ourSubdomain.subdomainName = ownAddress.subdomain;
-    ourSubdomain.knownNodes.push_back(ownAddress);
     ourSubdomain.lastUpdated = millis();
     ourSubdomain.isLocal = true;
-    
-    // If we're stationary, add ourselves as a hub
+
     if (ownStatus == NODE_STATIONARY) {
         addStationaryHub(ownAddress);
     }
-    
-    Serial.println("[ROUTER] Routing engine started successfully");
+
+    lastRoutingTableCleanup = millis();
     return true;
 }
+
+void RealMeshRouter::loop() {
+    uint32_t now = millis();
+
+    processDeliveries(now);
+    txQueue.dropExpired(now, RM_MESSAGE_MAX_AGE);
+    pumpTxQueue(now);
+
+    if (now - lastRoutingTableCleanup > 60000) {
+        cleanupRoutingTable(now);
+        lastRoutingTableCleanup = now;
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Incoming
+// ----------------------------------------------------------------------------
 
 bool RealMeshRouter::processIncomingPacket(const MessagePacket& packet, int16_t rssi, float snr) {
     if (!isValidPacket(packet)) {
         Serial.println("[ROUTER] Invalid packet received");
         return false;
     }
-    
-    // Ignore our own packets echoed back by neighbours that relayed them
+
+    // Our own packet, relayed back to us by a neighbour
     if (isOwnPacket(packet)) {
         return false;
     }
-    
-    // Each packet is handled once, however many neighbours relay it to us
-    if (seenPackets.checkAndRemember(packet.source.uuid.bytes, RM_UUID_LENGTH,
-                                     packet.header.messageId, millis())) {
+
+    // Each on-air copy is handled once, however many neighbours relay it.
+    // Hearing a copy also means a neighbour already relayed it, so our own
+    // pending flood relay of it is no longer needed.
+    uint32_t key = packetKey(packet);
+    if (seenPackets.checkAndRemember(packet.source.uuid.bytes, RM_UUID_LENGTH, key, millis())) {
         stats.messagesDropped++;
+        if (txQueue.cancelRelay(key)) {
+            stats.relaysCancelled++;
+        }
         return false;
     }
-    
-    // Update statistics
+
     stats.messagesReceived++;
-    stats.avgRSSI = (stats.avgRSSI * 0.9f) + (rssi * 0.1f);
-    
-    // Learn route from this packet
-    updatePathFromPacket(packet, rssi);
-    
-    // Check if packet is for us
+    stats.avgRSSI = (stats.messagesReceived == 1) ? rssi : (stats.avgRSSI * 0.9f) + (rssi * 0.1f);
+
+    learnFromPacket(packet, rssi, snr);
+
     if (isPacketForUs(packet)) {
-        // Handle different message types
         switch (packet.header.messageType) {
             case MSG_DATA:
-                handleDataMessage(packet, rssi);
-                // Public/emergency broadcasts are for everyone: deliver locally,
-                // then pass them on so nodes beyond our range get them too
-                if (isBroadcast(packet)) {
-                    return shouldForwardPacket(packet);
-                }
-                return false;
-            case MSG_CONTROL:
-            case MSG_ROUTE_REQUEST:
-            case MSG_ROUTE_REPLY:
-                return handleControlMessage(packet, rssi);
+                handleDataMessage(packet, rssi, snr);
+                // Broadcasts are for everyone: deliver, then pass them on
+                return isBroadcast(packet) ? queueRelay(packet, snr) : false;
             case MSG_HEARTBEAT:
-                return handleHeartbeatMessage(packet, rssi);
+                handleAnnounce(packet);
+                return queueRelay(packet, snr);
             case MSG_ACK:
             case MSG_NACK:
-                return handleAckMessage(packet, rssi);
-            case MSG_NAME_CONFLICT:
-                return handleNameConflictMessage(packet, rssi);
+                handleAckMessage(packet);
+                return false;
             default:
-                Serial.printf("[ROUTER] Unknown message type: %d\n", packet.header.messageType);
+                // Control, route and name-conflict messages: phase 2 (ROADMAP.md)
+                Serial.printf("[ROUTER] Ignoring message type %d from %s\n",
+                              packet.header.messageType, packet.source.getFullAddress().c_str());
                 return false;
         }
     }
-    
-    // Check if we should forward this packet
-    return shouldForwardPacket(packet);
+
+    return queueRelay(packet, snr);
 }
 
-bool RealMeshRouter::routeMessage(const NodeAddress& destination, const String& message, MessagePriority priority) {
-    if (!sendCallback) {
-        Serial.println("[ROUTER] No send callback configured");
-        return false;
-    }
-    
-    // Create data packet
-    MessagePacket packet = RealMeshPacket::createDataPacket(ownAddress, destination, message, priority);
-    
-    Serial.printf("[ROUTER] Routing message to %s: %s\n", 
-                 destination.getFullAddress().c_str(), message.c_str());
-    
-    // Try different routing strategies in order
-    if (routePacketDirect(packet)) {
-        return true;
-    }
-    
-    if (routePacketSubdomain(packet)) {
-        return true;
-    }
-    
-    if (routePacketFlood(packet)) {
-        return true;
-    }
-    
-    Serial.printf("[ROUTER] Failed to route message to %s\n", destination.getFullAddress().c_str());
-    return false;
-}
+void RealMeshRouter::learnFromPacket(const MessagePacket& packet, int16_t rssi, float snr) {
+    uint32_t now = millis();
+    uint8_t lastHop = packet.header.pathHistory[0];
 
-bool RealMeshRouter::sendDirectMessage(const NodeAddress& destination, const String& message) {
-    return routeMessage(destination, message, PRIORITY_DIRECT);
-}
-
-bool RealMeshRouter::sendPublicMessage(const String& message) {
-    NodeAddress broadcast = {};  // Empty address = broadcast
-    return routeMessage(broadcast, message, PRIORITY_PUBLIC);
-}
-
-bool RealMeshRouter::sendEmergencyMessage(const String& message) {
-    NodeAddress broadcast = {};  // Emergency is always broadcast
-    return routeMessage(broadcast, message, PRIORITY_EMERGENCY);
-}
-
-bool RealMeshRouter::sendHeartbeat() {
-    // Allow heartbeats every 3 seconds during initial discovery, then use normal intervals
-    uint32_t minInterval = (millis() < 60000) ? 3000 : (ownStatus == NODE_STATIONARY ? RM_HEARTBEAT_STATIONARY : RM_HEARTBEAT_MOBILE);
-    
-    if (millis() - lastHeartbeat < minInterval) {
-        return true; // Too soon for another heartbeat
-    }
-    
-    // Prepare heartbeat data
-    HeartbeatData heartbeat;
-    heartbeat.sender = ownAddress;
-    heartbeat.status = ownStatus;
-    heartbeat.stats = stats;
-    heartbeat.uptime = millis();
-    
-    // Add direct contacts from our subdomain
-    if (subdomains.find(ownAddress.subdomain) != subdomains.end()) {
-        heartbeat.directContacts = subdomains[ownAddress.subdomain].knownNodes;
-    }
-    
-    // Add bridged subdomains
-    for (const auto& entry : intermediaryMemory) {
-        if (entry.isActive && entry.nodeA.subdomain != entry.nodeB.subdomain) {
-            String bridgedDomain = entry.nodeA.subdomain == ownAddress.subdomain ? 
-                                  entry.nodeB.subdomain : entry.nodeA.subdomain;
-            if (std::find(heartbeat.bridgedSubdomains.begin(), heartbeat.bridgedSubdomains.end(), bridgedDomain) == heartbeat.bridgedSubdomains.end()) {
-                heartbeat.bridgedSubdomains.push_back(bridgedDomain);
+    if (packet.header.hopCount == 0) {
+        // Heard the source itself: it's a neighbour
+        uint8_t id = shortId(packet.source);
+        if (id != 0) {
+            neighbours[id] = { packet.source, now };
+            // Routes learned through this neighbour before we knew its name
+            for (auto& kv : routingTable) {
+                if (kv.second.nextHopId == id && !kv.second.nextHop.isValid()) kv.second.nextHop = packet.source;
             }
         }
+        addRoute(packet.source, packet.source, 1, rssi, snr);
+        return;
     }
-    
-    // Create and send heartbeat packet
-    MessagePacket packet = RealMeshPacket::createHeartbeatPacket(ownAddress, heartbeat);
-    
-    if (sendCallback && sendCallback(packet)) {
-        lastHeartbeat = millis();
-        stats.lastHeartbeat = lastHeartbeat;
-        stats.messagesSent++;
-        Serial.printf("[ROUTER] Sent heartbeat (status: %d, contacts: %d, bridges: %d)\n", 
-                     ownStatus, heartbeat.directContacts.size(), heartbeat.bridgedSubdomains.size());
+
+    // Heard a relay: the source is reachable through whoever transmitted last.
+    // Its short ID is enough to send back the same way, even if we have not
+    // heard that neighbour's own address yet.
+    if (lastHop == 0) return;
+    NodeAddress relay;
+    auto it = neighbours.find(lastHop);
+    if (it != neighbours.end()) {
+        it->second.lastHeard = now;
+        relay = it->second.address;
+        // We heard the relay itself, so its own route is fresh too
+        RoutingEntry* relayRoute = findRoute(relay);
+        if (relayRoute && relayRoute->hopCount == 1) {
+            relayRoute->lastHeard = now;
+            relayRoute->rssi = rssi;
+            relayRoute->snr = snr;
+        }
+    }
+
+    addRouteVia(packet.source, lastHop, relay, packet.header.hopCount + 1, rssi, snr);
+}
+
+void RealMeshRouter::handleDataMessage(const MessagePacket& packet, int16_t rssi, float snr) {
+    // Personal messages are acknowledged every time a copy reaches us: if
+    // our earlier ACK got lost, the sender's retry needs a new one.
+    // Broadcasts are never ACKed (every node answering would jam the channel).
+    if (!isBroadcast(packet)) {
+        sendAck(packet);
+    }
+
+    // ...but the application sees each message only once
+    if (deliveredMessages.checkAndRemember(packet.source.uuid.bytes, RM_UUID_LENGTH,
+                                           packet.header.messageId, millis())) {
+        return;
+    }
+
+    Serial.printf("[ROUTER] Message from %s (%d hops): %.*s\n",
+                  packet.source.getFullAddress().c_str(),
+                  packet.header.hopCount + 1,
+                  packet.header.payloadLength,
+                  (const char*)packet.payload);
+
+    if (messageCallback) {
+        messageCallback(packet, rssi, snr);
+    }
+}
+
+void RealMeshRouter::handleAnnounce(const MessagePacket& packet) {
+    NodeStatus status = packet.header.payloadLength >= 1 ? (NodeStatus)packet.payload[0] : NODE_MOBILE;
+
+    RoutingEntry* entry = findRoute(packet.source);
+    if (entry) {
+        entry->status = status;
+    }
+    if (status == NODE_STATIONARY) {
+        addStationaryHub(packet.source);
+    }
+
+    Serial.printf("[ROUTER] Announce from %s (%s, %d hops)\n",
+                  packet.source.getFullAddress().c_str(),
+                  status == NODE_STATIONARY ? "stationary" : "mobile",
+                  packet.header.hopCount + 1);
+}
+
+void RealMeshRouter::handleAckMessage(const MessagePacket& packet) {
+    // The acknowledged message ID is in the payload (header.messageId is the ACK's own ID)
+    if (packet.header.payloadLength < sizeof(uint32_t)) {
+        return;
+    }
+    uint32_t ackedId = 0;
+    memcpy(&ackedId, packet.payload, sizeof(uint32_t));
+
+    for (size_t i = 0; i < pendingDeliveries.size(); i++) {
+        if (pendingDeliveries[i].packet.header.messageId != ackedId) continue;
+
+        NodeAddress destination = pendingDeliveries[i].packet.destination;
+        pendingDeliveries.erase(pendingDeliveries.begin() + i);
+        removeQueuedCopies(ackedId);   // a retry may still be waiting
+        updateRouteQuality(destination, true);
+        stats.messagesDelivered++;
+
+        Serial.printf("[ROUTER] Message %08x delivered to %s\n", ackedId,
+                      destination.getFullAddress().c_str());
+        if (deliveryCallback) {
+            deliveryCallback(ackedId, destination, DELIVERY_DELIVERED);
+        }
+        return;
+    }
+}
+
+bool RealMeshRouter::queueRelay(const MessagePacket& packet, float snr) {
+    // Hop limit and loops
+    if (packet.header.hopCount + 1 >= packet.header.maxHops) return false;  // maxHops = farthest distance in hops
+    if (isInPathHistory(packet, ownAddress)) return false;
+
+    bool arrivedDirect = (packet.header.routingFlags & ROUTE_DIRECT) != 0;
+    bool arrivedFlood = (packet.header.routingFlags & ROUTE_FLOOD) != 0;
+
+    // A targeted packet is relayed only by the neighbour it names
+    if (arrivedDirect && packet.header.nextHop != shortId(ownAddress)) return false;
+    if (!arrivedDirect && !arrivedFlood) return false;
+
+    MessagePacket forward = packet;
+    forward.header.hopCount++;
+
+    if (!isBroadcast(forward)) {
+        RoutingEntry* route = findRoute(forward.destination);
+        uint8_t keep = forward.header.routingFlags & ~(ROUTE_DIRECT | ROUTE_FLOOD);
+        if (route) {
+            // We know the way: narrow the packet down to one path
+            forward.header.routingFlags = keep | ROUTE_DIRECT;
+            forward.header.nextHop = route->nextHopId;
+            route->lastUsed = millis();
+        } else {
+            // We were chosen but don't know the way on: fall back to flooding
+            forward.header.routingFlags = keep | ROUTE_FLOOD;
+            forward.header.nextHop = 0;
+        }
+    }
+    addToPathHistory(forward);
+
+    uint32_t now = millis();
+    uint32_t delay;
+    if (arrivedDirect) {
+        // We are the chosen relay: no competition, just a little jitter
+        delay = randomBelow(RM_RELAY_JITTER_MS);
+    } else {
+        // Flood: nodes that heard the sender weakly (probably farther away,
+        // so they extend coverage the most) go first; the others usually hear
+        // that relay and cancel theirs.
+        float clamped = std::max(-20.0f, std::min(10.0f, snr));
+        uint32_t snrDelay = (uint32_t)((clamped + 20.0f) / 30.0f * RM_RELAY_DELAY_SPREAD_MS);
+        delay = RM_RELAY_DELAY_MIN_MS + snrDelay + randomBelow(RM_RELAY_JITTER_MS);
+    }
+
+    enqueue(forward, now + delay, true, arrivedFlood);
+    return true;
+}
+
+// ----------------------------------------------------------------------------
+// Outgoing
+// ----------------------------------------------------------------------------
+
+uint32_t RealMeshRouter::sendDirectMessage(const NodeAddress& destination, const String& message) {
+    if (!destination.isValid() || destination.getFullAddress() == ownAddress.getFullAddress()) {
+        Serial.println("[ROUTER] Invalid destination");
+        return 0;
+    }
+    if (message.isEmpty() || message.length() > maxMessageLength(destination)) {
+        Serial.printf("[ROUTER] Message length %d not allowed (max %d)\n",
+                      message.length(), maxMessageLength(destination));
+        return 0;
+    }
+
+    MessagePacket packet = RealMeshPacket::createDataPacket(ownAddress, destination, message, PRIORITY_DIRECT);
+    return originate(packet, true);
+}
+
+uint32_t RealMeshRouter::sendPublicMessage(const String& message) {
+    NodeAddress broadcast = {};  // Empty address = whole network ("svet")
+    if (message.isEmpty() || message.length() > maxMessageLength(broadcast)) return 0;
+    MessagePacket packet = RealMeshPacket::createDataPacket(ownAddress, broadcast, message, PRIORITY_PUBLIC);
+    return originate(packet, false);
+}
+
+uint32_t RealMeshRouter::sendEmergencyMessage(const String& message) {
+    NodeAddress broadcast = {};
+    if (message.isEmpty() || message.length() > maxMessageLength(broadcast)) return 0;
+    MessagePacket packet = RealMeshPacket::createDataPacket(ownAddress, broadcast, message, PRIORITY_EMERGENCY);
+    return originate(packet, false);
+}
+
+bool RealMeshRouter::sendAnnounce() {
+    HeartbeatData announce;
+    announce.sender = ownAddress;
+    announce.status = ownStatus;
+
+    MessagePacket packet = RealMeshPacket::createHeartbeatPacket(ownAddress, announce);
+    originate(packet, false);
+
+    lastAnnounce = millis();
+    stats.lastHeartbeat = lastAnnounce;
+    Serial.printf("[ROUTER] Announce queued (%s)\n", ownStatus == NODE_STATIONARY ? "stationary" : "mobile");
+    return true;
+}
+
+size_t RealMeshRouter::maxMessageLength(const NodeAddress& destination) const {
+    return RealMeshPacket::maxPayloadFor(ownAddress, destination);
+}
+
+uint32_t RealMeshRouter::originate(MessagePacket& packet, bool trackDelivery) {
+    bool usedRoute = prepareRouting(packet);
+
+    // Remember our own packet so relayed echoes are ignored
+    seenPackets.checkAndRemember(ownAddress.uuid.bytes, RM_UUID_LENGTH, packetKey(packet), millis());
+    enqueue(packet, millis(), false, false);
+
+    if (trackDelivery) {
+        if (pendingDeliveries.size() >= RM_MAX_PENDING_DELIVERIES) {
+            // Give up on the oldest one rather than refusing the new message
+            PendingDelivery oldest = pendingDeliveries.front();
+            pendingDeliveries.erase(pendingDeliveries.begin());
+            stats.messagesFailed++;
+            if (deliveryCallback) {
+                deliveryCallback(oldest.packet.header.messageId, oldest.packet.destination, DELIVERY_FAILED);
+            }
+        }
+        PendingDelivery pending;
+        pending.packet = packet;
+        pending.retries = 0;
+        pending.awaitingTransmit = true;
+        pending.sentViaRoute = usedRoute;
+        pending.ackDeadline = 0;
+        pendingDeliveries.push_back(pending);
+    }
+
+    Serial.printf("[ROUTER] Queued %08x to %s (%s)\n", packet.header.messageId,
+                  isBroadcast(packet) ? "svet" : packet.destination.getFullAddress().c_str(),
+                  usedRoute ? "direct route" : "flood");
+    return packet.header.messageId;
+}
+
+bool RealMeshRouter::prepareRouting(MessagePacket& packet) {
+    uint8_t keep = packet.header.routingFlags & ~(ROUTE_DIRECT | ROUTE_FLOOD);
+    packet.header.hopCount = 0;
+    memset(packet.header.pathHistory, 0, RM_PATH_HISTORY_SIZE);
+    addToPathHistory(packet);
+
+    RoutingEntry* route = isBroadcast(packet) ? nullptr : findRoute(packet.destination);
+    if (route) {
+        packet.header.routingFlags = keep | ROUTE_DIRECT;
+        packet.header.nextHop = route->nextHopId;
+        route->lastUsed = millis();
         return true;
     }
-    
+
+    packet.header.routingFlags = keep | ROUTE_FLOOD;
+    packet.header.nextHop = 0;
     return false;
 }
 
-void RealMeshRouter::addRoute(const NodeAddress& destination, const NodeAddress& nextHop, uint8_t hopCount) {
+void RealMeshRouter::enqueue(const MessagePacket& packet, uint32_t notBefore, bool isRelay, bool cancelOnDuplicate) {
+    TxEntry entry;
+    entry.packet = packet;
+    entry.key = packetKey(packet);
+    entry.queuedAt = millis();
+    entry.notBefore = notBefore;
+    entry.sendAttempts = 0;
+    entry.isRelay = isRelay;
+    entry.cancelOnDuplicate = cancelOnDuplicate;
+
+    if (!txQueue.push(entry)) {
+        stats.messagesDropped++;
+        Serial.println("[ROUTER] Transmit queue full, dropped oldest entry");
+    }
+}
+
+void RealMeshRouter::sendAck(const MessagePacket& dataPacket) {
+    MessagePacket ack = RealMeshPacket::createAckPacket(ownAddress, dataPacket.source, dataPacket.header.messageId);
+    prepareRouting(ack);  // we just learned the way back from the data packet
+    seenPackets.checkAndRemember(ownAddress.uuid.bytes, RM_UUID_LENGTH, packetKey(ack), millis());
+    enqueue(ack, millis() + randomBelow(RM_RELAY_JITTER_MS), false, false);
+}
+
+void RealMeshRouter::pumpTxQueue(uint32_t now) {
+    if (!sendCallback) return;
+
+    int index = txQueue.nextReady(now);
+    if (index < 0) return;
+
+    // Copy: the send callback may block for seconds and we must not hold a
+    // reference into the queue while it runs
+    TxEntry entry = txQueue.at(index);
+    uint32_t airtime = loraAirtimeMs(RealMeshPacket::serializedSize(entry.packet));
+
+    if (!dutyCycle.canTransmit(now, airtime)) {
+        // Stays queued until the hourly budget frees up
+        return;
+    }
+
+    txQueue.removeAt(index);
+
+    if (sendCallback(entry.packet)) {
+        dutyCycle.record(now, airtime);
+        onTransmitted(entry, now);
+        return;
+    }
+
+    // Channel busy or radio error: back off and try again a few times
+    entry.sendAttempts++;
+    if (entry.sendAttempts >= RM_TX_MAX_SEND_ATTEMPTS) {
+        stats.messagesDropped++;
+        Serial.printf("[ROUTER] Giving up sending %08x after %d attempts\n",
+                      entry.packet.header.messageId, entry.sendAttempts);
+        return;
+    }
+    entry.notBefore = now + RM_TX_BUSY_BACKOFF_MS * entry.sendAttempts + randomBelow(RM_RELAY_JITTER_MS);
+    txQueue.push(entry);
+}
+
+void RealMeshRouter::onTransmitted(const TxEntry& entry, uint32_t now) {
+    if (entry.isRelay) {
+        stats.messagesForwarded++;
+        return;
+    }
+    stats.messagesSent++;
+
+    // Start the ACK timer only now that the message is actually on air
+    for (PendingDelivery& pending : pendingDeliveries) {
+        if (pending.packet.header.messageId == entry.packet.header.messageId &&
+            pending.packet.header.sequenceNumber == entry.packet.header.sequenceNumber) {
+            pending.awaitingTransmit = false;
+            pending.ackDeadline = now + ackTimeoutFor(entry.packet);
+        }
+    }
+}
+
+uint32_t RealMeshRouter::ackTimeoutFor(const MessagePacket& packet) {
+    // Time for the packet to travel and the ACK to come back, plus margin
+    uint32_t airtime = loraAirtimeMs(RealMeshPacket::serializedSize(packet));
+    if (packet.header.routingFlags & ROUTE_DIRECT) {
+        RoutingEntry* route = findRoute(packet.destination);
+        uint32_t hops = route ? route->hopCount : 1;
+        return RM_ACK_TIMEOUT_DIRECT + 2 * hops * (airtime + RM_RELAY_JITTER_MS);
+    }
+    return RM_ACK_TIMEOUT_FLOOD + 4 * airtime;
+}
+
+void RealMeshRouter::processDeliveries(uint32_t now) {
+    for (size_t i = 0; i < pendingDeliveries.size();) {
+        PendingDelivery& pending = pendingDeliveries[i];
+        if (pending.awaitingTransmit || (int32_t)(now - pending.ackDeadline) < 0) {
+            i++;
+            continue;
+        }
+
+        // No ACK in time. A learned route that didn't work is dropped, so
+        // the retry floods and can find another way.
+        if (pending.sentViaRoute) {
+            updateRouteQuality(pending.packet.destination, false);
+            removeRoute(pending.packet.destination);
+        }
+
+        if (pending.retries >= RM_MAX_RETRY_ATTEMPTS || pending.retries >= RETRY_DELAY_COUNT) {
+            uint32_t id = pending.packet.header.messageId;
+            NodeAddress destination = pending.packet.destination;
+            pendingDeliveries.erase(pendingDeliveries.begin() + i);
+            stats.messagesFailed++;
+            Serial.printf("[ROUTER] Message %08x to %s not delivered\n", id, destination.getFullAddress().c_str());
+            if (deliveryCallback) {
+                deliveryCallback(id, destination, DELIVERY_FAILED);
+            }
+            continue;
+        }
+
+        // Same message ID (the receiver shows it once), new sequence number
+        // (relays see a new copy and pass it on)
+        uint32_t delay = RETRY_DELAYS_MS[pending.retries];
+        pending.retries++;
+        pending.packet.header.sequenceNumber++;
+        pending.sentViaRoute = prepareRouting(pending.packet);
+        pending.awaitingTransmit = true;
+        seenPackets.checkAndRemember(ownAddress.uuid.bytes, RM_UUID_LENGTH, packetKey(pending.packet), now);
+        enqueue(pending.packet, now + delay, false, false);
+
+        Serial.printf("[ROUTER] No ACK for %08x, retry %d in %u s\n",
+                      pending.packet.header.messageId, pending.retries, delay / 1000);
+        i++;
+    }
+}
+
+void RealMeshRouter::removeQueuedCopies(uint32_t messageId) {
+    for (size_t i = 0; i < txQueue.size();) {
+        const TxEntry& e = txQueue.at((int)i);
+        if (!e.isRelay && e.packet.header.messageType == MSG_DATA && e.packet.header.messageId == messageId) {
+            txQueue.removeAt((int)i);
+        } else {
+            i++;
+        }
+    }
+}
+
+static String hopName(uint8_t id, const NodeAddress& address) {
+    if (address.isValid()) return address.getFullAddress();
+    char buf[8];
+    snprintf(buf, sizeof(buf), "#%02x", id);
+    return String(buf);
+}
+
+// ----------------------------------------------------------------------------
+// Routing table
+// ----------------------------------------------------------------------------
+
+void RealMeshRouter::addRoute(const NodeAddress& destination, const NodeAddress& nextHop, uint8_t hopCount,
+                              int16_t rssi, float snr) {
+    addRouteVia(destination, shortId(nextHop), nextHop, hopCount, rssi, snr);
+}
+
+void RealMeshRouter::addRouteVia(const NodeAddress& destination, uint8_t nextHopId, const NodeAddress& nextHop,
+                                 uint8_t hopCount, int16_t rssi, float snr) {
+    if (nextHopId == 0 || !destination.isValid() || destination.getFullAddress() == ownAddress.getFullAddress()) {
+        return;
+    }
+
+    uint32_t now = millis();
     String key = addressToKey(destination);
-    
-    RoutingEntry& entry = routingTable[key];
-    entry.destination = destination;
-    entry.nextHop = nextHop;
-    entry.hopCount = hopCount;
-    entry.lastUsed = millis();
-    entry.signalStrength = 0; // Will be updated on first use
-    entry.reliability = 100;   // Start optimistic
-    entry.isValid = true;
-    
-    Serial.printf("[ROUTER] Added route: %s -> %s (hops: %d)\n",
-                 destination.getFullAddress().c_str(),
-                 nextHop.getFullAddress().c_str(),
-                 hopCount);
-    
-    if (routeCallback) {
-        routeCallback("Route added: " + destination.getFullAddress());
+    auto it = routingTable.find(key);
+
+    if (it == routingTable.end()) {
+        // Keep the table bounded: forget the node we heard from longest ago
+        if (routingTable.size() >= RM_MAX_KNOWN_NODES) {
+            auto oldest = routingTable.begin();
+            for (auto i = routingTable.begin(); i != routingTable.end(); ++i) {
+                if ((int32_t)(i->second.lastHeard - oldest->second.lastHeard) < 0) oldest = i;
+            }
+            routingTable.erase(oldest);
+        }
+
+        RoutingEntry entry = {};
+        entry.destination = destination;
+        entry.nextHop = nextHop;
+        entry.nextHopId = nextHopId;
+        entry.hopCount = hopCount;
+        entry.lastHeard = now;
+        entry.lastUsed = 0;
+        entry.rssi = rssi;
+        entry.snr = snr;
+        entry.reliability = 100;
+        entry.status = NODE_MOBILE;
+        entry.isValid = true;
+        routingTable[key] = entry;
+
+        Serial.printf("[ROUTER] New node %s via %s (%d hops)\n",
+                      destination.getFullAddress().c_str(), hopName(nextHopId, nextHop).c_str(), hopCount);
+        if (routeCallback) {
+            routeCallback("Route added: " + destination.getFullAddress());
+        }
+        return;
+    }
+
+    RoutingEntry& entry = it->second;
+    bool sameNextHop = entry.nextHopId == nextHopId;
+    bool better = hopCount < entry.hopCount;
+    bool stale = !entry.isValid || isRouteExpired(entry) || entry.reliability < 50;
+
+    entry.lastHeard = now;
+    entry.rssi = rssi;
+    entry.snr = snr;
+    entry.destination.uuid = destination.uuid;
+
+    if (sameNextHop || better || stale) {
+        if (nextHop.isValid() || !sameNextHop) entry.nextHop = nextHop;
+        entry.nextHopId = nextHopId;
+        entry.hopCount = hopCount;
+        entry.isValid = true;
+        if (stale) entry.reliability = 100;
     }
 }
 
 void RealMeshRouter::removeRoute(const NodeAddress& destination) {
-    String key = addressToKey(destination);
-    
-    if (routingTable.find(key) != routingTable.end()) {
-        Serial.printf("[ROUTER] Removed route to %s\n", destination.getFullAddress().c_str());
-        routingTable.erase(key);
-        
-        if (routeCallback) {
-            routeCallback("Route removed: " + destination.getFullAddress());
-        }
+    auto it = routingTable.find(addressToKey(destination));
+    if (it == routingTable.end()) return;
+
+    // Keep the node in the list, but don't send through the old path again
+    it->second.isValid = false;
+    Serial.printf("[ROUTER] Route to %s invalidated\n", destination.getFullAddress().c_str());
+    if (routeCallback) {
+        routeCallback("Route removed: " + destination.getFullAddress());
     }
 }
 
-void RealMeshRouter::updateRouteQuality(const NodeAddress& destination, int16_t rssi, bool success) {
-    String key = addressToKey(destination);
-    
-    if (routingTable.find(key) != routingTable.end()) {
-        RoutingEntry& entry = routingTable[key];
-        entry.lastUsed = millis();
-        entry.signalStrength = rssi;
-        
-        // Update reliability score
-        if (success) {
-            entry.reliability = min(100, entry.reliability + 5);
-        } else {
-            entry.reliability = max(0, entry.reliability - 20);
-        }
-        
-        // Remove route if reliability drops too low
-        if (entry.reliability < 20) {
-            Serial.printf("[ROUTER] Route to %s reliability too low, removing\n", 
-                         destination.getFullAddress().c_str());
-            removeRoute(destination);
-        }
+void RealMeshRouter::updateRouteQuality(const NodeAddress& destination, bool success) {
+    auto it = routingTable.find(addressToKey(destination));
+    if (it == routingTable.end()) return;
+
+    RoutingEntry& entry = it->second;
+    if (success) {
+        entry.reliability = std::min(100, entry.reliability + 10);
+    } else {
+        entry.reliability = std::max(0, entry.reliability - 30);
     }
 }
 
 RoutingEntry* RealMeshRouter::findRoute(const NodeAddress& destination) {
-    String key = addressToKey(destination);
-    
-    auto it = routingTable.find(key);
+    auto it = routingTable.find(addressToKey(destination));
     if (it != routingTable.end() && it->second.isValid && !isRouteExpired(it->second)) {
         return &it->second;
     }
-    
     return nullptr;
 }
 
-void RealMeshRouter::recordBridge(const NodeAddress& nodeA, const NodeAddress& nodeB) {
-    // Check if we already have this bridge recorded
-    for (auto& entry : intermediaryMemory) {
-        if ((entry.nodeA.getFullAddress() == nodeA.getFullAddress() && 
-             entry.nodeB.getFullAddress() == nodeB.getFullAddress()) ||
-            (entry.nodeA.getFullAddress() == nodeB.getFullAddress() && 
-             entry.nodeB.getFullAddress() == nodeA.getFullAddress())) {
-            
-            entry.lastBridged = millis();
-            entry.bridgeCount++;
-            entry.isActive = true;
-            return;
-        }
+std::vector<KnownNode> RealMeshRouter::getKnownNodes() const {
+    std::vector<KnownNode> nodes;
+    for (const auto& pair : routingTable) {
+        const RoutingEntry& e = pair.second;
+        KnownNode node;
+        node.address = e.destination;
+        node.hops = (uint8_t)e.hopCount;
+        node.rssi = e.rssi;
+        node.snr = e.snr;
+        node.lastHeardMs = e.lastHeard;
+        node.status = (NodeStatus)e.status;
+        nodes.push_back(node);
     }
-    
-    // Add new bridge entry
-    IntermediaryEntry newEntry;
-    newEntry.nodeA = nodeA;
-    newEntry.nodeB = nodeB;
-    newEntry.lastBridged = millis();
-    newEntry.bridgeCount = 1;
-    newEntry.isActive = true;
-    
-    intermediaryMemory.push_back(newEntry);
-    
-    Serial.printf("[ROUTER] Recorded bridge: %s <-> %s\n",
-                 nodeA.getFullAddress().c_str(),
-                 nodeB.getFullAddress().c_str());
+    // Most recently heard first
+    std::sort(nodes.begin(), nodes.end(), [](const KnownNode& a, const KnownNode& b) {
+        return (int32_t)(a.lastHeardMs - b.lastHeardMs) > 0;
+    });
+    return nodes;
 }
 
-bool RealMeshRouter::canBridge(const NodeAddress& nodeA, const NodeAddress& nodeB) {
-    // We can bridge if we know routes to both nodes
-    return findRoute(nodeA) != nullptr && findRoute(nodeB) != nullptr;
+bool RealMeshRouter::isStationaryHub(const NodeAddress& node) const {
+    auto it = subdomains.find(node.subdomain);
+    if (it == subdomains.end()) return false;
+    for (const NodeAddress& hub : it->second.stationaryHubs) {
+        if (hub.getFullAddress() == node.getFullAddress()) return true;
+    }
+    return false;
+}
+
+void RealMeshRouter::addStationaryHub(const NodeAddress& hub) {
+    if (isStationaryHub(hub)) return;
+    SubdomainInfo& info = subdomains[hub.subdomain];
+    info.subdomainName = hub.subdomain;
+    info.stationaryHubs.push_back(hub);
+    info.lastUpdated = millis();
+    Serial.printf("[ROUTER] Stationary hub %s for %s\n", hub.getFullAddress().c_str(), hub.subdomain.c_str());
+}
+
+void RealMeshRouter::cleanupRoutingTable(uint32_t now) {
+    // Forget nodes not heard from for a long time; neighbours likewise
+    const uint32_t forgetAfter = 24UL * 3600UL * 1000UL;
+    for (auto it = routingTable.begin(); it != routingTable.end();) {
+        if (now - it->second.lastHeard > forgetAfter) {
+            it = routingTable.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = neighbours.begin(); it != neighbours.end();) {
+        if (now - it->second.lastHeard > forgetAfter) {
+            it = neighbours.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+bool RealMeshRouter::isRouteExpired(const RoutingEntry& entry) const {
+    // A path not confirmed by any traffic for a while is probably gone
+    // (people move). Fixed infrastructure changes less often.
+    uint32_t expireTime = (ownStatus == NODE_STATIONARY) ? 6UL * 3600UL * 1000UL : 3600UL * 1000UL;
+    return (millis() - entry.lastHeard) > expireTime;
+}
+
+// ----------------------------------------------------------------------------
+// Status
+// ----------------------------------------------------------------------------
+
+NetworkStats RealMeshRouter::getNetworkStats() const {
+    NetworkStats s = stats;
+    uint32_t now = millis();
+    s.routingTableSize = routingTable.size();
+    s.airtimeUsedMs = dutyCycle.usedMs(now);
+    s.networkLoad = dutyCycle.loadPercent(now);
+    return s;
 }
 
 void RealMeshRouter::setOwnStatus(NodeStatus status) {
-    if (ownStatus != status) {
-        Serial.printf("[ROUTER] Node status changed: %d -> %d\n", ownStatus, status);
-        ownStatus = status;
-        
-        // Update subdomain hub status
-        if (status == NODE_STATIONARY) {
-            addStationaryHub(ownAddress);
-        }
-        
-        // Send immediate heartbeat to announce status change
-        sendHeartbeat();
+    if (ownStatus == status) return;
+    Serial.printf("[ROUTER] Node status changed: %d -> %d\n", ownStatus, status);
+    ownStatus = status;
+    if (status == NODE_STATIONARY) {
+        addStationaryHub(ownAddress);
     }
+    // Neighbours should know we're now a (non-)stationary node
+    sendAnnounce();
 }
 
 void RealMeshRouter::setCallbacks(OnSendPacket sendCallback, OnMessageForUs messageCallback, OnRouteUpdate routeCallback) {
@@ -316,373 +716,100 @@ void RealMeshRouter::setCallbacks(OnSendPacket sendCallback, OnMessageForUs mess
     this->routeCallback = routeCallback;
 }
 
-// Private implementation methods
+// ----------------------------------------------------------------------------
+// Utilities
+// ----------------------------------------------------------------------------
 
-bool RealMeshRouter::handleDataMessage(const MessagePacket& packet, int16_t rssi) {
-    Serial.printf("[ROUTER] Received data message from %s: %.*s\n",
-                 packet.source.getFullAddress().c_str(),
-                 packet.header.payloadLength,
-                 (char*)packet.payload);
-    
-    // ACK only messages addressed to us personally. Every node ACKing a
-    // broadcast would flood the channel with replies to the sender.
-    if (!isBroadcast(packet)) {
-        MessagePacket ackPacket = RealMeshPacket::createAckPacket(ownAddress, packet.source, packet.header.messageId);
-        if (sendCallback) {
-            sendCallback(ackPacket);
-        }
-    }
-    
-    // Deliver message to application
-    if (messageCallback) {
-        messageCallback(packet);
-    }
-    
-    return false; // Don't forward - message was for us
+uint32_t RealMeshRouter::packetKey(const MessagePacket& packet) {
+    // A retry keeps its message ID but gets a new sequence number, so relays
+    // treat it as a new copy while the receiver still shows it only once
+    return packet.header.messageId ^ ((uint32_t)packet.header.sequenceNumber * 0x9E3779B1u);
 }
 
-bool RealMeshRouter::routePacketDirect(MessagePacket& packet) {
-    RoutingEntry* route = findRoute(packet.destination);
-    
-    if (route) {
-        Serial.printf("[ROUTER] Using direct route to %s via %s\n",
-                     packet.destination.getFullAddress().c_str(),
-                     route->nextHop.getFullAddress().c_str());
-        
-        packet.header.routingFlags = ROUTE_DIRECT;
-        addToPathHistory(packet);
-        
-        if (sendCallback && sendCallback(packet)) {
-            stats.messagesSent++;
-            route->lastUsed = millis();
-            return true;
-        }
-    }
-    
-    return false;
+uint32_t RealMeshRouter::randomBelow(uint32_t upperBound) {
+    if (upperBound == 0) return 0;
+    if (randomSource) return randomSource(upperBound) % upperBound;
+    return (uint32_t)random((long)upperBound);
 }
 
-bool RealMeshRouter::routePacketSubdomain(MessagePacket& packet) {
-    // Only try subdomain routing if destination has different subdomain
-    if (packet.destination.subdomain == ownAddress.subdomain) {
-        return false;
-    }
-    
-    // Find stationary hubs in target subdomain
-    std::vector<NodeAddress> helpers = findSubdomainHelpers(packet.destination.subdomain);
-    
-    for (const NodeAddress& helper : helpers) {
-        RoutingEntry* route = findRoute(helper);
-        if (route) {
-            Serial.printf("[ROUTER] Using subdomain route to %s via hub %s\n",
-                         packet.destination.getFullAddress().c_str(),
-                         helper.getFullAddress().c_str());
-            
-            packet.header.routingFlags = ROUTE_SUBDOMAIN_RETRY;
-            addToPathHistory(packet);
-            
-            // Temporarily change destination to the helper
-            NodeAddress originalDest = packet.destination;
-            packet.destination = helper;
-            
-            if (sendCallback && sendCallback(packet)) {
-                // Restore original destination
-                packet.destination = originalDest;
-                stats.messagesSent++;
-                return true;
-            }
-            
-            packet.destination = originalDest;
-        }
-    }
-    
-    return false;
-}
-
-bool RealMeshRouter::routePacketFlood(MessagePacket& packet) {
-    Serial.printf("[ROUTER] Using flood routing for %s\n", packet.destination.getFullAddress().c_str());
-    
-    packet.header.routingFlags = ROUTE_FLOOD;
-    packet.header.hopCount = 0;
-    addToPathHistory(packet);
-    
-    if (sendCallback && sendCallback(packet)) {
-        stats.messagesSent++;
-        return true;
-    }
-    
-    return false;
-}
-
-bool RealMeshRouter::shouldForwardPacket(const MessagePacket& packet) {
-    // Don't forward if we've seen this packet before (loop prevention)
-    if (isInPathHistory(packet, ownAddress)) {
-        return false;
-    }
-    
-    // Don't forward if hop count exceeded
-    if (packet.header.hopCount >= packet.header.maxHops) {
-        return false;
-    }
-    
-    // If we're a stationary hub and this is for our subdomain, help forward it
-    if (ownStatus == NODE_STATIONARY && 
-        packet.destination.subdomain == ownAddress.subdomain &&
-        (packet.header.routingFlags & ROUTE_SUBDOMAIN_RETRY)) {
-        
-        Serial.printf("[ROUTER] Acting as subdomain hub for %s\n", packet.destination.getFullAddress().c_str());
-        
-        // Try to forward to the actual destination
-        RoutingEntry* route = findRoute(packet.destination);
-        if (route) {
-            MessagePacket forwardPacket = packet;
-            forwardPacket.header.hopCount++;
-            addToPathHistory(forwardPacket);
-            
-            if (sendCallback && sendCallback(forwardPacket)) {
-                stats.messagesForwarded++;
-                
-                // Record this as a successful bridge
-                recordBridge(packet.source, packet.destination);
-                return true;
-            }
-        }
-    }
-    
-    // Forward flood messages (with hop limit)
-    if (packet.header.routingFlags & ROUTE_FLOOD) {
-        MessagePacket forwardPacket = packet;
-        forwardPacket.header.hopCount++;
-        addToPathHistory(forwardPacket);
-        
-        if (sendCallback && sendCallback(forwardPacket)) {
-            stats.messagesForwarded++;
-            return true;
-        }
-    }
-    
-    return false;
-}
-
-void RealMeshRouter::updatePathFromPacket(const MessagePacket& packet, int16_t rssi) {
-    // If packet came directly to us, we have a direct route to sender
-    if (packet.header.hopCount == 0) {
-        addRoute(packet.source, packet.source, 1);
-        updateRouteQuality(packet.source, rssi, true);
-    } else {
-        // Learn multi-hop route (source is reachable via previous hop)
-        if (packet.header.pathHistory[0] != 0) {
-            // TODO: Decode previous hop from path history and add route
-        }
-    }
-}
-
-std::vector<NodeAddress> RealMeshRouter::findSubdomainHelpers(const String& targetSubdomain) {
-    std::vector<NodeAddress> helpers;
-    
-    if (subdomains.find(targetSubdomain) != subdomains.end()) {
-        const SubdomainInfo& info = subdomains[targetSubdomain];
-        for (const NodeAddress& hub : info.stationaryHubs) {
-            if (findRoute(hub) != nullptr) {
-                helpers.push_back(hub);
-            }
-        }
-    }
-    
-    return helpers;
-}
-
-void RealMeshRouter::addStationaryHub(const NodeAddress& hub) {
-    SubdomainInfo& info = subdomains[hub.subdomain];
-    
-    // Check if already in the list
-    for (const NodeAddress& existing : info.stationaryHubs) {
-        if (existing.getFullAddress() == hub.getFullAddress()) {
-            return;
-        }
-    }
-    
-    info.stationaryHubs.push_back(hub);
-    Serial.printf("[ROUTER] Added stationary hub: %s for subdomain %s\n",
-                 hub.getFullAddress().c_str(),
-                 hub.subdomain.c_str());
-}
-
-String RealMeshRouter::addressToKey(const NodeAddress& address) {
+String RealMeshRouter::addressToKey(const NodeAddress& address) const {
     return address.getFullAddress();
 }
 
-bool RealMeshRouter::isValidPacket(const MessagePacket& packet) {
-    return packet.source.isValid() && 
+bool RealMeshRouter::isValidPacket(const MessagePacket& packet) const {
+    return packet.source.isValid() &&
            packet.header.protocolVersion == RM_PROTOCOL_VERSION &&
            packet.header.payloadLength <= RM_MAX_PAYLOAD_SIZE;
 }
 
-bool RealMeshRouter::isPacketForUs(const MessagePacket& packet) {
-    // Check if destination matches our address
-    if (packet.destination.getFullAddress() == ownAddress.getFullAddress()) {
-        return true;
-    }
-    
-    // Check if it's a broadcast (empty destination)
-    if (packet.destination.nodeId.isEmpty() && packet.destination.subdomain.isEmpty()) {
-        return true;
-    }
-    
-    // Check if it's a subdomain broadcast for our subdomain
-    if (packet.destination.nodeId.isEmpty() && packet.destination.subdomain == ownAddress.subdomain) {
-        return true;
-    }
-    
+bool RealMeshRouter::isPacketForUs(const MessagePacket& packet) const {
+    if (packet.destination.getFullAddress() == ownAddress.getFullAddress()) return true;
+    // Whole network
+    if (packet.destination.nodeId.isEmpty() && packet.destination.subdomain.isEmpty()) return true;
+    // Our subdomain
+    if (packet.destination.nodeId.isEmpty() && packet.destination.subdomain == ownAddress.subdomain) return true;
     return false;
 }
 
-bool RealMeshRouter::isBroadcast(const MessagePacket& packet) {
+bool RealMeshRouter::isBroadcast(const MessagePacket& packet) const {
     // Empty node ID = whole network ("svet") or a whole subdomain
     return packet.destination.nodeId.isEmpty();
 }
 
-bool RealMeshRouter::isOwnPacket(const MessagePacket& packet) {
+bool RealMeshRouter::isOwnPacket(const MessagePacket& packet) const {
     return packet.source.uuid == ownAddress.uuid;
 }
 
-void RealMeshRouter::addToPathHistory(MessagePacket& packet) {
-    // Shift path history and add ourselves
+void RealMeshRouter::addToPathHistory(MessagePacket& packet) const {
     for (int i = RM_PATH_HISTORY_SIZE - 1; i > 0; i--) {
-        packet.header.pathHistory[i] = packet.header.pathHistory[i-1];
+        packet.header.pathHistory[i] = packet.header.pathHistory[i - 1];
     }
-    
-    // Add our node ID (simplified to first byte of UUID)
-    packet.header.pathHistory[0] = ownAddress.uuid.bytes[0];
+    packet.header.pathHistory[0] = shortId(ownAddress);
 }
 
-bool RealMeshRouter::isInPathHistory(const MessagePacket& packet, const NodeAddress& address) {
-    uint8_t nodeId = address.uuid.bytes[0];
-    
+bool RealMeshRouter::isInPathHistory(const MessagePacket& packet, const NodeAddress& address) const {
+    uint8_t id = shortId(address);
     for (int i = 0; i < RM_PATH_HISTORY_SIZE; i++) {
-        if (packet.header.pathHistory[i] == nodeId) {
-            return true;
-        }
+        if (packet.header.pathHistory[i] == id) return true;
     }
-    
     return false;
 }
 
-bool RealMeshRouter::isRouteExpired(const RoutingEntry& entry) {
-    // Routes expire after 1 hour of non-use for mobile nodes
-    // Stationary routes expire after 24 hours
-    uint32_t expireTime = (ownStatus == NODE_STATIONARY) ? 86400000 : 3600000;
-    return (millis() - entry.lastUsed) > expireTime;
-}
+// ----------------------------------------------------------------------------
+// Debugging
+// ----------------------------------------------------------------------------
 
 void RealMeshRouter::printRoutingTable() {
-    Serial.printf("[ROUTER] Routing Table (%d entries):\n", routingTable.size());
+    Serial.printf("[ROUTER] Known nodes (%d):\n", (int)routingTable.size());
+    uint32_t now = millis();
     for (const auto& pair : routingTable) {
-        const RoutingEntry& entry = pair.second;
-        Serial.printf("  %s -> %s (hops: %d, rel: %d%%, rssi: %ddBm)\n",
-                     entry.destination.getFullAddress().c_str(),
-                     entry.nextHop.getFullAddress().c_str(),
-                     entry.hopCount,
-                     entry.reliability,
-                     entry.signalStrength);
+        const RoutingEntry& e = pair.second;
+        Serial.printf("  %s via %s, %d hops, %d dBm, %.1f dB SNR, %us ago%s\n",
+                      e.destination.getFullAddress().c_str(),
+                      hopName(e.nextHopId, e.nextHop).c_str(),
+                      e.hopCount, e.rssi, e.snr,
+                      (unsigned)((now - e.lastHeard) / 1000),
+                      e.isValid ? "" : " (route invalid)");
     }
 }
 
 void RealMeshRouter::printSubdomainInfo() {
-    Serial.printf("[ROUTER] Subdomain Information (%d subdomains):\n", subdomains.size());
+    Serial.printf("[ROUTER] Subdomains (%d):\n", (int)subdomains.size());
     for (const auto& pair : subdomains) {
-        const SubdomainInfo& info = pair.second;
-        Serial.printf("  %s: %d nodes, %d hubs, %s\n",
-                     info.subdomainName.c_str(),
-                     info.knownNodes.size(),
-                     info.stationaryHubs.size(),
-                     info.isLocal ? "LOCAL" : "REMOTE");
-    }
-}
-
-void RealMeshRouter::printIntermediaryMemory() {
-    Serial.printf("[ROUTER] Intermediary Memory (%d bridges):\n", intermediaryMemory.size());
-    for (const auto& entry : intermediaryMemory) {
-        if (entry.isActive) {
-            Serial.printf("  %s <-> %s (bridges: %d)\n",
-                         entry.nodeA.getFullAddress().c_str(),
-                         entry.nodeB.getFullAddress().c_str(),
-                         entry.bridgeCount);
-        }
+        Serial.printf("  %s: %d hubs%s\n", pair.second.subdomainName.c_str(),
+                      (int)pair.second.stationaryHubs.size(), pair.second.isLocal ? " (local)" : "");
     }
 }
 
 void RealMeshRouter::printNetworkStats() {
+    NetworkStats s = getNetworkStats();
     Serial.println("=== NETWORK STATISTICS ===");
-    Serial.printf("Messages Sent: %d\n", stats.messagesSent);
-    Serial.printf("Messages Received: %d\n", stats.messagesReceived);
-    Serial.printf("Messages Forwarded: %d\n", stats.messagesForwarded);
-    Serial.printf("Messages Dropped: %d\n", stats.messagesDropped);
-    Serial.printf("Routing Table Size: %d\n", stats.routingTableSize);
-    Serial.printf("Average RSSI: %.1f dBm\n", stats.avgRSSI);
-    Serial.printf("Network Load: %d%%\n", stats.networkLoad);
-    Serial.printf("Last Heartbeat: %d ms ago\n", millis() - stats.lastHeartbeat);
-}
-
-// Missing method implementations
-bool RealMeshRouter::handleNameConflictMessage(const MessagePacket& packet, int16_t rssi) {
-    Serial.printf("[ROUTER] Name conflict message from %s\n", packet.source.getFullAddress().c_str());
-    
-    // Parse name conflict resolution data from payload
-    // In a real implementation, this would:
-    // 1. Check if this affects our node
-    // 2. Participate in name resolution protocol
-    // 3. Update routing tables if names change
-    
-    Serial.println("[ROUTER] Name conflict message processed");
-    return true;
-}
-
-bool RealMeshRouter::handleControlMessage(const MessagePacket& packet, int16_t rssi) {
-    Serial.printf("[ROUTER] Control message from %s (RSSI: %d)\n", 
-                  packet.source.getFullAddress().c_str(), rssi);
-    
-    // Process control messages like:
-    // - Route announcements
-    // - Network topology updates
-    // - Configuration changes
-    
-    // For now, just acknowledge receipt
-    Serial.println("[ROUTER] Control message processed");
-    return true;
-}
-
-bool RealMeshRouter::handleHeartbeatMessage(const MessagePacket& packet, int16_t rssi) {
-    Serial.printf("[ROUTER] Heartbeat from %s (RSSI: %d)\n", 
-                  packet.source.getFullAddress().c_str(), rssi);
-    
-    // Update node information and routing tables
-    NodeAddress source = packet.source;
-    
-    // Add or update routing entry for direct neighbor
-    addRoute(source, source, 1);
-    
-    // Parse heartbeat payload for additional network info
-    // (battery level, node type, neighboring nodes, etc.)
-    
-    Serial.println("[ROUTER] Heartbeat processed");
-    return true;
-}
-
-bool RealMeshRouter::handleAckMessage(const MessagePacket& packet, int16_t rssi) {
-    Serial.printf("[ROUTER] ACK message from %s (RSSI: %d)\n", 
-                  packet.source.getFullAddress().c_str(), rssi);
-    
-    // Process acknowledgments:
-    // 1. Mark messages as successfully delivered
-    // 2. Update reliability statistics
-    // 3. Clear retry queues
-    
-    // The acknowledged message ID is in the payload (header.messageId is the ACK's own ID)
-    uint32_t ackedMessageId = 0;
-    if (packet.header.payloadLength >= sizeof(uint32_t)) {
-        memcpy(&ackedMessageId, packet.payload, sizeof(uint32_t));
-    }
-    Serial.printf("[ROUTER] Message %u acknowledged\n", ackedMessageId);
-    return true;
+    Serial.printf("Sent: %u, received: %u, forwarded: %u, dropped: %u\n",
+                  s.messagesSent, s.messagesReceived, s.messagesForwarded, s.messagesDropped);
+    Serial.printf("Relays skipped: %u, delivered: %u, failed: %u\n",
+                  s.relaysCancelled, s.messagesDelivered, s.messagesFailed);
+    Serial.printf("Known nodes: %u, queue: %d, pending ACKs: %d\n",
+                  s.routingTableSize, (int)txQueue.size(), (int)pendingDeliveries.size());
+    Serial.printf("Airtime last hour: %u ms (%u%% of budget)\n", s.airtimeUsedMs, s.networkLoad);
+    Serial.printf("Average RSSI: %.1f dBm\n", s.avgRSSI);
 }

@@ -119,21 +119,8 @@ void setup() {
     Serial.println("[DEBUG] Forced display update with loaded node identity");
   }
   
-  // Set up mesh event callbacks
-  meshNode->setOnMessageReceived([](const String& from, const String& message) {
-    Serial.println("📨 Message from " + from + ": " + message);
-    
-    // Add message to display manager and show notification
-    if (displayManager) {
-      displayManager->addMessage(from, message, true);
-    }
-    
-    // Flash LED for new message
-    if (ledManager) {
-      ledManager->flashSuccess(2);
-    }
-  });
-  
+  // Set up mesh event callbacks (messages are wired below, once the
+  // mobile API exists, so the display, the app and the LED all get them)
   meshNode->setOnNetworkEvent([](const String& event, const String& details) {
     Serial.println("🌐 Network: " + event + " - " + details);
     
@@ -159,26 +146,38 @@ void setup() {
   Serial.println("Initializing mobile API...");
   mobileAPI = new RealMeshAPI(meshNode);
   
-  // Register callback to push received messages to mobile app
-  meshNode->setOnMessageReceived([](const String& from, const String& message) {
-    Serial.printf("📨 Message received from %s: %s\n", from.c_str(), message.c_str());
+  // Received messages go to the app, the display and the LED
+  meshNode->setOnMessageReceived([](const ReceivedMessage& message) {
+    Serial.printf("📨 %s from %s (%d hops, RSSI %d): %s\n",
+                  message.isPublic ? "Public message" : "Message", message.from.c_str(),
+                  message.hops, message.rssi, message.text.c_str());
     
-    // Notify mobile app via BLE
     if (mobileAPI) {
-      mobileAPI->notifyMessageReceived(from, message);
+      mobileAPI->notifyMessageReceived(message);
     }
     
-    // Show on display
     if (displayManager) {
-      String displayFrom = (from == "@" || from == "svet") ? "svet" : from;
-      displayManager->addMessage(displayFrom, message, true);
-      displayManager->showTemporaryMessage("New Message", 
-        "From: " + displayFrom, DISPLAY_MSG_INFO, 5000);
+      // Public messages show as "svet: sender" so they can't be mistaken for personal ones
+      String displayFrom = message.isPublic ? "svet: " + message.from : message.from;
+      displayManager->addMessage(displayFrom, message.text, true);
+      displayManager->showTemporaryMessage(message.isEmergency ? "EMERGENCY" : "New Message",
+        "From: " + displayFrom, message.isEmergency ? DISPLAY_MSG_ERROR : DISPLAY_MSG_INFO, 5000);
     }
     
-    // LED notification
     if (ledManager) {
       ledManager->flashSuccess(2);
+    }
+  });
+  
+  // Personal messages report whether they arrived
+  meshNode->setOnDeliveryUpdate([](uint32_t messageId, const String& to, bool delivered) {
+    Serial.printf("%s Message %08x to %s %s\n", delivered ? "✅" : "❌", messageId, to.c_str(),
+                  delivered ? "delivered" : "was not delivered");
+    if (mobileAPI) {
+      mobileAPI->notifyDelivery(messageId, to, delivered);
+    }
+    if (displayManager && !delivered) {
+      displayManager->showTemporaryMessage("Not delivered", "To: " + to, DISPLAY_MSG_WARNING, 5000);
     }
   });
   
@@ -435,12 +434,12 @@ void sendMessage(const String& args) {
   String message = args.substring(spaceIndex + 1);
   
   if (meshNode) {
-    bool success = meshNode->sendMessage(address, message);
-    if (success) {
+    uint32_t id = meshNode->sendMessage(address, message);
+    if (id) {
       if (address == "svet" || address == "@") {
-        Serial.println("📢 Broadcast message sent to public channel (svet)");
+        Serial.printf("📢 Public message %08x queued (svet)\n", id);
       } else {
-        Serial.println("✉️  Message sent to " + address);
+        Serial.printf("✉️  Message %08x queued for %s, waiting for confirmation\n", id, address.c_str());
       }
       if (displayManager) {
         String displayTo = (address == "@") ? "Public" : address;
@@ -450,7 +449,7 @@ void sendMessage(const String& args) {
         ledManager->flashSuccess(1);
       }
     } else {
-      Serial.println("❌ Failed to send message");
+      Serial.println("❌ Not sent: " + meshNode->getLastSendError());
       if (displayManager) {
         displayManager->showTemporaryMessage("Send Failed", "To: " + address, DISPLAY_MSG_ERROR, 5000);
       }
@@ -471,9 +470,9 @@ void broadcastMessage(const String& message) {
   }
   
   if (meshNode) {
-    bool success = meshNode->sendMessage("svet", message);
-    if (success) {
-      Serial.println("📢 Broadcast message sent to public channel (svet)");
+    uint32_t id = meshNode->sendMessage("svet", message);
+    if (id) {
+      Serial.printf("📢 Public message %08x queued (svet)\n", id);
       if (displayManager) {
         displayManager->showTemporaryMessage("Broadcast", "Message sent", DISPLAY_MSG_SUCCESS, 5000);
       }
@@ -481,7 +480,7 @@ void broadcastMessage(const String& message) {
         ledManager->flashSuccess(1);
       }
     } else {
-      Serial.println("❌ Failed to broadcast message");
+      Serial.println("❌ Not sent: " + meshNode->getLastSendError());
       if (displayManager) {
         displayManager->showTemporaryMessage("Broadcast Failed", "", DISPLAY_MSG_ERROR, 5000);
       }
@@ -504,8 +503,12 @@ void scanNetwork() {
     if (knownNodes.empty()) {
       Serial.println("  No nodes discovered yet");
     } else {
-      for (const String& node : knownNodes) {
-        Serial.println("  - " + node);
+      uint32_t now = millis();
+      for (const KnownNode& node : knownNodes) {
+        Serial.printf("  - %-28s %d hop%s, RSSI %d, SNR %.1f, heard %lus ago%s\n",
+                      node.address.getFullAddress().c_str(), node.hops, node.hops == 1 ? "" : "s",
+                      node.rssi, node.snr, (unsigned long)((now - node.lastHeardMs) / 1000),
+                      node.status == NODE_STATIONARY ? " [stationary]" : "");
       }
     }
     

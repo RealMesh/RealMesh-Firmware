@@ -1,15 +1,17 @@
 #include "RealMeshMobileAPI.h"
+#include "RealMeshConfig.h"
 #include <esp_gap_ble_api.h>
 #include <esp_gatts_api.h>
 #include <vector>
+#include <algorithm>
 
 RealMeshAPI::RealMeshAPI(RealMeshNode* node) : 
     meshNode(node), 
-    tcpServer(nullptr), 
-    wifiEnabled(false),
     bleServer(nullptr),
     bleCharacteristic(nullptr),
-    bleEnabled(false) {
+    bleEnabled(false),
+    tcpServer(nullptr), 
+    wifiEnabled(false) {
 }
 
 // BLE Service and Characteristic UUIDs
@@ -244,11 +246,12 @@ String RealMeshAPI::processJsonCommand(const String& jsonStr) {
     }
     
     String command = doc["command"];
+    currentRequestId = doc["rid"] | "";
     
     if (command == "status") {
         return getStatus();
     } else if (command == "nodes") {
-        return getNodes();
+        return getNodes(doc["offset"] | 0);
     } else if (command == "send") {
         String address = doc["address"];
         String message = doc["message"];
@@ -276,26 +279,47 @@ String RealMeshAPI::getStatus() {
     doc["state"] = (int)meshNode->getCurrentState();
     doc["uptime"] = millis() / 1000;
     doc["stationary"] = meshNode->isStationary();
+    doc["firmware"] = RM_FIRMWARE_VERSION;
+    doc["protocol"] = RM_PROTOCOL_VERSION;
+    doc["frequency"] = RM_FREQ_MHZ;
+    doc["maxPublicLength"] = meshNode->maxMessageLength("svet");
+    doc["knownNodes"] = meshNode->getKnownNodesCount();
+    doc["txQueue"] = meshNode->getTxQueueSize();
     
     String result;
     serializeJson(doc, result);
     return createResponse(true, result);
 }
 
-String RealMeshAPI::getNodes() {
+String RealMeshAPI::getNodes(size_t offset) {
     if (!meshNode) {
         return createResponse(false, "", "Node not initialized");
     }
     
-    DynamicJsonDocument doc(1024);
-    JsonArray nodes = doc.createNestedArray("nodes");
+    JsonDocument doc;
+    JsonArray nodes = doc["nodes"].to<JsonArray>();
     
+    // Closest first, a few per answer: a BLE notification only carries as
+    // much as the negotiated MTU, so the app asks for more with "offset"
     auto knownNodes = meshNode->getKnownNodes();
-    for (const String& node : knownNodes) {
-        nodes.add(node);
+    std::sort(knownNodes.begin(), knownNodes.end(), [](const KnownNode& a, const KnownNode& b) {
+        return a.hops != b.hops ? a.hops < b.hops : (int32_t)(a.lastHeardMs - b.lastHeardMs) > 0;
+    });
+    uint32_t now = millis();
+    const size_t pageSize = 4;
+    for (size_t i = offset; i < knownNodes.size() && i < offset + pageSize; i++) {
+        const KnownNode& node = knownNodes[i];
+        JsonObject n = nodes.add<JsonObject>();
+        n["address"] = node.address.getFullAddress();
+        n["hops"] = node.hops;
+        n["rssi"] = node.rssi;
+        n["snr"] = node.snr;
+        n["lastHeard"] = (now - node.lastHeardMs) / 1000;   // seconds ago
+        n["stationary"] = node.status == NODE_STATIONARY;
     }
     
-    doc["count"] = meshNode->getKnownNodesCount();
+    doc["count"] = knownNodes.size();
+    doc["offset"] = offset;
     
     String result;
     serializeJson(doc, result);
@@ -312,13 +336,22 @@ String RealMeshAPI::sendMessage(const String& address, const String& message) {
         return createResponse(false, "", "Address and message required");
     }
     
-    bool success = meshNode->sendMessage(address, message);
-    if (success) {
-        String info = (address == "svet" || address == "@") ? " to public channel" : " to " + address;
-        return createResponse(true, "Message sent" + info);
-    } else {
-        return createResponse(false, "", "Failed to send message");
+    uint32_t id = meshNode->sendMessage(address, message);
+    if (!id) {
+        return createResponse(false, "", "Not sent: " + meshNode->getLastSendError());
     }
+    
+    // The message is queued, not delivered yet. For direct messages a
+    // "delivery" notification with this id follows.
+    bool isPublic = address == "svet" || address == "@";
+    JsonDocument doc;
+    doc["id"] = id;
+    doc["to"] = isPublic ? "svet" : address;
+    doc["channel"] = isPublic ? "svet" : "direct";
+    doc["status"] = "queued";
+    String result;
+    serializeJson(doc, result);
+    return createResponse(true, result);
 }
 
 String RealMeshAPI::getNetworkStats() {
@@ -331,10 +364,16 @@ String RealMeshAPI::getNetworkStats() {
     DynamicJsonDocument doc(512);
     doc["messagesSent"] = stats.messagesSent;
     doc["messagesReceived"] = stats.messagesReceived;
+    doc["messagesForwarded"] = stats.messagesForwarded;
     doc["messagesDropped"] = stats.messagesDropped;
+    doc["relaysCancelled"] = stats.relaysCancelled;
+    doc["messagesDelivered"] = stats.messagesDelivered;
+    doc["messagesFailed"] = stats.messagesFailed;
     doc["routingTableSize"] = stats.routingTableSize;
     doc["avgRSSI"] = stats.avgRSSI;
-    doc["lastHeartbeat"] = stats.lastHeartbeat;
+    doc["lastAnnounce"] = stats.lastHeartbeat;
+    doc["airtimeUsedMs"] = stats.airtimeUsedMs;      // in the last hour
+    doc["dutyCycleUsed"] = stats.networkLoad;        // % of the hourly budget
     
     String result;
     serializeJson(doc, result);
@@ -342,12 +381,15 @@ String RealMeshAPI::getNetworkStats() {
 }
 
 String RealMeshAPI::createResponse(bool success, const String& data, const String& error) {
-    DynamicJsonDocument doc(1024);
+    JsonDocument doc;
     doc["success"] = success;
     doc["timestamp"] = millis();
+    if (!currentRequestId.isEmpty()) {
+        doc["rid"] = currentRequestId;
+    }
     
     if (success && !data.isEmpty()) {
-        DynamicJsonDocument dataDoc(1024);
+        JsonDocument dataDoc;
         deserializeJson(dataDoc, data);
         doc["data"] = dataDoc;
     } else if (!success && !error.isEmpty()) {
@@ -505,24 +547,41 @@ String RealMeshAPI::changeName(const JsonDocument& doc) {
     return createResponse(true, responseStr, "Name change scheduled. Reboot required to apply.");
 }
 
-void RealMeshAPI::notifyMessageReceived(const String& from, const String& message) {
+void RealMeshAPI::sendNotification(const String& json) {
     if (!bleEnabled || !bleCharacteristic) {
         return;
     }
-    
-    // Create notification JSON
-    DynamicJsonDocument doc(512);
+    bleCharacteristic->setValue(json.c_str());
+    bleCharacteristic->notify();
+}
+
+void RealMeshAPI::notifyMessageReceived(const ReceivedMessage& message) {
+    JsonDocument doc;
     doc["type"] = "message";
-    doc["from"] = from;
-    doc["message"] = message;
-    doc["timestamp"] = millis() / 1000;
+    doc["id"] = message.id;
+    doc["from"] = message.from;
+    doc["message"] = message.text;
+    doc["channel"] = message.isPublic ? "svet" : "direct";
+    if (message.isEmergency) doc["emergency"] = true;
+    doc["hops"] = message.hops;
+    doc["rssi"] = message.rssi;
+    doc["snr"] = message.snr;
+    doc["timestamp"] = message.receivedAtMs / 1000;
     
     String notification;
     serializeJson(doc, notification);
+    sendNotification(notification);
+    Serial.printf("[API] Notified app: message from %s\n", message.from.c_str());
+}
+
+void RealMeshAPI::notifyDelivery(uint32_t messageId, const String& to, bool delivered) {
+    JsonDocument doc;
+    doc["type"] = "delivery";
+    doc["id"] = messageId;
+    doc["to"] = to;
+    doc["status"] = delivered ? "delivered" : "failed";
     
-    // Send as BLE notification
-    bleCharacteristic->setValue(notification.c_str());
-    bleCharacteristic->notify();
-    
-    Serial.printf("📱 Notified mobile app: Message from %s\n", from.c_str());
+    String notification;
+    serializeJson(doc, notification);
+    sendNotification(notification);
 }

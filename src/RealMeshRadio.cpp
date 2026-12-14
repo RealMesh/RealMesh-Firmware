@@ -28,6 +28,7 @@ RealMeshRadio::RealMeshRadio() :
     messagesSent(0),
     messagesReceived(0),
     transmitErrors(0),
+    channelBusyCount(0),
     receiveErrors(0),
     bytesTransmitted(0),
     bytesReceived(0),
@@ -211,20 +212,37 @@ bool RealMeshRadio::sendPacket(const MessagePacket& packet) {
         return false;
     }
     
-    // Stop receiving to transmit
+    // A packet we haven't read yet would be overwritten: read it first,
+    // the router tries again shortly
+    if (rxPacketReady) {
+        return false;
+    }
+    
+    // Listen before talk: channel activity detection takes a few symbols
+    // and tells us whether someone else is transmitting right now
     receiving = false;
+    int cad = radio.scanChannel();
+    rxPacketReady = false;  // CAD done also raises DIO1
+    if (cad == RADIOLIB_LORA_DETECTED) {
+        Serial.println("[RADIO] Channel busy, sending later");
+        channelBusyCount++;
+        radio.startReceive();
+        receiving = true;
+        return false;
+    }
     
     // Send the packet
     int state = radio.transmit(data.data(), data.size());
     
     bool success = (state == RADIOLIB_ERR_NONE);
-    updateStatistics(true, success, data.size());
     
     if (success) {
+        updateStatistics(true, true, data.size());
         Serial.printf("[RADIO] Sent packet: %s (%d bytes)\n", 
                      RealMeshPacket::packetToString(packet).c_str(), data.size());
         lastTransmission = millis();
     } else {
+        // Counted once, in handleTransmitError()
         Serial.printf("[RADIO] Failed to send packet: %s\n", getRadioStateString(state).c_str());
         handleTransmitError(state);
     }
@@ -315,11 +333,16 @@ float RealMeshRadio::getCurrentSNR() {
 }
 
 bool RealMeshRadio::isChannelBusy() {
-    if (!initialized) return false;
+    if (!initialized || transmitting) return false;
     
-    // Simple RSSI-based channel activity detection
-    float rssi = getCurrentRSSI();
-    return rssi > -90.0; // Threshold for "busy" channel
+    // LoRa signals can be far below the noise floor, so RSSI says little;
+    // channel activity detection looks for an actual LoRa preamble
+    receiving = false;
+    int cad = radio.scanChannel();
+    rxPacketReady = false;
+    radio.startReceive();
+    receiving = true;
+    return cad == RADIOLIB_LORA_DETECTED;
 }
 
 float RealMeshRadio::getChannelUtilization() {
@@ -346,6 +369,7 @@ void RealMeshRadio::printRadioConfig() {
     Serial.printf("  Messages Sent: %d\n", messagesSent);
     Serial.printf("  Messages Received: %d\n", messagesReceived);
     Serial.printf("  Transmit Errors: %d\n", transmitErrors);
+    Serial.printf("  Channel busy (waited): %d\n", channelBusyCount);
     Serial.printf("  Receive Errors: %d\n", receiveErrors);
 }
 
