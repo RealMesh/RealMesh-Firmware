@@ -7,6 +7,7 @@
 #include "RealMeshPacket.h"
 #include "RealMeshSegments.h"
 #include "RealMeshAdmin.h"
+#include "RealMeshNoiseFloor.h"
 #include <Preferences.h>
 
 // ============================================================================
@@ -106,6 +107,12 @@ public:
     // its answer comes back through setOnAdminReply. Returns the tag, or 0
     // (see getLastSendError).
     const RealMeshAdminList& adminList() const { return admins; }
+
+    // Blocked nodes: their messages are not shown (an SOS still is)
+    const RealMeshBlockList& blockList() const { return blocked; }
+    bool block(const String& address);
+    bool unblock(const String& address);
+    uint32_t hiddenCount() const { return hiddenMessages; }
     bool addAdmin(const String& address);
     bool removeAdmin(const String& address);
     uint16_t sendAdminCommand(const String& targetAddress, const String& command);
@@ -144,6 +151,19 @@ public:
     // Ask a backbone node nearby for public messages we missed
     bool requestHistory();
     NetworkStats getNetworkStats();
+
+    // What the radio hears: background level and receive counters, for the
+    // "air" admin command and the app's statistics
+    struct AirStats {
+        bool noiseKnown;
+        float noiseFloor;        // dBm
+        uint32_t received;       // packets decoded
+        uint32_t receiveErrors;  // CRC and other receive errors
+        uint32_t channelBusy;    // sends postponed because someone else was on air
+        uint32_t transmitted;
+        uint32_t transmitErrors;
+    };
+    AirStats getAirStats() const;
     size_t getTxQueueSize() const { return router ? router->getTxQueueSize() : 0; }
     
     // Configuration
@@ -166,6 +186,12 @@ private:
     void loadChannels();
     void saveChannels();
     RealMeshAdminList admins;
+    RealMeshBlockList blocked;
+    RealMeshNoiseFloor noise;
+    uint32_t lastNoiseSampleMs = 0;
+    uint32_t hiddenMessages = 0;
+    void loadBlocked();
+    void saveBlocked();
     RealMeshAdminRequests adminRequests;
     OnAdminReply adminReplyCallback;
     uint16_t nextAdminTag = 0;

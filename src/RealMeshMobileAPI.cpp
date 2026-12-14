@@ -1,3 +1,4 @@
+#include <math.h>
 #include "RealMeshMobileAPI.h"
 #include "RealMeshMqtt.h"
 #include "RealMeshConfig.h"
@@ -383,6 +384,8 @@ String RealMeshAPI::processJsonCommand(const String& jsonStr) {
         if (!meshNode) return createResponse(false, "", "Node not initialized");
         if (!meshNode->announceNow()) return createResponse(false, "", "Sent a few minutes ago; try again later");
         return createResponse(true, "{\"announced\":true}");
+    } else if (command == "blocked" || command == "block" || command == "unblock") {
+        return blockCommand(command, doc);
     } else if (command == "history") {
         // Ask a backbone node nearby for the public messages we missed
         if (!meshNode) return createResponse(false, "", "Node not initialized");
@@ -545,6 +548,10 @@ String RealMeshAPI::getNetworkStats() {
     doc["dutyCycleUsed"] = stats.networkLoad;        // % of the hourly budget
     doc["heldMessages"] = stats.heldMessages;        // backbone: kept for nodes out of reach
     doc["heldReleased"] = stats.heldReleased;
+    RealMeshNode::AirStats air = meshNode->getAirStats();
+    if (air.noiseKnown) doc["noiseFloor"] = (int)lroundf(air.noiseFloor);   // dBm
+    doc["receiveErrors"] = air.receiveErrors;
+    doc["channelBusy"] = air.channelBusy;
     
     String result;
     serializeJson(doc, result);
@@ -1379,6 +1386,28 @@ String RealMeshAPI::adminCommand(const String& command, const JsonDocument& doc)
     const RealMeshAdminList& admins = meshNode->adminList();
     for (size_t i = 0; i < admins.count(); i++) list.add(admins.at(i));
     out["max"] = RealMeshAdminList::MAX_ADMINS;
+    String result;
+    serializeJson(out, result);
+    return createResponse(true, result);
+}
+
+String RealMeshAPI::blockCommand(const String& command, const JsonDocument& doc) {
+    // {"command":"blocked"}: nodes whose messages are hidden
+    // {"command":"block","address":"x@y"} / unblock
+    if (!meshNode) return createResponse(false, "", "Node not initialized");
+    String address = doc["address"].is<const char*>() ? String(doc["address"].as<const char*>()) : String("");
+    if (command == "block" && !meshNode->block(address)) {
+        return createResponse(false, "", "Use name@subdomain; at most " + String(RealMeshBlockList::MAX_BLOCKED) + " blocked");
+    }
+    if (command == "unblock" && !meshNode->unblock(address)) {
+        return createResponse(false, "", "Not blocked: " + address);
+    }
+    JsonDocument out;
+    JsonArray list = out["blocked"].to<JsonArray>();
+    const RealMeshBlockList& blocked = meshNode->blockList();
+    for (size_t i = 0; i < blocked.count(); i++) list.add(blocked.at(i));
+    out["max"] = RealMeshBlockList::MAX_BLOCKED;
+    out["hidden"] = meshNode->hiddenCount();
     String result;
     serializeJson(out, result);
     return createResponse(true, result);

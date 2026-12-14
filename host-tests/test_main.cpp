@@ -10,6 +10,7 @@
 #include "RealMeshKeys.h"
 #include "RealMeshChannels.h"
 #include "RealMeshAdmin.h"
+#include "RealMeshNoiseFloor.h"
 #include "RealMeshMqttTopics.h"
 #include "RealMeshRouter.h"
 #include "RealMeshRegion.h"
@@ -1551,6 +1552,20 @@ static void testRemoteAdmin() {
     copy.load("");
     CHECK(copy.count() == 0);
 
+    // Block list: own limit, hides chat but never an SOS
+    RealMeshBlockList blocked;
+    CHECK(blocked.limit() == RealMeshBlockList::MAX_BLOCKED && admins.limit() == RealMeshAdminList::MAX_ADMINS);
+    CHECK(blocked.add("Dosadni@Zemun"));
+    CHECK(blocked.hides("dosadni@zemun", false));
+    CHECK(!blocked.hides("dosadni@zemun", true));
+    CHECK(!blocked.hides("ana@beograd", false));
+    for (int i = 0; i < 30; i++) blocked.add("b" + String(i) + "@test");
+    CHECK(blocked.count() == RealMeshBlockList::MAX_BLOCKED);
+    RealMeshBlockList again;
+    again.load(blocked.save());
+    CHECK(again.count() == RealMeshBlockList::MAX_BLOCKED && again.hides("dosadni@zemun", false));
+    CHECK(again.remove("dosadni@zemun") && !again.hides("dosadni@zemun", false));
+
     // Answers are accepted only from the node asked, with its tag, in time
     RealMeshAdminRequests waiting;
     waiting.remember(10, "toranj@novisad", 1000);
@@ -1647,7 +1662,23 @@ static void testTelemetry() {
 
 #include "test_stress.h"
 
+static void testNoiseFloor() {
+    RealMeshNoiseFloor nf;
+    CHECK(!nf.known() && nf.floor() == 0.0f);
+    nf.add(5.0f); nf.add(-200.0f);           // impossible readings
+    CHECK(nf.count() == 0);
+    // A quiet channel around -120 dBm, with packets caught in a third of
+    // the readings: the floor stays near the quiet level
+    for (int i = 0; i < 40; i++) nf.add(i % 3 == 0 ? -80.0f : -120.0f - (float)(i % 4));
+    CHECK(nf.known() && nf.count() == RealMeshNoiseFloor::SAMPLES);
+    CHECK(nf.floor() <= -120.0f && nf.floor() >= -123.0f);
+    // The neighbourhood gets noisy: the floor follows within 32 readings
+    for (int i = 0; i < 32; i++) nf.add(-100.0f);
+    CHECK(nf.floor() == -100.0f);
+}
+
 int main() {
+    testNoiseFloor();
     // RM_STRESS_ONLY=1 runs just the mesh scenarios on realistic air
     if (getenv("RM_STRESS_ONLY")) {
         runStressTests();

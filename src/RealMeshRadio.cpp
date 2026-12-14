@@ -2,6 +2,7 @@
 #include "RealMeshSettings.h"
 #include "RealMeshConfig.h"
 #include <vector>
+#include <math.h>
 
 #ifndef IRAM_ATTR
 #define IRAM_ATTR
@@ -331,6 +332,12 @@ void RealMeshRadio::setOnTransmitComplete(OnTransmitComplete callback) {
 float RealMeshRadio::getCurrentRSSI() {
     if (!initialized) return -999.0;
     return radio.getRSSI();
+}
+
+float RealMeshRadio::sampleBackgroundRssi() {
+    if (!initialized || transmitting || !receiving || rxPacketReady) return NAN;
+    // packet = false: the instantaneous level, not the last packet's
+    return radio.getRSSI(false);
 }
 
 float RealMeshRadio::getCurrentSNR() {

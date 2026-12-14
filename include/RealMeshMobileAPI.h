@@ -88,6 +88,7 @@ public:
     String channelsCommand(const String& command, const JsonDocument& doc);
     String adminCommand(const String& command, const JsonDocument& doc);
     String mqttCommand(const String& command, const JsonDocument& doc);
+    String blockCommand(const String& command, const JsonDocument& doc);
     String getMap(size_t offset);
     void addTelemetry(JsonObject n, const NodeAddress& address, uint32_t now);
     void putTelemetry(JsonObject n, const NodeTelemetry& t);

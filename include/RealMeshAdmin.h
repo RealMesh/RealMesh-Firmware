@@ -33,10 +33,11 @@ namespace RealMeshAdmin {
     bool parse(const String& text, char& kind, uint16_t& tag, String& body);
 }
 
-// Addresses allowed to send commands to this node (kept in NVS)
-class RealMeshAdminList {
+// A short list of node addresses, kept in NVS as one comma separated string
+class RealMeshAddressList {
 public:
-    static const size_t MAX_ADMINS = 8;
+    static const size_t CAPACITY = 16;
+    explicit RealMeshAddressList(size_t limit) : limit_(limit < CAPACITY ? limit : CAPACITY) {}
 
     // name@subdomain, lowercase letters, digits, _ and -
     static bool isValidAddress(const String& address);
@@ -45,6 +46,7 @@ public:
     bool remove(const String& address);
     bool contains(const String& address) const;
     size_t count() const { return count_; }
+    size_t limit() const { return limit_; }
     const String& at(size_t i) const { return list_[i]; }
 
     // Comma separated, for NVS
@@ -52,8 +54,26 @@ public:
     void load(const String& text);
 
 private:
-    String list_[MAX_ADMINS];
+    String list_[CAPACITY];
     size_t count_ = 0;
+    size_t limit_;
+};
+
+// Addresses allowed to send commands to this node
+class RealMeshAdminList : public RealMeshAddressList {
+public:
+    static const size_t MAX_ADMINS = 8;
+    RealMeshAdminList() : RealMeshAddressList(MAX_ADMINS) {}
+};
+
+// Nodes whose messages this node doesn't show (it still relays them for
+// others and still acknowledges direct ones, so they don't keep resending).
+// An emergency message always gets through.
+class RealMeshBlockList : public RealMeshAddressList {
+public:
+    static const size_t MAX_BLOCKED = 16;
+    RealMeshBlockList() : RealMeshAddressList(MAX_BLOCKED) {}
+    bool hides(const String& from, bool emergency) const { return !emergency && contains(from); }
 };
 
 // Commands this node sent and waits answers for: an answer is accepted only

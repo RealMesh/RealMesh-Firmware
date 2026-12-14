@@ -1,3 +1,4 @@
+#include <math.h>
 #include "RealMeshNode.h"
 #include "RealMeshSettings.h"
 #include "RealMeshBattery.h"
@@ -180,6 +181,7 @@ bool RealMeshNode::begin(const String& desiredNodeId, const String& desiredSubdo
     router->setKeys(&keys);
     loadChannels();
     loadAdmins();
+    loadBlocked();
     router->setChannels(&channels);
     router->setKeyCallback([this](const NodeAddress& peer, RealMeshRouter::KeyEvent event) {
         const char* name = event == RealMeshRouter::KEY_LEARNED ? "learned"
@@ -210,6 +212,12 @@ void RealMeshNode::loop() {
     // Receive, then let the router send what is queued and handle retries
     if (radio) {
         radio->processIncoming();
+        // The background level, every 10 s while just listening
+        if (millis() - lastNoiseSampleMs >= 10000) {
+            lastNoiseSampleMs = millis();
+            float dbm = radio->sampleBackgroundRssi();
+            if (!isnan(dbm)) noise.add(dbm);
+        }
     }
     if (router) {
         router->loop();
@@ -888,6 +896,10 @@ void RealMeshNode::onRouterMessageForUs(const MessagePacket& packet, int16_t rss
         handleAdminText(message);   // never shown as chat
         return;
     }
+    if (blocked.hides(message.from, message.isEmergency)) {
+        hiddenMessages++;
+        return;
+    }
     if (messageReceivedCallback) messageReceivedCallback(message);
 }
 
@@ -1212,6 +1224,47 @@ bool RealMeshNode::addAdmin(const String& address) {
     return true;
 }
 
+void RealMeshNode::loadBlocked() {
+    Preferences prefs;
+    if (!prefs.begin("rmblock", true)) return;
+    blocked.load(prefs.getString("list", ""));
+    prefs.end();
+}
+
+void RealMeshNode::saveBlocked() {
+    Preferences prefs;
+    if (!prefs.begin("rmblock", false)) return;
+    prefs.putString("list", blocked.save());
+    prefs.end();
+}
+
+RealMeshNode::AirStats RealMeshNode::getAirStats() const {
+    AirStats a = {};
+    a.noiseKnown = noise.known();
+    a.noiseFloor = noise.floor();
+    if (radio) {
+        a.received = radio->getMessagesReceived();
+        a.receiveErrors = radio->getReceiveErrors();
+        a.channelBusy = radio->getChannelBusyCount();
+        a.transmitted = radio->getMessagesSent();
+        a.transmitErrors = radio->getTransmitErrors();
+    }
+    return a;
+}
+
+bool RealMeshNode::block(const String& address) {
+    if (!blocked.add(address)) return false;
+    saveBlocked();
+    logEvent("INFO", "Blocked: " + address);
+    return true;
+}
+
+bool RealMeshNode::unblock(const String& address) {
+    if (!blocked.remove(address)) return false;
+    saveBlocked();
+    return true;
+}
+
 bool RealMeshNode::removeAdmin(const String& address) {
     if (!admins.remove(address)) return false;
     saveAdmins();
@@ -1313,6 +1366,25 @@ String RealMeshNode::runAdminCommand(const String& from, const String& command) 
             out["mv"] = battery.millivolts();
             out["bat"] = battery.percent();
         }
+    } else if (cmd == "air") {
+        // How the radio neighbourhood looks from here (short keys: the
+        // answer has to fit in one message)
+        AirStats air = getAirStats();
+        NetworkStats stats = getNetworkStats();
+        if (air.noiseKnown) out["nf"] = (int)lroundf(air.noiseFloor);
+        out["rssi"] = (int)lroundf(stats.avgRSSI);
+        out["rx"] = air.received;
+        out["rxErr"] = air.receiveErrors;
+        out["busy"] = air.channelBusy;
+        out["tx"] = air.transmitted;
+        out["txErr"] = air.transmitErrors;
+        out["airS"] = stats.airtimeUsedMs / 1000;   // our airtime in the last hour
+        out["duty"] = stats.networkLoad;
+        out["fwd"] = stats.messagesForwarded;
+        out["skip"] = stats.relaysCancelled;
+        out["again"] = stats.hopResends;
+        out["dup"] = stats.messagesDropped;
+        out["nodes"] = getKnownNodesCount();
     } else if (cmd == "get") {
         out["role"] = roleName();
         out["tx"] = settings.txPower();

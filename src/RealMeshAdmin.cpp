@@ -44,7 +44,7 @@ static bool nameChar(char c) {
     return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
 }
 
-bool RealMeshAdminList::isValidAddress(const String& address) {
+bool RealMeshAddressList::isValidAddress(const String& address) {
     int at = address.indexOf('@');
     if (at < 1 || at > 20) return false;
     size_t sub = address.length() - (size_t)at - 1;
@@ -56,18 +56,18 @@ bool RealMeshAdminList::isValidAddress(const String& address) {
     return true;
 }
 
-bool RealMeshAdminList::add(const String& address) {
+bool RealMeshAddressList::add(const String& address) {
     String a = address;
     a.trim();
     a.toLowerCase();
     if (!isValidAddress(a)) return false;
     if (contains(a)) return true;
-    if (count_ >= MAX_ADMINS) return false;
+    if (count_ >= limit_) return false;
     list_[count_++] = a;
     return true;
 }
 
-bool RealMeshAdminList::remove(const String& address) {
+bool RealMeshAddressList::remove(const String& address) {
     String a = address;
     a.trim();
     a.toLowerCase();
@@ -82,7 +82,7 @@ bool RealMeshAdminList::remove(const String& address) {
     return false;
 }
 
-bool RealMeshAdminList::contains(const String& address) const {
+bool RealMeshAddressList::contains(const String& address) const {
     String a = address;
     a.toLowerCase();
     for (size_t i = 0; i < count_; i++) {
@@ -91,7 +91,7 @@ bool RealMeshAdminList::contains(const String& address) const {
     return false;
 }
 
-String RealMeshAdminList::save() const {
+String RealMeshAddressList::save() const {
     String out;
     for (size_t i = 0; i < count_; i++) {
         if (i) out += ',';
@@ -100,7 +100,7 @@ String RealMeshAdminList::save() const {
     return out;
 }
 
-void RealMeshAdminList::load(const String& text) {
+void RealMeshAddressList::load(const String& text) {
     for (size_t i = 0; i < count_; i++) list_[i] = "";
     count_ = 0;
     int start = 0;

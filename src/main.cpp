@@ -592,6 +592,20 @@ void processCommand(const String& command) {
       if (list.count() == 0) Serial.println("Nobody may administer this node remotely. Allow: admin add <name@subdomain>");
       for (size_t i = 0; i < list.count(); i++) Serial.println("  " + list.at(i));
     }
+  } else if (cmd == "block" || cmd == "unblock") {
+    String addr = args;
+    addr.trim();
+    if (addr.length() == 0) {
+      const RealMeshBlockList& list = meshNode->blockList();
+      if (list.count() == 0) Serial.println("Nobody is blocked. Block: block <name@subdomain>");
+      for (size_t i = 0; i < list.count(); i++) Serial.println("  " + list.at(i));
+      Serial.printf("%u messages hidden since start\n", (unsigned)meshNode->hiddenCount());
+    } else if (cmd == "block") {
+      Serial.println(meshNode->block(addr) ? "Blocked: " + addr + " (an SOS still gets through)"
+                                           : String("Not blocked: use name@subdomain, at most 16"));
+    } else {
+      Serial.println(meshNode->unblock(addr) ? "Unblocked: " + addr : String("Not blocked: ") + addr);
+    }
   } else if (cmd == "history") {
     // Missed public messages arrive as ordinary messages, marked as old
     Serial.println(meshNode->requestHistory() ? "Asked a backbone node nearby for missed public messages"
@@ -684,9 +698,11 @@ void showHelp() {
   Serial.println("  map               - Battery and positions heard from nodes nearby");
   Serial.println("  map share on|off  - Put this node's position in its announces");
   Serial.println("  map announce      - Send battery and position now (at most every 5 min)");
+  Serial.println("  block [addr]      - Hide messages from a node (no addr: list)");
+  Serial.println("  unblock <addr>    - Show its messages again");
   Serial.println("  admin             - Who may send admin commands to this node");
   Serial.println("  admin add|remove <addr>  - Allow or stop an admin");
-  Serial.println("  admin send <addr> <cmd>  - status, get, set <tx|role|power|region> <value>, reboot");
+  Serial.println("  admin send <addr> <cmd>  - status, air, get, set <tx|role|power|region> <value>, reboot");
   Serial.println("");
   Serial.println("Messaging:");
   Serial.println("  send <addr> <msg> - Send message (use 'svet' for public)");

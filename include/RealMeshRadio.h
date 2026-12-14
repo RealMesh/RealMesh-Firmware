@@ -45,6 +45,10 @@ public:
     uint32_t getTransmitErrors() const { return transmitErrors; }
     uint32_t getReceiveErrors() const { return receiveErrors; }
     uint32_t getChannelBusyCount() const { return channelBusyCount; }
+
+    // RSSI right now (dBm), only while listening with no packet arriving;
+    // NAN otherwise. For the noise floor (RealMeshNoiseFloor.h).
+    float sampleBackgroundRssi();
     
     // Channel management
     bool setFrequency(float freq);

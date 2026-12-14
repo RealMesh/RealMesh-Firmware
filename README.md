@@ -363,7 +363,7 @@ channel key (AES-CCM); other nodes relay them without reading them. Send to
 admin list (`addAdmin`, `removeAdmin`, `admins`), only over an encrypted
 direct message. `{"command":"admin","to":"krov@zemun","cmd":"status"}`
 answers with a `tag`; the reply comes as an `adminReply` event. Commands:
-`status`, `get`, `set tx|role|power|region <value>`, `reboot`.
+`status`, `air` (see 0.6.0), `get`, `set tx|role|power|region <value>`, `reboot`.
 
 **Store and forward.** A backbone node that relays a direct message keeps a
 copy (up to 16, for 24 hours). If no ACK comes back and the destination is
@@ -419,7 +419,24 @@ two neighbours relay the packet, or one backbone node. In the 4x4 grid test
 a public message reaches 89 of 90 nodes over six runs; among ten nodes that
 all hear each other it takes at most two relays.
 
-`stats` adds `hopResends` and `unsentTries`.
+**Blocking.** `block {"address":"x@y"}`, `unblock`, `blocked` (BLE; CLI
+`block`, `unblock`). Up to 16 nodes. Their messages are not shown, stored or
+sent to MQTT; the node still relays their packets for others and still
+acknowledges their direct messages so they don't keep sending them again.
+An emergency (SOS) message always gets through. `blocked` also reports how
+many messages were hidden since start.
+
+**Airtime and noise.** The node samples the background radio level every
+10 seconds while it is only listening and keeps the noise floor (a low
+quantile of the last 32 readings, so other people's packets don't lift it).
+The remote admin command `air` answers with the noise floor (`nf`, dBm),
+average RSSI, packets received and receive errors, how often the channel
+was busy, packets sent, airtime in the last hour (`airS`, `duty`), relays
+sent and skipped, hop resends, duplicates and known nodes. Useful for
+choosing where a backbone node hears best.
+
+`stats` adds `hopResends`, `unsentTries`, `noiseFloor`, `receiveErrors` and
+`channelBusy`.
 
 ## Installing from the browser
 
