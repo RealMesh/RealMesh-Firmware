@@ -1,5 +1,7 @@
 # RealMesh Firmware - ESP32 Implementation
 
+Firmware 0.3.0. Buttons: USR press = next screen, hold 3 s = SOS to everyone.
+
 ESP32-S3 firmware for RealMesh mesh networking nodes with LoRa radio and e-ink display.
 
 ## Hardware Support
@@ -117,6 +119,9 @@ name mynodename mydomain
 # Scan for nearby nodes
 scan
 
+# Path to a node, with the signal on each hop
+trace deki@zemun
+
 # Reboot device
 reboot
 
@@ -128,7 +133,8 @@ help
 
 ### Connection
 - Service UUID: `12345678-1234-1234-1234-123456789abc`
-- Characteristic UUID: `87654321-4321-4321-4321-cba987654321`
+- Characteristic UUID: `87654321-4321-4321-4321-cba987654321` (commands, answers, notifications)
+- Firmware update characteristic: `87654322-4321-4321-4321-cba987654321` (write with response, see below)
 - Device name format: `RealMesh-XXXX` (last 4 MAC chars)
 
 ### Commands (JSON)
@@ -175,6 +181,58 @@ yet delivered:
 Any command may carry `"rid"`; the answer repeats it, so the app can match
 answers to requests.
 
+**Long answers and notifications** that don't fit in one notification are
+split into frames `~1/3|…`, `~2/3|…`, `~3/3|…`; join the bytes after `|` in
+order. Frame size follows the negotiated MTU.
+
+**Mailbox** (events that came while the phone was away). Ask with the last
+`seq` you saw and the `boot` ID; each answer carries one event:
+```json
+{"command": "inbox", "since": 41, "boot": 3120458841}
+```
+```json
+{"success": true, "data": {"boot": 3120458841, "last": 44, "restarted": false, "uptime": 5021,
+  "item": {"type": "message", "seq": 42, "...": "..."}, "remaining": 2}}
+```
+Every live notification also has `seq` and `boot`. `restarted: true` means
+the node rebooted and the IDs start over; `missed: true` means older events
+were already dropped (the node keeps 32).
+
+**SOS** (same as holding USR for 3 s):
+```json
+{"command": "sos"}
+```
+**Phone position** for the SOS text: `{"command": "position", "lat": 44.8125, "lon": 20.4612}`
+
+**Settings:**
+```json
+{"command": "settings"}
+{"command": "setSettings", "txPower": 14, "stationary": true, "radioProfile": "medium"}
+{"command": "reboot"}
+```
+`radioProfile` is `long` (SF12), `medium` (SF10) or `fast` (SF9), all at
+125 kHz, and applies after a restart (`rebootRequired: true`). Every node in
+a network must use the same profile.
+
+**Traceroute:**
+```json
+{"command": "trace", "target": "deki@zemun"}
+```
+answers with the trace `id`; the result comes later as a `trace` event.
+
+**Firmware update over Bluetooth:**
+1. `{"command": "otaBegin", "size": 1376256, "md5": "<32 hex>"}`
+2. Write `realmesh-ota.bin` in order to the firmware update characteristic,
+   one chunk of at most MTU-3 bytes per write, with response.
+3. `{"command": "otaEnd"}`: the node checks size and MD5 and restarts into
+   the new firmware. `otaStatus` shows progress, `otaAbort` cancels.
+   A disconnect or 60 s without data cancels too; the old firmware keeps
+   running.
+
+Status (`status`) also reports `battery` {`present`, `percent`, `mv`,
+`level`: `ok` / `low` / `critical`}, `radioProfile`, `spreadingFactor`,
+`txPower` and the last `position`.
+
 ### Notifications
 
 Notifications have a `type`; answers to commands have `success` instead.
@@ -201,6 +259,29 @@ Delivery of a personal message you sent:
 ```
 `status` is `delivered` (the recipient acknowledged it) or `failed` (no
 acknowledgement after all retries, about two minutes).
+
+SOS sent from the node's button: `{"type": "sos", "id": 12345, "message": "SOS! ..."}`
+
+Battery level changed: `{"type": "battery", "level": "low", "percent": 18, "mv": 3655}`
+
+Traceroute result:
+```json
+{"type": "trace", "id": 9876, "target": "deki@zemun", "success": true,
+ "forward": [{"node": "bora@beograd", "rssi": -97, "snr": 4.5}, {"node": "deki@zemun", "rssi": -118, "snr": -12.0}],
+ "back":    [{"node": "bora@beograd", "rssi": -116, "snr": -11.5}, {"node": "ana@beograd", "rssi": -95, "snr": 5.0}]}
+```
+Each hop is the node that received the packet and how well it heard the
+previous one. `success: false` means no answer came in time.
+
+## Installing from the browser
+
+The **Web flasher** workflow (run it from the Actions tab, or push a `v*`
+tag) builds the firmware and publishes an install page on GitHub Pages,
+using ESP Web Tools. Turn Pages on once first: Settings > Pages > Source:
+GitHub Actions. The page keeps the node's name and settings unless you
+choose to erase. Every build also leaves `realmesh-full.bin` (whole flash
+from 0x0, this erases settings) and `realmesh-ota.bin` (for updates from
+the app) as an artifact.
 
 ## Project Structure
 
