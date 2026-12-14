@@ -1,6 +1,7 @@
 #include "RealMeshMobileAPI.h"
 #include "RealMeshConfig.h"
 #include "RealMeshSettings.h"
+#include "RealMeshBattery.h"
 #include <esp_gap_ble_api.h>
 #include <esp_gatts_api.h>
 #include <esp_random.h>
@@ -320,6 +321,15 @@ String RealMeshAPI::getStatus() {
         pos["lon"] = settings.longitude();
         if (settings.positionAgeKnown()) pos["age"] = settings.positionAgeSeconds();
     }
+    RealMeshBattery& battery = RealMeshBattery::instance();
+    JsonObject bat = doc["battery"].to<JsonObject>();
+    bat["present"] = battery.present();
+    if (battery.present()) {
+        bat["percent"] = battery.percent();
+        bat["mv"] = battery.millivolts();
+        bat["level"] = battery.levelName();
+        doc["batteryPercent"] = battery.percent();
+    }
     
     String result;
     serializeJson(doc, result);
@@ -536,7 +546,7 @@ String RealMeshAPI::controlDisplay(const JsonDocument& doc) {
     } else if (action == "status") {
         JsonDocument statusDoc;
         statusDoc["currentScreen"] = displayManager->getCurrentScreen();
-        statusDoc["batteryPercent"] = displayManager->getBatteryPercentage();
+        statusDoc["batteryPercent"] = RealMeshBattery::instance().percent();
         statusDoc["unreadMessages"] = displayManager->getUnreadCount();
         
         String statusStr;
@@ -715,6 +725,17 @@ void RealMeshAPI::notifySosSent(uint32_t messageId, const String& text) {
     doc["type"] = "sos";
     doc["id"] = messageId;
     doc["message"] = text;
+    doc["timestamp"] = millis() / 1000;
+    recordEvent(doc);
+}
+
+void RealMeshAPI::notifyBattery() {
+    RealMeshBattery& battery = RealMeshBattery::instance();
+    JsonDocument doc;
+    doc["type"] = "battery";
+    doc["level"] = battery.levelName();
+    doc["percent"] = battery.percent();
+    doc["mv"] = battery.millivolts();
     doc["timestamp"] = millis() / 1000;
     recordEvent(doc);
 }

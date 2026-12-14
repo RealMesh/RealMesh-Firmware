@@ -8,6 +8,7 @@
 #include "RealMeshDisplay.h"
 #include "RealMeshMobileAPI.h"
 #include "RealMeshSettings.h"
+#include "RealMeshBattery.h"
 
 // Display is managed through displayManager
 
@@ -101,6 +102,22 @@ void setup() {
     }
   });
   
+  // Battery: measure now, then warn on the screen, the LED and the phone
+  // when the level falls low or critical
+  RealMeshBattery::instance().onLevelChange([](BatteryLevel level, uint8_t percent, uint32_t mv) {
+    if (level != BATTERY_OK) {
+      if (displayManager) {
+        displayManager->showTemporaryMessage(level == BATTERY_CRITICAL ? "Baterija skoro prazna" : "Slaba baterija",
+          String(percent) + "% (" + String(mv / 1000.0f, 2) + " V). Napuni uredjaj.",
+          level == BATTERY_CRITICAL ? DISPLAY_MSG_ERROR : DISPLAY_MSG_WARNING, 15000);
+      }
+      if (ledManager) ledManager->flashWarning(3);
+    }
+    if (mobileAPI) mobileAPI->notifyBattery();
+  });
+  RealMeshBattery::instance().begin();
+  displayManager->updateBatteryLevel();
+
   buttonManager->setUSRLongPressCallback([]() {
     Serial.println("USR button long press - toggle LED heartbeat");
     if (ledManager) {
@@ -272,7 +289,8 @@ void loop() {
     buttonManager->loop();
   }
   
-  // Update battery level periodically
+  // Measure the battery now and then; the display shows the result
+  RealMeshBattery::instance().loop();
   if (displayManager) {
     displayManager->updateBatteryLevel();
   }

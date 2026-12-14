@@ -1,5 +1,6 @@
 #include "RealMeshNode.h"
 #include "RealMeshSettings.h"
+#include "RealMeshBattery.h"
 #include "RealMeshConfig.h"
 #include <esp_random.h>
 #include <esp_system.h>
@@ -335,8 +336,15 @@ String RealMeshNode::buildSosText() {
     }
     String text = "SOS! Treba mi pomoc. " + where;
     NodeAddress everyone;
-    if (router && text.length() > router->maxMessageLength(everyone)) {
+    size_t maxLen = router ? router->maxMessageLength(everyone) : 0;
+    if (router && text.length() > maxLen) {
         text = "SOS! " + where;
+    }
+    // Rescuers want to know how long the node will keep answering
+    RealMeshBattery& battery = RealMeshBattery::instance();
+    if (battery.present()) {
+        String withBattery = text + ". Baterija " + String(battery.percent()) + "%";
+        if (!router || withBattery.length() <= maxLen) text = withBattery;
     }
     return text;
 }

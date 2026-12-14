@@ -1,4 +1,5 @@
 #include "RealMeshDisplay.h"
+#include "RealMeshBattery.h"
 #include "RealMeshConfig.h"
 #include "EInkDisplay.h"
 #include <Fonts/FreeMonoBold9pt7b.h>
@@ -28,7 +29,7 @@ RealMeshDisplayManager::RealMeshDisplayManager()
       currentScreen(SCREEN_HOME), needsUpdate(true), autoRefreshEnabled(false), lastUpdate(0),
       tempMessageActive(false), tempMessageTimeout(0),
       messageCount(0), unreadMessageCount(0), currentMessageIndex(0),
-      batteryPercentage(100), batteryVoltage(3.7), lastBatteryUpdate(0) {
+      batteryPercentage(0), batteryVoltage(0), lastBatteryUpdate(0), batteryPresent(false), batteryLow(false) {
     
     // Initialize node information with realistic defaults
     nodeName = "";
@@ -142,7 +143,7 @@ void RealMeshDisplayManager::updateContent() {
         gxDisplay->print(nodeName.length() > 0 ? nodeName : "RealMesh");
         
         gxDisplay->setCursor(195, 10);
-        gxDisplay->print(String(batteryPercentage) + "%");
+        gxDisplay->print(batteryText());
         
         gxDisplay->drawLine(0, 12, 249, 12, GxEPD_BLACK);
         
@@ -203,7 +204,7 @@ void RealMeshDisplayManager::updateContent() {
                 gxDisplay->print("Uptime: " + networkUptime);
                 
                 gxDisplay->setCursor(5, 85);
-                gxDisplay->print("Battery: " + String(batteryVoltage, 2) + "V");
+                gxDisplay->print(batteryPresent ? "Battery: " + String(batteryVoltage, 2) + "V" : String("Battery: USB"));
                 break;
         }
         
@@ -343,24 +344,28 @@ void RealMeshDisplayManager::markAllMessagesAsRead() {
 }
 
 void RealMeshDisplayManager::updateBatteryLevel() {
-    uint32_t now = millis();
-    if (now - lastBatteryUpdate < 30000) return; // Update every 30 seconds
-    
-    // Read battery voltage
-    uint16_t adcValue = analogRead(BATTERY_PIN);
-    batteryVoltage = (adcValue / 4095.0) * 3.3 * BATTERY_FACTOR;
-    
-    // Convert to percentage (assuming Li-ion battery: 3.0V = 0%, 4.2V = 100%)
-    if (batteryVoltage >= 4.2) {
-        batteryPercentage = 100;
-    } else if (batteryVoltage <= 3.0) {
-        batteryPercentage = 0;
-    } else {
-        batteryPercentage = (uint8_t)((batteryVoltage - 3.0) / (4.2 - 3.0) * 100);
+    // The battery module measures the cell; this only picks up its result.
+    // The screen is redrawn when the shown text changes, not on every
+    // reading, because each e-ink refresh is slow and visible.
+    RealMeshBattery& battery = RealMeshBattery::instance();
+    batteryPresent = battery.present();
+    batteryVoltage = battery.millivolts() / 1000.0f;
+    uint8_t percent = battery.present() ? battery.percent() : 0;
+    bool low = battery.present() && battery.level() != BATTERY_OK;
+    if (percent != batteryPercentage || low != batteryLow) {
+        // Small changes wait for the next redraw; a new warning shows at once
+        if (low != batteryLow || abs((int)percent - (int)batteryPercentage) >= 5) {
+            needsUpdate = true;
+        }
+        batteryPercentage = percent;
+        batteryLow = low;
     }
-    
-    lastBatteryUpdate = now;
-    needsUpdate = true;
+    lastBatteryUpdate = millis();
+}
+
+String RealMeshDisplayManager::batteryText() const {
+    if (!batteryPresent) return "USB";
+    return String(batteryLow ? "!" : "") + String(batteryPercentage) + "%";
 }
 
 void RealMeshDisplayManager::refresh() {
@@ -383,9 +388,9 @@ void RealMeshDisplayManager::drawHeader() {
     einkDisplay->drawString(MARGIN, 10, nodeName.length() > 0 ? nodeName : "RealMesh");
     
     // Battery percentage (right side)  
-    String batteryText = String(batteryPercentage) + "%";
+    String batteryLabel = batteryText();
     einkDisplay->setTextAlignment(TEXT_ALIGN_RIGHT);
-    einkDisplay->drawString(SCREEN_WIDTH - MARGIN, 10, batteryText);
+    einkDisplay->drawString(SCREEN_WIDTH - MARGIN, 10, batteryLabel);
     
     // Draw line under header
     einkDisplay->drawHorizontalLine(0, HEADER_HEIGHT, SCREEN_WIDTH);

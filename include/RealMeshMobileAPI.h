@@ -43,6 +43,8 @@ public:
     void notifyDelivery(uint32_t messageId, const String& to, bool delivered);
     // This node sent an SOS (from its button or from the app)
     void notifySosSent(uint32_t messageId, const String& text);
+    // Battery warning level changed (low, critical, or back to ok)
+    void notifyBattery();
     
     // JSON API methods
     String processJsonCommand(const String& jsonStr);

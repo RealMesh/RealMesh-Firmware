@@ -133,6 +133,7 @@ public:
     void updateBatteryLevel();
     uint8_t getBatteryPercentage() const { return batteryPercentage; }
     float getBatteryVoltage() const { return batteryVoltage; }
+    bool isBatteryPresent() const { return batteryPresent; }
     
     // Auto-refresh control
     void setAutoRefresh(bool enabled) { autoRefreshEnabled = enabled; }
@@ -185,6 +186,9 @@ private:
     uint8_t batteryPercentage;
     float batteryVoltage;
     uint32_t lastBatteryUpdate;
+    bool batteryPresent;
+    bool batteryLow;
+    String batteryText() const;
     
     // Drawing methods
     void drawHeader();

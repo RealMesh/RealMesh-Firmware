@@ -1,6 +1,7 @@
 // Host-side tests for RealMesh protocol logic (packet format, duplicate
 // detection, flood routing). Runs on a PC with no radio:  ./run.sh
 #include "Arduino.h"
+#include "RealMeshBattery.h"
 #include "RealMeshInbox.h"
 #include "RealMeshPacket.h"
 #include "RealMeshRouter.h"
@@ -566,6 +567,39 @@ static void testEmergencyRepeatsShownOnce() {
     CHECK(sim.countTx(a, MSG_DATA) == 3);   // stops after the repeats
 }
 
+static void testBattery() {
+    CHECK(lipoPercentFromMv(4300) == 100);
+    CHECK(lipoPercentFromMv(4200) == 100);
+    CHECK(lipoPercentFromMv(3800) == 50);
+    CHECK(lipoPercentFromMv(3775) == 45);
+    CHECK(lipoPercentFromMv(3300) == 0);
+    CHECK(lipoPercentFromMv(3000) == 0);
+    uint8_t last = 100;
+    bool falling = true;
+    for (uint32_t mv = 4200; mv >= 3300; mv -= 10) {
+        uint8_t p = lipoPercentFromMv(mv);
+        if (p > last) falling = false;
+        last = p;
+    }
+    CHECK(falling);
+
+    // Warnings: low at 20%, critical at 8%, cleared only 5% above
+    BatteryLevel level = BATTERY_OK;
+    level = nextBatteryLevel(level, 21); CHECK(level == BATTERY_OK);
+    level = nextBatteryLevel(level, 20); CHECK(level == BATTERY_LOW);
+    level = nextBatteryLevel(level, 23); CHECK(level == BATTERY_LOW);
+    level = nextBatteryLevel(level, 8);  CHECK(level == BATTERY_CRITICAL);
+    level = nextBatteryLevel(level, 12); CHECK(level == BATTERY_CRITICAL);
+    level = nextBatteryLevel(level, 14); CHECK(level == BATTERY_LOW);
+    level = nextBatteryLevel(level, 26); CHECK(level == BATTERY_OK);
+
+    BatteryFilter filter;
+    CHECK(filter.add(4000) == 4000);
+    CHECK(filter.add(3600) == 3900);
+    for (int i = 0; i < 40; i++) filter.add(3600);
+    CHECK(filter.value() >= 3600 && filter.value() <= 3602);
+}
+
 int main() {
     testRoundTrip();
     testRejectsOversizedPayloadLength();
@@ -590,6 +624,7 @@ int main() {
     testRefusesBadMessages();
     testKnownNodesList();
     testEmergencyRepeatsShownOnce();
+    testBattery();
     testInbox();
     testFrames();
 
