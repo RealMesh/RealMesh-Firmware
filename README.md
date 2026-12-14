@@ -32,6 +32,14 @@ ESP32-S3 firmware for RealMesh mesh networking nodes with LoRa radio and e-ink d
 - No periodic heartbeats: a node listens for 30 s, announces itself once, then
   only every 6 hours or when its name or role changes
 - Priority queue (emergency > direct > control > public), listen-before-talk (CAD)
+- Two roles: **client** (carried, saves battery) and **backbone** (fixed,
+  powered, relays for others). A client that hears a backbone node leaves the
+  first try of a flood to it
+- Routes on demand: with no known route, a node asks once (`ROUTE_REQUEST`);
+  the target or a backbone node that heard it recently answers, and every node
+  on the way learns the route. With no answer in 20 s the message is flooded
+- Protocol 3: 18-byte header, CRC-16 over the whole packet, messages up to
+  400 bytes sent in up to 4 parts
 
 See [ROADMAP.md](ROADMAP.md) for what is done and what comes next.
 
@@ -47,6 +55,10 @@ See [ROADMAP.md](ROADMAP.md) for what is done and what comes next.
 - Public channel "svet" (world/everyone) - broadcast to all nodes
 - Direct messaging between nodes (node@domain format)
 - Message queue and delivery tracking
+- Direct messages encrypted end to end (X25519 key exchange, AES-128-CCM).
+  Keys are pinned on first use; a changed key is reported, and both people can
+  compare a 12-digit security code (`code`)
+- Range test: a series of traceroutes to one node with loss and signal stats
 - CLI and BLE API interfaces
 
 ### 🔷 Bluetooth LE API
@@ -58,7 +70,8 @@ See [ROADMAP.md](ROADMAP.md) for what is done and what comes next.
 
 ### 🖥️ Serial CLI
 - Interactive command-line interface
-- Commands: `status`, `send`, `broadcast`, `scan`, `name`, `reboot`
+- Commands: `status`, `send`, `broadcast`, `scan`, `name`, `role`, `power`, `pin`,
+  `key`, `code`, `encrypt`, `trace`, `range`, `reboot` (see below)
 - Real-time logging and debugging
 - Node configuration
 
@@ -121,6 +134,25 @@ scan
 
 # Path to a node, with the signal on each hop
 trace deki@zemun
+
+# Role: client (carried) or backbone (fixed, powered, relays for others)
+role backbone
+
+# Power saving on client nodes: 80 MHz CPU, slower BLE advertising, no LED blink
+power save
+power full
+
+# Pairing PIN for the phone; "pin new" makes a new one, "forget" unpairs phones
+pin
+
+# Encryption: own key, security code with a node, forget a changed key, on/off
+key
+code deki@zemun
+forgetkey deki@zemun
+encrypt on
+
+# Range test: 20 traceroutes, one every 30 s ("range stop" ends it)
+range deki@zemun 20 30
 
 # Reboot device
 reboot
@@ -207,9 +239,17 @@ were already dropped (the node keeps 32).
 **Settings:**
 ```json
 {"command": "settings"}
-{"command": "setSettings", "txPower": 14, "stationary": true, "radioProfile": "medium"}
+{"command": "setSettings", "txPower": 14, "role": "backbone", "radioProfile": "medium", "encryptDirect": true, "powerSave": true}
 {"command": "reboot"}
 ```
+`role` is `client` or `backbone` (the older `stationary: true/false` still
+works). `powerSave` applies only to client nodes; the answer's
+`powerSaveActive` says whether it is in effect now.
+
+**Security code** of a node, to compare in person:
+`{"command": "security", "address": "deki@zemun"}` answers `haveKey`, `code`
+and `ownFingerprint`. Add `"forget": true` to drop a changed key, or
+`"request": true` to ask the node for its key now.
 `radioProfile` is `long` (SF12), `medium` (SF10) or `fast` (SF9), all at
 125 kHz, and applies after a restart (`rebootRequired: true`). Every node in
 a network must use the same profile.
@@ -262,6 +302,10 @@ acknowledgement after all retries, about two minutes).
 
 SOS sent from the node's button: `{"type": "sos", "id": 12345, "message": "SOS! ..."}`
 
+Key events: `{"type": "key", "peer": "deki@zemun", "event": "changed"}`;
+`event` is `learned`, `changed` (the node has a new key, check the security
+code) or `noAnswer` (no key came, the message waits).
+
 Battery level changed: `{"type": "battery", "level": "low", "percent": 18, "mv": 3655}`
 
 Traceroute result:
@@ -279,7 +323,11 @@ The **Web flasher** workflow (run it from the Actions tab, or push a `v*`
 tag) builds the firmware and publishes an install page on GitHub Pages,
 using ESP Web Tools. Turn Pages on once first: Settings > Pages > Source:
 GitHub Actions. The page keeps the node's name and settings unless you
-choose to erase. Every build also leaves `realmesh-full.bin` (whole flash
+choose to erase. It walks a newcomer through five steps: a browser check,
+picking the device and role, installing, a first setup over USB (name, place,
+role, pairing PIN, plus a console) and pairing the phone. The app link points
+to the RealMesh-Mobile Releases page, filled by that repository's
+**Release APK** workflow. Every build also leaves `realmesh-full.bin` (whole flash
 from 0x0, this erases settings) and `realmesh-ota.bin` (for updates from
 the app) as an artifact.
 
@@ -358,7 +406,10 @@ reboot
 - [x] Multi-hop route learning from ordinary traffic
 - [x] ACKs, retries and delivery status for personal messages
 - [x] EU duty-cycle budget, priority queue, listen-before-talk
-- [ ] Encryption
+- [x] Encryption of direct messages
+- [x] Client and backbone roles, routes on demand
+- [x] Long messages (up to 400 bytes), protocol 3
+- [x] BLE pairing PIN, range test, power saving on clients
 - [ ] Time synchronization
 
 ## Host Tests
