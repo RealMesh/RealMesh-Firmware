@@ -1,0 +1,52 @@
+name: Build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  host-tests:
+    name: Host tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run host tests
+        run: ./host-tests/run.sh
+
+  firmware:
+    name: Firmware (Heltec Wireless Paper)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.platformio
+            ~/.cache/pip
+          key: pio-${{ runner.os }}-${{ hashFiles('platformio.ini') }}
+      - name: Install PlatformIO
+        run: pip install --upgrade platformio
+      - name: Build
+        run: pio run -e heltec_wireless_paper
+      - name: Collect binaries
+        run: |
+          set -e
+          B=.pio/build/heltec_wireless_paper
+          mkdir -p dist
+          cp $B/firmware.bin dist/realmesh-ota.bin
+          BOOT_APP0=$(find ~/.platformio/packages -name boot_app0.bin | head -n 1)
+          python -m esptool --chip esp32s3 merge_bin -o dist/realmesh-full.bin \
+            --flash_mode dio --flash_freq 80m --flash_size 8MB \
+            0x0 $B/bootloader.bin 0x8000 $B/partitions.bin 0xe000 "$BOOT_APP0" 0x10000 $B/firmware.bin \
+            || ~/.platformio/penv/bin/python -m esptool --chip esp32s3 merge_bin -o dist/realmesh-full.bin \
+            --flash_mode dio --flash_freq 80m --flash_size 8MB \
+            0x0 $B/bootloader.bin 0x8000 $B/partitions.bin 0xe000 "$BOOT_APP0" 0x10000 $B/firmware.bin
+          ls -l dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: realmesh-firmware
+          path: dist/
