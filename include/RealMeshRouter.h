@@ -2,6 +2,7 @@
 #define REALMESH_ROUTER_H
 
 #include "RealMeshTypes.h"
+#include "RealMeshKeys.h"
 #include "RealMeshPacket.h"
 #include "RealMeshSeenCache.h"
 #include "RealMeshTxQueue.h"
@@ -77,7 +78,9 @@ public:
 
     // Queue a message. Returns its message ID, or 0 if it was refused
     // (too long, invalid address).
-    uint32_t sendDirectMessage(const NodeAddress& destination, const String& message);
+    // encrypted: only the destination can read it (see RealMeshKeys.h). If
+    // we don't have its key yet the message waits while we ask for it.
+    uint32_t sendDirectMessage(const NodeAddress& destination, const String& message, bool encrypted = false);
     uint32_t sendPublicMessage(const String& message);
     // An emergency broadcast can be sent again `repeats` times, every
     // RM_SOS_REPEAT_INTERVAL_MS, as new copies of the same message: nodes
@@ -100,9 +103,19 @@ public:
 
     // Longest text that can be sent to this destination (longer than one
     // packet: long texts go out in parts)
-    size_t maxMessageLength(const NodeAddress& destination) const;
+    size_t maxMessageLength(const NodeAddress& destination, bool encrypted = false) const;
     // Longest text that fits in one packet
-    size_t singlePacketLength(const NodeAddress& destination) const;
+    size_t singlePacketLength(const NodeAddress& destination, bool encrypted = false) const;
+
+    // Encryption keys (optional; without them messages can't be encrypted)
+    enum KeyEvent { KEY_LEARNED, KEY_CHANGED, KEY_NO_ANSWER };
+    typedef std::function<void(const NodeAddress& peer, KeyEvent event)> OnKeyEvent;
+    void setKeys(RealMeshKeys* store) { keys = store; }
+    void setKeyCallback(OnKeyEvent callback) { keyCallback = callback; }
+    // Ask a node for its key now (also done automatically before the first
+    // encrypted message)
+    bool requestKey(const NodeAddress& peer);
+    size_t getWaitingForKeyCount() const { return keyWaits.size(); }
 
     // Routing table
     void addRoute(const NodeAddress& destination, const NodeAddress& nextHop, uint8_t hopCount,
@@ -196,8 +209,28 @@ private:
     };
     std::vector<PartGroup> partGroups;
     uint16_t nextPartGroup = 0;
-    uint32_t sendInParts(const NodeAddress& destination, const String& message,
-                         MessagePriority priority, bool trackDelivery);
+    std::vector<MessagePacket> buildPackets(const NodeAddress& destination, const String& message,
+                                            MessagePriority priority, bool encrypted);
+    uint32_t sendPackets(std::vector<MessagePacket>& packets, bool trackDelivery);
+    bool sealPacket(MessagePacket& packet) const;
+
+    RealMeshKeys* keys = nullptr;
+    OnKeyEvent keyCallback;
+    struct KeyWait {
+        NodeAddress peer;
+        std::vector<MessagePacket> packets;   // built, not sealed yet
+        uint32_t deadline;
+        uint8_t requests;
+    };
+    std::vector<KeyWait> keyWaits;
+    uint32_t lastKeyRequestMs = 0;
+    NodeAddress lastKeyRequestPeer;
+    void sendKeyPacket(const NodeAddress& peer, MessageType type);
+    void handleKeyPacket(const MessagePacket& packet);
+    void handleEncryptedData(const MessagePacket& packet, int16_t rssi, float snr);
+    void learnKey(const NodeAddress& peer, const uint8_t* key);
+    void processKeyWaits(uint32_t now);
+    void releaseKeyWait(const NodeAddress& peer, bool send);
     void reportDelivery(uint32_t messageId, const NodeAddress& destination, DeliveryState state);
     std::vector<PendingRepeat> pendingRepeats;
     uint8_t spreadingFactor = RM_SPREADING_FACTOR;

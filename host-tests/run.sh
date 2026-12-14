@@ -6,6 +6,7 @@ cd "$(dirname "$0")"
 mkdir -p build
 ${CXX:-g++} -std=gnu++17 -Wall -Wextra -Wno-unused-parameter -fsanitize=address,undefined -g \
     -I stubs -I ../include \
-    test_main.cpp ../src/RealMeshPacket.cpp ../src/RealMeshRouter.cpp \
+    -DREALMESH_HOST test_main.cpp ../src/RealMeshPacket.cpp ../src/RealMeshRouter.cpp \
+    ../src/RealMeshKeys.cpp ../src/RealMeshCrypto.cpp -lcrypto \
     -o build/realmesh_host_tests
 ./build/realmesh_host_tests

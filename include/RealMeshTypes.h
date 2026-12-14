@@ -21,7 +21,9 @@ enum MessageType : uint8_t {
     MSG_ROUTE_REPLY = 0x07,
     MSG_NAME_CONFLICT = 0x08,
     MSG_TRACE = 0x09,          // traceroute request: each relay adds itself and its link quality
-    MSG_TRACE_REPLY = 0x0A     // traceroute answer: the path there, then the path back
+    MSG_TRACE_REPLY = 0x0A,    // traceroute answer: the path there, then the path back
+    MSG_KEY_REQUEST = 0x0B,    // "here is my public key, send me yours" (RealMeshKeys.h)
+    MSG_KEY_REPLY = 0x0C       // the answer: the other node's public key
 };
 
 // Message Priority

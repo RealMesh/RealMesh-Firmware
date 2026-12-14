@@ -19,6 +19,7 @@ struct ReceivedMessage {
     String text;
     bool isPublic;         // sent to "svet" (everyone)
     bool isEmergency;
+    bool isEncrypted;      // only this node could read it
     uint8_t hops;          // 1 = heard straight from the sender
     int16_t rssi;
     float snr;
@@ -74,6 +75,17 @@ public:
     uint32_t sendSOS();
     String buildSosText();
     size_t maxMessageLength(const String& targetAddress);
+
+    // Encrypted direct messages
+    String keyFingerprint() const { return RealMeshKeys::fingerprint(keys.ownPublic()); }
+    // Code both owners can compare to be sure nobody is in between ("" = no key yet)
+    String securityCode(const String& address);
+    bool hasKeyFor(const String& address);
+    bool forgetKey(const String& address);
+    bool requestKey(const String& address);
+    size_t knownKeyCount() const { return keys.peerCount(); }
+    typedef std::function<void(const String& peer, const String& event)> OnKeyEvent;
+    void setOnKeyEvent(OnKeyEvent callback) { keyEventCallback = callback; }
     // Why the last send was refused (empty if it wasn't)
     String getLastSendError() const { return lastSendError; }
     
@@ -111,6 +123,11 @@ private:
     RealMeshRadio* radio;
     RealMeshRouter* router;
     RealMeshReassembler reassembler;   // parts of long messages being received
+    RealMeshKeys keys;
+    OnKeyEvent keyEventCallback;
+    void loadKeys();
+    void savePeerKeys();
+    NodeAddress resolveAddress(const String& address);
     Preferences preferences;
     
     // Node identity

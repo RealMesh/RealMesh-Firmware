@@ -52,6 +52,7 @@ void RealMeshRouter::loop() {
     processDeliveries(now);
     processRepeats(now);
     processTraces(now);
+    processKeyWaits(now);
     txQueue.dropExpired(now, RM_MESSAGE_MAX_AGE);
     pumpTxQueue(now);
 
@@ -96,6 +97,10 @@ bool RealMeshRouter::processIncomingPacket(const MessagePacket& packet, int16_t 
     if (isPacketForUs(packet)) {
         switch (packet.header.messageType) {
             case MSG_DATA:
+                if ((packet.header.routingFlags & ROUTE_ENCRYPTED) && !isBroadcast(packet)) {
+                    handleEncryptedData(packet, rssi, snr);
+                    return false;
+                }
                 handleDataMessage(packet, rssi, snr);
                 // Broadcasts are for everyone: deliver, then pass them on
                 return isBroadcast(packet) ? queueRelay(packet, rssi, snr) : false;
@@ -111,6 +116,10 @@ bool RealMeshRouter::processIncomingPacket(const MessagePacket& packet, int16_t 
                 return false;
             case MSG_TRACE_REPLY:
                 handleTraceReply(packet, rssi, snr);
+                return false;
+            case MSG_KEY_REQUEST:
+            case MSG_KEY_REPLY:
+                handleKeyPacket(packet);
                 return false;
             default:
                 // Control, route and name-conflict messages: phase 2 (ROADMAP.md)
@@ -185,6 +194,115 @@ void RealMeshRouter::handleDataMessage(const MessagePacket& packet, int16_t rssi
     if (messageCallback) {
         messageCallback(packet, rssi, snr);
     }
+}
+
+// ----------------------------------------------------------------------------
+// Keys for encrypted direct messages
+// ----------------------------------------------------------------------------
+
+void RealMeshRouter::sendKeyPacket(const NodeAddress& peer, MessageType type) {
+    if (!keys || !keys->ready()) return;
+    MessagePacket packet = RealMeshPacket::createDataPacket(ownAddress, peer, "", PRIORITY_DIRECT);
+    packet.header.messageType = type;
+    memcpy(packet.payload, keys->ownPublic(), RealMeshCrypto::KEY_SIZE);
+    packet.header.payloadLength = RealMeshCrypto::KEY_SIZE;
+    originate(packet, false);
+    if (type == MSG_KEY_REQUEST) {
+        lastKeyRequestMs = millis();
+        lastKeyRequestPeer = peer;
+    }
+}
+
+bool RealMeshRouter::requestKey(const NodeAddress& peer) {
+    if (!keys || !keys->ready() || !peer.isValid()) return false;
+    sendKeyPacket(peer, MSG_KEY_REQUEST);
+    return true;
+}
+
+void RealMeshRouter::learnKey(const NodeAddress& peer, const uint8_t* key) {
+    RealMeshKeys::LearnResult result = keys->learn(peer, key);
+    if (result == RealMeshKeys::KEY_NEW) {
+        Serial.printf("[ROUTER] Key of %s: %s\n", peer.getFullAddress().c_str(),
+                      RealMeshKeys::fingerprint(key).c_str());
+        if (keyCallback) keyCallback(peer, KEY_LEARNED);
+    } else if (result == RealMeshKeys::KEY_CHANGED) {
+        // Someone with this node's ID sent another key: refuse it
+        Serial.printf("[ROUTER] Key of %s CHANGED, refused\n", peer.getFullAddress().c_str());
+        if (keyCallback) keyCallback(peer, KEY_CHANGED);
+    }
+}
+
+void RealMeshRouter::handleKeyPacket(const MessagePacket& packet) {
+    if (!keys || !keys->ready() || packet.header.payloadLength < RealMeshCrypto::KEY_SIZE) return;
+    // Retry copies of the same request get one answer
+    if (deliveredMessages.checkAndRemember(packet.source.uuid.bytes, RM_UUID_LENGTH,
+                                           packet.header.messageId, millis())) {
+        return;
+    }
+    learnKey(packet.source, packet.payload);
+    if (packet.header.messageType == MSG_KEY_REQUEST) {
+        sendKeyPacket(packet.source, MSG_KEY_REPLY);
+    }
+    if (keys->hasKey(packet.source) &&
+        memcmp(keys->peerKey(packet.source), packet.payload, RealMeshCrypto::KEY_SIZE) == 0) {
+        releaseKeyWait(packet.source, true);
+    } else {
+        releaseKeyWait(packet.source, false);
+    }
+}
+
+void RealMeshRouter::releaseKeyWait(const NodeAddress& peer, bool send) {
+    for (size_t i = 0; i < keyWaits.size(); i++) {
+        if (!(keyWaits[i].peer.uuid == peer.uuid) &&
+            keyWaits[i].peer.getFullAddress() != peer.getFullAddress()) continue;
+        KeyWait wait = keyWaits[i];
+        keyWaits.erase(keyWaits.begin() + i);
+        if (send) {
+            // The UUID is only known now: the packets were built with the
+            // address the user typed
+            for (auto& p : wait.packets) p.destination = peer;
+            sendPackets(wait.packets, true);
+        } else {
+            for (const auto& p : wait.packets) reportDelivery(p.header.messageId, wait.peer, DELIVERY_FAILED);
+        }
+        return;
+    }
+}
+
+void RealMeshRouter::processKeyWaits(uint32_t now) {
+    for (size_t i = 0; i < keyWaits.size();) {
+        KeyWait& wait = keyWaits[i];
+        if ((int32_t)(now - wait.deadline) < 0) { i++; continue; }
+        if (wait.requests < RM_KEY_REQUESTS) {
+            wait.requests++;
+            wait.deadline = now + RM_KEY_WAIT_MS;
+            sendKeyPacket(wait.peer, MSG_KEY_REQUEST);
+            i++;
+            continue;
+        }
+        KeyWait gone = wait;
+        keyWaits.erase(keyWaits.begin() + i);
+        Serial.printf("[ROUTER] No key from %s, message not sent\n", gone.peer.getFullAddress().c_str());
+        if (keyCallback) keyCallback(gone.peer, KEY_NO_ANSWER);
+        for (const auto& p : gone.packets) reportDelivery(p.header.messageId, gone.peer, DELIVERY_FAILED);
+    }
+}
+
+void RealMeshRouter::handleEncryptedData(const MessagePacket& packet, int16_t rssi, float snr) {
+    MessagePacket plain = packet;
+    int length = keys ? keys->open(plain, plain.payload, plain.header.payloadLength) : -1;
+    if (length < 0) {
+        // Not for our key, or we lost theirs: no ACK, so the sender learns
+        // it wasn't read. Ask for their key (not more than once a minute).
+        Serial.printf("[ROUTER] Can't read encrypted message from %s\n", packet.source.getFullAddress().c_str());
+        if (keys && !keys->hasKey(packet.source) &&
+            (millis() - lastKeyRequestMs > 60000 || lastKeyRequestPeer.getFullAddress() != packet.source.getFullAddress())) {
+            sendKeyPacket(packet.source, MSG_KEY_REQUEST);
+        }
+        return;
+    }
+    plain.header.payloadLength = (uint8_t)length;
+    handleDataMessage(plain, rssi, snr);
 }
 
 void RealMeshRouter::handleAnnounce(const MessagePacket& packet) {
@@ -287,65 +405,126 @@ bool RealMeshRouter::queueRelay(const MessagePacket& packet, int16_t rssi, float
 // Outgoing
 // ----------------------------------------------------------------------------
 
-uint32_t RealMeshRouter::sendDirectMessage(const NodeAddress& destination, const String& message) {
+uint32_t RealMeshRouter::sendDirectMessage(const NodeAddress& destination, const String& message, bool encrypted) {
     if (!destination.isValid() || destination.getFullAddress() == ownAddress.getFullAddress()) {
         Serial.println("[ROUTER] Invalid destination");
         return 0;
     }
-    if (message.isEmpty() || message.length() > maxMessageLength(destination)) {
-        Serial.printf("[ROUTER] Message length %d not allowed (max %d)\n",
-                      message.length(), maxMessageLength(destination));
+    if (encrypted && !(keys && keys->ready())) {
+        Serial.println("[ROUTER] No keys, can't encrypt");
         return 0;
     }
-    if (message.length() > singlePacketLength(destination)) {
-        return sendInParts(destination, message, PRIORITY_DIRECT, true);
+    if (message.isEmpty() || message.length() > maxMessageLength(destination, encrypted)) {
+        Serial.printf("[ROUTER] Message length %d not allowed (max %d)\n",
+                      message.length(), maxMessageLength(destination, encrypted));
+        return 0;
     }
+    // The user types a name; keys belong to the node's UUID, which we know
+    // once we have heard from it
+    NodeAddress target = destination;
+    bool noUuid = true;
+    for (int i = 0; i < RM_UUID_LENGTH; i++) if (target.uuid.bytes[i]) noUuid = false;
+    if (noUuid) {
+        RoutingEntry* route = findRoute(destination);
+        if (route) target.uuid = route->destination.uuid;
+    }
+    std::vector<MessagePacket> packets = buildPackets(target, message, PRIORITY_DIRECT, encrypted);
+    if (packets.empty()) return 0;
 
-    MessagePacket packet = RealMeshPacket::createDataPacket(ownAddress, destination, message, PRIORITY_DIRECT);
-    return originate(packet, true);
+    size_t waiting = 0;
+    for (const auto& w : keyWaits) waiting += w.packets.size();
+    if (packets.size() > 1 && pendingDeliveries.size() + waiting + packets.size() > RM_MAX_PENDING_DELIVERIES) {
+        Serial.println("[ROUTER] Too many messages waiting for delivery");
+        return 0;
+    }
+    if (packets.size() > 1) {
+        PartGroup group = {packets[0].header.messageId, destination, {}, false};
+        for (const auto& p : packets) group.waiting.push_back(p.header.messageId);
+        if (partGroups.size() >= RM_MAX_PENDING_DELIVERIES) partGroups.erase(partGroups.begin());
+        partGroups.push_back(group);
+    }
+    uint32_t id = packets[0].header.messageId;
+
+    if (encrypted && !keys->hasKey(target)) {
+        // Park the message until the destination tells us its key
+        for (auto& w : keyWaits) {
+            if (w.peer.uuid == destination.uuid && w.peer.getFullAddress() == destination.getFullAddress()) {
+                w.packets.insert(w.packets.end(), packets.begin(), packets.end());
+                return id;
+            }
+        }
+        if (keyWaits.size() >= RM_MAX_PENDING_DELIVERIES) {
+            for (const auto& p : packets) reportDelivery(p.header.messageId, destination, DELIVERY_FAILED);
+            return id;
+        }
+        keyWaits.push_back({destination, packets, millis() + RM_KEY_WAIT_MS, 1});
+        sendKeyPacket(destination, MSG_KEY_REQUEST);
+        Serial.printf("[ROUTER] Asking %s for its key first\n", destination.getFullAddress().c_str());
+        return id;
+    }
+    return sendPackets(packets, true) ? id : 0;
 }
 
 uint32_t RealMeshRouter::sendPublicMessage(const String& message) {
     NodeAddress broadcast = {};  // Empty address = whole network ("svet")
     if (message.isEmpty() || message.length() > maxMessageLength(broadcast)) return 0;
-    if (message.length() > singlePacketLength(broadcast)) {
-        return sendInParts(broadcast, message, PRIORITY_PUBLIC, false);
+    std::vector<MessagePacket> packets = buildPackets(broadcast, message, PRIORITY_PUBLIC, false);
+    if (packets.empty()) return 0;
+    if (packets.size() > 1) {
+        Serial.printf("[ROUTER] Long message %08x in %u parts\n", packets[0].header.messageId,
+                      (unsigned)packets.size());
     }
-    MessagePacket packet = RealMeshPacket::createDataPacket(ownAddress, broadcast, message, PRIORITY_PUBLIC);
-    return originate(packet, false);
+    return sendPackets(packets, false);
 }
 
-uint32_t RealMeshRouter::sendInParts(const NodeAddress& destination, const String& message,
-                                     MessagePriority priority, bool trackDelivery) {
-    size_t chunk = singlePacketLength(destination) - RealMeshSegment::HEADER_SIZE;
-    std::vector<String> parts = RealMeshSegment::split(message, chunk);
-    if (parts.empty()) return 0;
-    if (trackDelivery && pendingDeliveries.size() + parts.size() > RM_MAX_PENDING_DELIVERIES) {
-        Serial.println("[ROUTER] Too many messages waiting for delivery");
-        return 0;
+std::vector<MessagePacket> RealMeshRouter::buildPackets(const NodeAddress& destination, const String& message,
+                                                        MessagePriority priority, bool encrypted) {
+    std::vector<MessagePacket> packets;
+    size_t single = singlePacketLength(destination, encrypted);
+    if (message.length() <= single) {
+        packets.push_back(RealMeshPacket::createDataPacket(ownAddress, destination, message, priority, encrypted));
+        return packets;
     }
+    if (single <= RealMeshSegment::HEADER_SIZE) return packets;
+    std::vector<String> parts = RealMeshSegment::split(message, single - RealMeshSegment::HEADER_SIZE);
+    if (parts.empty()) return packets;
 
     uint16_t group = nextPartGroup++;
     if (randomSource) group = (uint16_t)randomSource(65536);
-    PartGroup tracked = {0, destination, {}, false};
     for (size_t i = 0; i < parts.size(); i++) {
-        MessagePacket packet = RealMeshPacket::createDataPacket(ownAddress, destination, parts[i], priority);
+        MessagePacket packet = RealMeshPacket::createDataPacket(ownAddress, destination, parts[i], priority, encrypted);
         size_t length = packet.header.payloadLength;
         memmove(packet.payload + RealMeshSegment::HEADER_SIZE, packet.payload, length);
         RealMeshSegment::writeHeader(packet.payload, group, (uint8_t)i, (uint8_t)parts.size());
         packet.header.payloadLength = (uint8_t)(length + RealMeshSegment::HEADER_SIZE);
         packet.header.routingFlags |= ROUTE_SEGMENT;
+        packets.push_back(packet);
+    }
+    return packets;
+}
+
+bool RealMeshRouter::sealPacket(MessagePacket& packet) const {
+    if (!(packet.header.routingFlags & ROUTE_ENCRYPTED)) return true;
+    if (!keys) return false;
+    size_t capacity = RealMeshPacket::maxPayloadFor(packet.source, packet.destination);
+    size_t sealed = keys->seal(packet, packet.payload, packet.header.payloadLength, capacity);
+    if (!sealed) return false;
+    packet.header.payloadLength = (uint8_t)sealed;
+    return true;
+}
+
+uint32_t RealMeshRouter::sendPackets(std::vector<MessagePacket>& packets, bool trackDelivery) {
+    uint32_t first = 0;
+    for (size_t i = 0; i < packets.size(); i++) {
+        MessagePacket& packet = packets[i];
+        if (!sealPacket(packet)) {
+            if (trackDelivery) reportDelivery(packet.header.messageId, packet.destination, DELIVERY_FAILED);
+            continue;
+        }
         uint32_t id = originate(packet, trackDelivery);
-        if (!id) return 0;
-        if (i == 0) tracked.messageId = id;
-        tracked.waiting.push_back(id);
+        if (i == 0) first = id;
     }
-    Serial.printf("[ROUTER] Long message %08x in %u parts\n", tracked.messageId, (unsigned)parts.size());
-    if (trackDelivery) {
-        if (partGroups.size() >= RM_MAX_PENDING_DELIVERIES) partGroups.erase(partGroups.begin());
-        partGroups.push_back(tracked);
-    }
-    return tracked.messageId;
+    return first;
 }
 
 void RealMeshRouter::reportDelivery(uint32_t messageId, const NodeAddress& destination, DeliveryState state) {
@@ -549,12 +728,14 @@ bool RealMeshRouter::sendAnnounce() {
     return true;
 }
 
-size_t RealMeshRouter::singlePacketLength(const NodeAddress& destination) const {
-    return RealMeshPacket::maxPayloadFor(ownAddress, destination);
+size_t RealMeshRouter::singlePacketLength(const NodeAddress& destination, bool encrypted) const {
+    size_t room = RealMeshPacket::maxPayloadFor(ownAddress, destination);
+    if (!encrypted) return room;
+    return room > RealMeshKeys::OVERHEAD ? room - RealMeshKeys::OVERHEAD : 0;
 }
 
-size_t RealMeshRouter::maxMessageLength(const NodeAddress& destination) const {
-    size_t single = singlePacketLength(destination);
+size_t RealMeshRouter::maxMessageLength(const NodeAddress& destination, bool encrypted) const {
+    size_t single = singlePacketLength(destination, encrypted);
     if (single <= RealMeshSegment::HEADER_SIZE) return single;
     size_t inParts = RM_MAX_MESSAGE_PARTS * (single - RealMeshSegment::HEADER_SIZE);
     size_t longest = std::min(inParts, (size_t)RM_MAX_MESSAGE_LENGTH);

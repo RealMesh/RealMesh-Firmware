@@ -7,6 +7,7 @@
 #include "RealMeshInbox.h"
 #include "RealMeshPacket.h"
 #include "RealMeshSegments.h"
+#include "RealMeshKeys.h"
 #include "RealMeshRouter.h"
 #include "RealMeshSeenCache.h"
 #include "RealMeshAirtime.h"
@@ -256,6 +257,8 @@ struct SimNode {
     std::vector<std::pair<uint32_t, DeliveryState>> deliveries;
     std::vector<MessagePacket> transmitted;
     RealMeshReassembler parts;   // what RealMeshNode does with long messages
+    RealMeshKeys keys;
+    std::vector<std::pair<String, RealMeshRouter::KeyEvent>> keyEvents;
     bool online = true;
 };
 
@@ -300,6 +303,11 @@ struct Sim {
         n->router->setRandomSource([this](uint32_t upper) {
             rngState = rngState * 1664525u + 1013904223u;
             return (rngState >> 8) % upper;
+        });
+        n->keys.begin();
+        n->router->setKeys(&n->keys);
+        n->router->setKeyCallback([raw](const NodeAddress& peer, RealMeshRouter::KeyEvent e) {
+            raw->keyEvents.push_back({peer.getFullAddress(), e});
         });
         n->router->begin();
         nodes.push_back(std::move(n));
@@ -816,6 +824,188 @@ static void testLongDirectMessage() {
     CHECK(sim[a].router->getPendingDeliveryCount() == 0);
 }
 
+// ---------------------------------------------------------------------------
+// Encrypted direct messages
+// ---------------------------------------------------------------------------
+
+static std::vector<uint8_t> fromHex(const char* hex) {
+    std::vector<uint8_t> out;
+    for (size_t i = 0; hex[i] && hex[i + 1]; i += 2) {
+        unsigned v;
+        sscanf(hex + i, "%2x", &v);
+        out.push_back((uint8_t)v);
+    }
+    return out;
+}
+
+static void testCryptoVectors() {
+    // RFC 7748 section 6.1
+    auto alicePriv = fromHex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
+    auto alicePub = fromHex("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a");
+    auto bobPriv = fromHex("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb");
+    auto bobPub = fromHex("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f");
+    auto shared = fromHex("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742");
+    uint8_t out[32];
+    CHECK(RealMeshCrypto::publicKey(alicePriv.data(), out) && memcmp(out, alicePub.data(), 32) == 0);
+    CHECK(RealMeshCrypto::publicKey(bobPriv.data(), out) && memcmp(out, bobPub.data(), 32) == 0);
+    CHECK(RealMeshCrypto::sharedSecret(alicePriv.data(), bobPub.data(), out) && memcmp(out, shared.data(), 32) == 0);
+    CHECK(RealMeshCrypto::sharedSecret(bobPriv.data(), alicePub.data(), out) && memcmp(out, shared.data(), 32) == 0);
+    uint8_t zero[32] = {0};
+    CHECK(!RealMeshCrypto::sharedSecret(alicePriv.data(), zero, out));   // bad peer key
+
+    // SHA-256("abc")
+    RealMeshCrypto::sha256((const uint8_t*)"abc", 3, out);
+    CHECK(memcmp(out, fromHex("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad").data(), 32) == 0);
+
+    // AES-128-CCM, 13-byte nonce, 8-byte tag: RFC 3610 packet vector #2
+    auto key = fromHex("C0C1C2C3C4C5C6C7C8C9CACBCCCDCECF");
+    auto nonce = fromHex("00000004030201A0A1A2A3A4A5");
+    auto aad = fromHex("0001020304050607");
+    auto plain = fromHex("08090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F");
+    auto expected = fromHex("72C91A36E135F8CF291CA894085C87E3CC15C439C9E43A3BA091D56E10400916");
+    std::vector<uint8_t> sealed(plain.size() + 8);
+    CHECK(RealMeshCrypto::seal(key.data(), nonce.data(), aad.data(), aad.size(), plain.data(), plain.size(), sealed.data()));
+    CHECK(sealed == expected);
+    std::vector<uint8_t> back(plain.size());
+    CHECK(RealMeshCrypto::open(key.data(), nonce.data(), aad.data(), aad.size(), sealed.data(), plain.size(), back.data()));
+    CHECK(back == plain);
+    sealed[3] ^= 1;
+    CHECK(!RealMeshCrypto::open(key.data(), nonce.data(), aad.data(), aad.size(), sealed.data(), plain.size(), back.data()));
+}
+
+static void testKeysSealOpen() {
+    NodeAddress a = makeNode("ana", "beograd", 1), b = makeNode("bora", "beograd", 2);
+    NodeAddress mallory = makeNode("bora", "beograd", 2);   // same name and UUID as Bora
+    RealMeshKeys ka, kb, km;
+    CHECK(ka.begin() && kb.begin() && km.begin());
+    CHECK(ka.learn(b, kb.ownPublic()) == RealMeshKeys::KEY_NEW);
+    CHECK(kb.learn(a, ka.ownPublic()) == RealMeshKeys::KEY_NEW);
+    CHECK(ka.learn(b, kb.ownPublic()) == RealMeshKeys::KEY_SAME);
+    CHECK(ka.learn(mallory, km.ownPublic()) == RealMeshKeys::KEY_CHANGED);   // pinned
+    CHECK(ka.pairCode(b) == kb.pairCode(a) && ka.pairCode(b).length() == 14);
+    CHECK(RealMeshKeys::fingerprint(ka.ownPublic()) != RealMeshKeys::fingerprint(kb.ownPublic()));
+
+    MessagePacket p = RealMeshPacket::createDataPacket(a, b, "tajna poruka", PRIORITY_DIRECT, true);
+    size_t n = ka.seal(p, p.payload, p.header.payloadLength, RM_MAX_PAYLOAD_SIZE);
+    CHECK(n == 12 + RealMeshKeys::OVERHEAD);
+    CHECK(memmem(p.payload, n, "tajna", 5) == nullptr);
+    p.header.payloadLength = (uint8_t)n;
+
+    // Goes over the air and is read on the other side
+    MessagePacket q;
+    CHECK(RealMeshPacket::deserialize(RealMeshPacket::serialize(p), q));
+    MessagePacket r = q;
+    int plain = kb.open(r, r.payload, r.header.payloadLength);
+    CHECK(plain == 12 && memcmp(r.payload, "tajna poruka", 12) == 0);
+
+    // Someone else's key can't read it; changed bytes or addresses are caught
+    RealMeshKeys kc;
+    kc.begin();
+    kc.learn(a, ka.ownPublic());
+    r = q;
+    CHECK(kc.open(r, r.payload, r.header.payloadLength) < 0);
+    r = q;
+    r.payload[6] ^= 0x20;
+    CHECK(kb.open(r, r.payload, r.header.payloadLength) < 0);
+    r = q;
+    r.destination.nodeId = "ceca";
+    CHECK(kb.open(r, r.payload, r.header.payloadLength) < 0);
+    r = q;
+    r.header.messageId ^= 1;
+    CHECK(kb.open(r, r.payload, r.header.payloadLength) < 0);
+
+    // Keys survive a restart
+    std::vector<uint8_t> saved = kb.savePeers();
+    RealMeshKeys kb2;
+    kb2.begin(kb.ownPrivate());
+    kb2.loadPeers(saved.data(), saved.size());
+    r = q;
+    CHECK(kb2.open(r, r.payload, r.header.payloadLength) == 12);
+    CHECK(kb2.forget(a) && !kb2.hasKey(a));
+}
+
+static bool airContains(SimNode& n, const char* text) {
+    for (auto& p : n.transmitted) {
+        if (memmem(p.payload, p.header.payloadLength, text, strlen(text))) return true;
+    }
+    return false;
+}
+
+static void testEncryptedDirectMessage() {
+    Sim sim;
+    int a = sim.add("ana", "beograd", 1), b = sim.add("bora", "beograd", 2), c = sim.add("ceca", "zemun", 3);
+    sim.link(a, b); sim.link(b, c);
+
+    // A doesn't know C's key: it asks, C answers, then the message goes
+    NodeAddress typed;                 // what the user typed: no UUID
+    typed.nodeId = "ceca"; typed.subdomain = "zemun";
+    uint32_t id = sim[a].router->sendDirectMessage(typed, "samo za Cecu", true);
+    CHECK(id != 0 && sim[a].router->getWaitingForKeyCount() == 1);
+    sim.run(30000);
+    CHECK(sim[a].router->getWaitingForKeyCount() == 0);
+    CHECK(sim[c].inbox.size() == 1 && sim[c].inbox[0].text == "samo za Cecu");
+    CHECK(sim[a].deliveries.size() == 1 && sim[a].deliveries[0].first == id &&
+          sim[a].deliveries[0].second == DELIVERY_DELIVERED);
+    CHECK(!airContains(sim[a], "Cecu") && !airContains(sim[b], "Cecu"));   // B relayed it unreadable
+    CHECK(sim[a].keys.hasKey(sim[c].address) && sim[c].keys.hasKey(sim[a].address));
+    CHECK(!sim[b].keys.hasKey(sim[a].address));
+    CHECK(sim[a].keys.pairCode(sim[c].address) == sim[c].keys.pairCode(sim[a].address));
+
+    // Second message: no key exchange, and a long one in parts
+    size_t keyPackets = sim.countTx(a, MSG_KEY_REQUEST);
+    std::string longText(350, 'z');
+    uint32_t id2 = sim[a].router->sendDirectMessage(typed, String(longText), true);
+    sim.run(60000);
+    CHECK(sim.countTx(a, MSG_KEY_REQUEST) == keyPackets);
+    CHECK(sim[c].inbox.size() == 2 && sim[c].inbox[1].text == String(longText));
+    CHECK(sim[a].deliveries.size() == 2 && sim[a].deliveries[1].first == id2 &&
+          sim[a].deliveries[1].second == DELIVERY_DELIVERED);
+
+    // C answers encrypted too, without asking for a key
+    sim[c].router->sendDirectMessage(sim[a].address, "vidim", true);
+    sim.run(20000);
+    CHECK(sim.countTx(c, MSG_KEY_REQUEST) == 0);
+    CHECK(sim[a].inbox.size() == 1 && sim[a].inbox[0].text == "vidim");
+}
+
+static void testEncryptionNoAnswerAndChangedKey() {
+    Sim sim;
+    int a = sim.add("ana", "beograd", 1), b = sim.add("bora", "beograd", 2);
+    sim.link(a, b);
+    sim[b].online = false;
+    uint32_t id = sim[a].router->sendDirectMessage(sim[b].address, "ima li koga", true);
+    sim.run(3 * RM_KEY_WAIT_MS);
+    CHECK(sim.countTx(a, MSG_KEY_REQUEST) == RM_KEY_REQUESTS);
+    CHECK(sim.countTx(a, MSG_DATA) == 0);                 // never sent unencrypted
+    CHECK(sim[a].deliveries.size() == 1 && sim[a].deliveries[0].first == id &&
+          sim[a].deliveries[0].second == DELIVERY_FAILED);
+    CHECK(!sim[a].keyEvents.empty() && sim[a].keyEvents.back().second == RealMeshRouter::KEY_NO_ANSWER);
+
+    // B comes back with a new key (as after a factory reset): A refuses it
+    // until the owner forgets the old one
+    sim[b].online = true;
+    RealMeshKeys old; old.begin();                         // pretend A knew an old key of B
+    sim[a].keys.learn(sim[b].address, old.ownPublic());
+    sim[a].deliveries.clear();
+    sim[a].router->sendDirectMessage(sim[b].address, "zdravo", true);
+    sim.run(20000);
+    CHECK(sim[b].inbox.empty());                          // sealed for the old key: B can't read it
+    CHECK(sim[a].deliveries.empty() || sim[a].deliveries[0].second == DELIVERY_FAILED);
+    sim.run(10 * 60 * 1000);
+    CHECK(sim[a].deliveries.size() == 1 && sim[a].deliveries[0].second == DELIVERY_FAILED);
+    // B asked for A's key; A answered, and on B's next request A learned
+    // B's real key is different and refused it
+    bool changed = false;
+    for (auto& e : sim[a].keyEvents) if (e.second == RealMeshRouter::KEY_CHANGED) changed = true;
+    CHECK(changed);
+
+    sim[a].keys.forget(sim[b].address);
+    sim[a].deliveries.clear();
+    sim[a].router->sendDirectMessage(sim[b].address, "sada", true);
+    sim.run(30000);
+    CHECK(sim[b].inbox.size() == 1 && sim[b].inbox[0].text == "sada");
+}
+
 int main() {
     testRoundTrip();
     testRejectsOversizedPayloadLength();
@@ -849,6 +1039,10 @@ int main() {
     testRangeTest();
     testSplitAndReassemble();
     testLongDirectMessage();
+    testCryptoVectors();
+    testKeysSealOpen();
+    testEncryptedDirectMessage();
+    testEncryptionNoAnswerAndChangedKey();
 
     printf("%d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;

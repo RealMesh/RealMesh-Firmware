@@ -49,6 +49,7 @@ public:
     void notifySosSent(uint32_t messageId, const String& text);
     // Battery warning level changed (low, critical, or back to ok)
     void notifyBattery();
+    void notifyKeyEvent(const String& peer, const String& event);
     // Pairing with a phone: the node shows its PIN while a phone pairs and
     // reports whether pairing worked. Called from loop(), not the BLE task.
     enum PairingEvent : uint8_t { PAIRING_NONE = 0, PAIRING_SHOW_PIN, PAIRING_OK, PAIRING_FAILED };
@@ -81,6 +82,7 @@ public:
     String otaStatus();
     String otaEnd();
     String forgetPhonesCommand();
+    String securityCommand(const JsonDocument& doc);
     // {"command":"rangeTest","target":"a@b","count":20,"interval":30} or {"stop":true}
     String rangeTestCommand(const JsonDocument& doc);
     // Same, for the serial console; returns a line to print

@@ -237,6 +237,15 @@ void setup() {
     }
   });
   
+  // Encryption keys: a changed key is worth a warning on the screen
+  meshNode->setOnKeyEvent([](const String& peer, const String& event) {
+    Serial.printf("Key %s: %s\n", event.c_str(), peer.c_str());
+    if (mobileAPI) mobileAPI->notifyKeyEvent(peer, event);
+    if (displayManager && event == "changed") {
+      displayManager->showTemporaryMessage("Kljuc promenjen!", peer, DISPLAY_MSG_WARNING, 8000);
+    }
+  });
+
   // Traceroute answers go to the serial console and the phone
   meshNode->setOnTraceResult([](uint32_t id, const NodeAddress& target, bool success,
                                 const std::vector<TraceHop>& forward, const std::vector<TraceHop>& back) {
@@ -455,6 +464,19 @@ void processCommand(const String& command) {
   } else if (cmd == "forget") {
     int n = mobileAPI ? mobileAPI->forgetPhones() : 0;
     Serial.printf("Forgot %d paired phone(s); each must enter the PIN again\n", n);
+  } else if (cmd == "key") {
+    Serial.printf("Encryption key %s, %u keys of other nodes, direct messages %s\n",
+                  meshNode->keyFingerprint().c_str(), (unsigned)meshNode->knownKeyCount(),
+                  RealMeshSettings::instance().encryptDirect() ? "encrypted" : "NOT encrypted");
+  } else if (cmd == "code") {
+    String code = meshNode->securityCode(args);
+    if (code.isEmpty()) Serial.println("No key for " + args + " yet (send it a message first)");
+    else Serial.println("Security code with " + args + ": " + code + " (must be the same on both nodes)");
+  } else if (cmd == "forgetkey") {
+    Serial.println(meshNode->forgetKey(args) ? "Forgot the key of " + args : "No key for " + args);
+  } else if (cmd == "encrypt") {
+    if (args == "on" || args == "off") RealMeshSettings::instance().setEncryptDirect(args == "on");
+    Serial.printf("Direct messages %s\n", RealMeshSettings::instance().encryptDirect() ? "encrypted" : "NOT encrypted");
   } else if (cmd == "scan") {
     scanNetwork();
   } else if (cmd == "reboot") {
@@ -491,6 +513,10 @@ void showHelp() {
   Serial.println("  pin               - Show the pairing PIN");
   Serial.println("  pin new|<6 digits> - New random PIN, or set one");
   Serial.println("  forget            - Forget all paired phones");
+  Serial.println("  key               - Own encryption key fingerprint");
+  Serial.println("  code <addr>       - Security code with a node (compare in person)");
+  Serial.println("  forgetkey <addr>  - Forget a node's key (after it was reset)");
+  Serial.println("  encrypt on|off    - Encrypt direct messages (default on)");
   Serial.println("");
   Serial.println("Messaging:");
   Serial.println("  send <addr> <msg> - Send message (use 'svet' for public)");

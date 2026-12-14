@@ -172,6 +172,16 @@ bool RealMeshNode::begin(const String& desiredNodeId, const String& desiredSubdo
                  (success ? ": " + String(forward.size()) + " hops there, " + String(back.size()) + " back" : ": no answer"));
         if (traceResultCallback) traceResultCallback(id, target, success, forward, back);
     });
+    loadKeys();
+    router->setKeys(&keys);
+    router->setKeyCallback([this](const NodeAddress& peer, RealMeshRouter::KeyEvent event) {
+        const char* name = event == RealMeshRouter::KEY_LEARNED ? "learned"
+                         : event == RealMeshRouter::KEY_CHANGED ? "changed" : "noAnswer";
+        if (event == RealMeshRouter::KEY_LEARNED) savePeerKeys();
+        logEvent(event == RealMeshRouter::KEY_CHANGED ? "WARNING" : "INFO",
+                 "Key " + String(name) + ": " + peer.getFullAddress());
+        if (keyEventCallback) keyEventCallback(peer.getFullAddress(), name);
+    });
     router->setRandomSource([](uint32_t upperBound) -> uint32_t {
         return upperBound ? esp_random() % upperBound : 0;
     });
@@ -285,12 +295,13 @@ uint32_t RealMeshNode::sendMessage(const String& targetAddress, const String& me
         lastSendError = "that is this node's own address";
         return 0;
     }
-    if (message.length() > router->maxMessageLength(target)) {
-        lastSendError = "message too long (max " + String(router->maxMessageLength(target)) + " bytes)";
+    bool encrypt = RealMeshSettings::instance().encryptDirect() && keys.ready();
+    if (message.length() > router->maxMessageLength(target, encrypt)) {
+        lastSendError = "message too long (max " + String(router->maxMessageLength(target, encrypt)) + " bytes)";
         return 0;
     }
     
-    uint32_t id = router->sendDirectMessage(target, message);
+    uint32_t id = router->sendDirectMessage(target, message, encrypt);
     if (!id) lastSendError = "message refused";
     return id;
 }
@@ -394,8 +405,10 @@ uint32_t RealMeshNode::sendSOS() {
 size_t RealMeshNode::maxMessageLength(const String& targetAddress) {
     if (!router) return 0;
     NodeAddress target;
-    if (!isPublicTarget(targetAddress)) target = parseAddress(targetAddress);
-    return router->maxMessageLength(target);
+    if (isPublicTarget(targetAddress)) return router->maxMessageLength(target);
+    target = parseAddress(targetAddress);
+    bool encrypt = RealMeshSettings::instance().encryptDirect() && keys.ready();
+    return router->maxMessageLength(target, encrypt);
 }
 
 void RealMeshNode::setStationary(bool stationary) {
@@ -820,11 +833,85 @@ void RealMeshNode::onRouterMessageForUs(const MessagePacket& packet, int16_t rss
     }
     message.isPublic = packet.destination.nodeId.isEmpty();
     message.isEmergency = packet.header.priority == PRIORITY_EMERGENCY;
+    message.isEncrypted = (packet.header.routingFlags & ROUTE_ENCRYPTED) != 0;
     message.hops = packet.header.hopCount + 1;
     message.rssi = rssi;
     message.snr = snr;
     message.receivedAtMs = millis();
     messageReceivedCallback(message);
+}
+
+// ----------------------------------------------------------------------------
+// Keys for encrypted direct messages ("rmkeys" in NVS)
+// ----------------------------------------------------------------------------
+
+void RealMeshNode::loadKeys() {
+    Preferences prefs;
+    uint8_t own[RealMeshCrypto::KEY_SIZE];
+    bool haveOwn = false;
+    if (prefs.begin("rmkeys", true)) {
+        haveOwn = prefs.getBytes("self", own, sizeof(own)) == sizeof(own);
+        prefs.end();
+    }
+    if (!haveOwn) {
+        RealMeshCrypto::randomBytes(own, sizeof(own));
+        if (prefs.begin("rmkeys", false)) {
+            prefs.putBytes("self", own, sizeof(own));
+            prefs.end();
+        }
+    }
+    if (!keys.begin(own)) {
+        logEvent("ERROR", "Encryption keys could not be set up");
+    }
+    memset(own, 0, sizeof(own));
+
+    if (prefs.begin("rmkeys", true)) {
+        size_t length = prefs.getBytesLength("peers");
+        if (length > 0 && length <= RealMeshKeys::MAX_PEERS * 40) {
+            std::vector<uint8_t> blob(length);
+            prefs.getBytes("peers", blob.data(), length);
+            keys.loadPeers(blob.data(), length);
+        }
+        prefs.end();
+    }
+    Serial.printf("[NODE] Key %s, %u peer keys\n", keyFingerprint().c_str(), (unsigned)keys.peerCount());
+}
+
+void RealMeshNode::savePeerKeys() {
+    Preferences prefs;
+    if (!prefs.begin("rmkeys", false)) return;
+    std::vector<uint8_t> blob = keys.savePeers();
+    if (blob.empty()) prefs.remove("peers");
+    else prefs.putBytes("peers", blob.data(), blob.size());
+    prefs.end();
+}
+
+NodeAddress RealMeshNode::resolveAddress(const String& address) {
+    NodeAddress target = parseAddress(address);
+    if (router && target.isValid()) {
+        RoutingEntry* route = router->findRoute(target);
+        if (route) target.uuid = route->destination.uuid;
+    }
+    return target;
+}
+
+String RealMeshNode::securityCode(const String& address) {
+    return keys.pairCode(resolveAddress(address));
+}
+
+bool RealMeshNode::hasKeyFor(const String& address) {
+    return keys.hasKey(resolveAddress(address));
+}
+
+bool RealMeshNode::forgetKey(const String& address) {
+    if (!keys.forget(resolveAddress(address))) return false;
+    savePeerKeys();
+    return true;
+}
+
+bool RealMeshNode::requestKey(const String& address) {
+    NodeAddress target = resolveAddress(address);
+    return router && target.isValid() && router->requestKey(target);
 }
 
 void RealMeshNode::onRouteUpdate(const String& update) {

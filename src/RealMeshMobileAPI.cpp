@@ -371,6 +371,8 @@ String RealMeshAPI::processJsonCommand(const String& jsonStr) {
         return rangeTestCommand(doc);
     } else if (command == "forgetPhones") {
         return forgetPhonesCommand();
+    } else if (command == "security") {
+        return securityCommand(doc);
     } else if (command == "otaAbort") {
         RealMeshOta::instance().abort("Cancelled from the app");
         return otaStatus();
@@ -481,6 +483,11 @@ String RealMeshAPI::sendMessage(const String& address, const String& message) {
     doc["to"] = isPublic ? "svet" : address;
     doc["channel"] = isPublic ? "svet" : "direct";
     doc["status"] = "queued";
+    if (!isPublic && RealMeshSettings::instance().encryptDirect()) {
+        doc["encrypted"] = true;
+        // No key yet: the node asks for it first, so delivery takes longer
+        if (!meshNode->hasKeyFor(address)) doc["waitingForKey"] = true;
+    }
     String result;
     serializeJson(doc, result);
     return createResponse(true, result);
@@ -759,6 +766,7 @@ void RealMeshAPI::notifyMessageReceived(const ReceivedMessage& message) {
     doc["message"] = message.text;
     doc["channel"] = message.isPublic ? "svet" : "direct";
     if (message.isEmergency) doc["emergency"] = true;
+    if (message.isEncrypted) doc["encrypted"] = true;
     doc["hops"] = message.hops;
     doc["rssi"] = message.rssi;
     doc["snr"] = message.snr;
@@ -928,6 +936,38 @@ void RealMeshAPI::notifyTrace(uint32_t traceId, const NodeAddress& target, bool 
     recordEvent(doc);
 }
 
+String RealMeshAPI::securityCommand(const JsonDocument& doc) {
+    // {"command":"security","address":"deki@zemun"}: the security code for
+    // that node (compare it in person), {"forget":true} to drop a changed
+    // key, {"request":true} to ask the node for its key now
+    if (!meshNode) return createResponse(false, "", "Node not initialized");
+    String address = doc["address"] | "";
+    if (address.indexOf('@') <= 0) return createResponse(false, "", "address required: name@subdomain");
+    if (doc["forget"] | false) {
+        meshNode->forgetKey(address);
+    }
+    if (doc["request"] | false) {
+        if (!meshNode->requestKey(address)) return createResponse(false, "", "Unknown node");
+    }
+    JsonDocument out;
+    out["address"] = address;
+    out["haveKey"] = meshNode->hasKeyFor(address);
+    String code = meshNode->securityCode(address);
+    if (code.length()) out["code"] = code;
+    out["ownFingerprint"] = meshNode->keyFingerprint();
+    String result;
+    serializeJson(out, result);
+    return createResponse(true, result);
+}
+
+void RealMeshAPI::notifyKeyEvent(const String& peer, const String& event) {
+    JsonDocument doc;
+    doc["type"] = "key";
+    doc["peer"] = peer;
+    doc["event"] = event;     // learned, changed, noAnswer
+    recordEvent(doc);
+}
+
 void RealMeshAPI::notifyBattery() {
     RealMeshBattery& battery = RealMeshBattery::instance();
     JsonDocument doc;
@@ -961,6 +1001,9 @@ String RealMeshAPI::getSettings() {
     // The phone asking has already paired, so it may see and change the PIN
     doc["blePin"] = settings.blePin();
     doc["pairedPhones"] = pairedPhoneCount();
+    doc["encryptDirect"] = settings.encryptDirect();
+    doc["keyFingerprint"] = meshNode->keyFingerprint();
+    doc["knownKeys"] = meshNode->knownKeyCount();
     String result;
     serializeJson(doc, result);
     return createResponse(true, result);
@@ -996,6 +1039,9 @@ String RealMeshAPI::applySettings(const JsonDocument& doc) {
         }
     }
     
+    if (doc["encryptDirect"].is<bool>()) {
+        settings.setEncryptDirect(doc["encryptDirect"].as<bool>());
+    }
     if (!doc["blePin"].isNull()) {
         uint32_t pin = doc["blePin"].as<uint32_t>();
         if (!isValidBlePin(pin)) {
@@ -1011,6 +1057,7 @@ String RealMeshAPI::applySettings(const JsonDocument& doc) {
     out["blePin"] = settings.blePin();
     out["txPower"] = settings.txPower();
     out["stationary"] = meshNode->isStationary();
+    out["encryptDirect"] = settings.encryptDirect();
     out["radioProfile"] = radioProfileName(settings.radioProfile());
     out["rebootRequired"] = settings.radioProfile() != settings.activeRadioProfile();
     String result;

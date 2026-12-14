@@ -68,6 +68,10 @@ public:
     uint32_t blePin() const { return blePin_; }
     bool setBlePin(uint32_t pin);
 
+    // Direct messages are encrypted unless the owner turns it off
+    bool encryptDirect() const { return encryptDirect_; }
+    bool setEncryptDirect(bool on);
+
     static constexpr int8_t MIN_TX_POWER = 2;
     static constexpr int8_t MAX_TX_POWER = 22;
 
@@ -82,4 +86,5 @@ private:
     double lon_ = 0;
     uint32_t positionSetMs_ = 0;
     uint32_t blePin_ = 0;
+    bool encryptDirect_ = true;
 };

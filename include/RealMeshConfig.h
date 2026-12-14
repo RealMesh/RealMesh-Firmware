@@ -115,6 +115,8 @@
 // what fits in one command from the phone.
 #define RM_MAX_MESSAGE_PARTS       4
 #define RM_MAX_MESSAGE_LENGTH      400
+#define RM_KEY_WAIT_MS             45000    // wait this long for a key reply, then ask once more
+#define RM_KEY_REQUESTS            2
 #define RM_SEGMENT_TIMEOUT_MS      180000   // receiver forgets an unfinished message after this
 
 // Queue Configuration
