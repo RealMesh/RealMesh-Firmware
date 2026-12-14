@@ -2,6 +2,7 @@
 #include "RealMeshConfig.h"
 #include "RealMeshSettings.h"
 #include "RealMeshBattery.h"
+#include "RealMeshOta.h"
 #include <esp_gap_ble_api.h>
 #include <esp_gatts_api.h>
 #include <esp_random.h>
@@ -21,6 +22,8 @@ RealMeshAPI::RealMeshAPI(RealMeshNode* node) :
 // BLE Service and Characteristic UUIDs
 #define SERVICE_UUID        "12345678-1234-1234-1234-123456789abc"
 #define CHARACTERISTIC_UUID "87654321-4321-4321-4321-cba987654321"
+// Firmware image chunks during an update (see RealMeshOta.h)
+#define OTA_CHARACTERISTIC_UUID "87654322-4321-4321-4321-cba987654321"
 
 class BLECallbacks: public BLEServerCallbacks {
     void onConnect(BLEServer* pServer) {
@@ -29,6 +32,7 @@ class BLECallbacks: public BLEServerCallbacks {
     
     void onDisconnect(BLEServer* pServer) {
         Serial.println("BLE client disconnected");
+        RealMeshOta::instance().abort("Phone disconnected");
         // Restart advertising
         pServer->getAdvertising()->start();
     }
@@ -50,6 +54,12 @@ public:
             // Queue command for async processing instead of blocking BLE task
             api->queueCommand(command, pCharacteristic);
         }
+    }
+};
+
+class RealMeshOtaCallbacks: public BLECharacteristicCallbacks {
+    void onWrite(BLECharacteristic *pCharacteristic) {
+        RealMeshOta::instance().write(pCharacteristic->getData(), pCharacteristic->getLength());
     }
 };
 
@@ -80,6 +90,12 @@ bool RealMeshAPI::beginBLE(const String& deviceName) {
     
     bleCharacteristic->setCallbacks(new RealMeshBLECharacteristicCallbacks(this));
     bleCharacteristic->addDescriptor(new BLE2902());
+
+    BLECharacteristic* ota = pService->createCharacteristic(
+        OTA_CHARACTERISTIC_UUID,
+        BLECharacteristic::PROPERTY_WRITE
+    );
+    ota->setCallbacks(new RealMeshOtaCallbacks());
     
     // Start service
     pService->start();
@@ -159,6 +175,7 @@ void RealMeshAPI::loop() {
     
     // Process any pending BLE commands asynchronously
     processPendingCommands();
+    RealMeshOta::instance().loop();
     
     // Restart asked for by the app, once its answer has gone out
     if (rebootAtMs && (int32_t)(millis() - rebootAtMs) >= 0) {
@@ -289,6 +306,15 @@ String RealMeshAPI::processJsonCommand(const String& jsonStr) {
         return setPosition(doc);
     } else if (command == "trace") {
         return startTrace(doc);
+    } else if (command == "otaBegin") {
+        return otaBegin(doc);
+    } else if (command == "otaStatus") {
+        return otaStatus();
+    } else if (command == "otaEnd") {
+        return otaEnd();
+    } else if (command == "otaAbort") {
+        RealMeshOta::instance().abort("Cancelled from the app");
+        return otaStatus();
     } else {
         return createResponse(false, "", "Unknown command: " + command);
     }
@@ -729,6 +755,52 @@ void RealMeshAPI::notifySosSent(uint32_t messageId, const String& text) {
     doc["message"] = text;
     doc["timestamp"] = millis() / 1000;
     recordEvent(doc);
+}
+
+String RealMeshAPI::otaBegin(const JsonDocument& doc) {
+    size_t size = doc["size"] | 0;
+    String md5 = doc["md5"] | "";
+    md5.toLowerCase();
+    String error;
+    if (!RealMeshOta::instance().begin(size, md5, error)) {
+        return createResponse(false, "", error);
+    }
+    if (displayManager) {
+        displayManager->showTemporaryMessage("Azuriranje", "Novi firmver stize preko Bluetooth-a", DISPLAY_MSG_INFO, 10000);
+    }
+    return otaStatus();
+}
+
+String RealMeshAPI::otaStatus() {
+    RealMeshOta& ota = RealMeshOta::instance();
+    JsonDocument out;
+    out["active"] = ota.active();
+    out["received"] = ota.received();
+    out["size"] = ota.size();
+    out["maxSize"] = RealMeshOta::maxSize();
+    out["firmware"] = RM_FIRMWARE_VERSION;
+    if (ota.lastError().length()) out["error"] = ota.lastError();
+    String result;
+    serializeJson(out, result);
+    return createResponse(true, result);
+}
+
+String RealMeshAPI::otaEnd() {
+    String error;
+    if (!RealMeshOta::instance().end(error)) {
+        if (displayManager) {
+            displayManager->showTemporaryMessage("Azuriranje nije uspelo", error, DISPLAY_MSG_ERROR, 10000);
+        }
+        return createResponse(false, "", error);
+    }
+    if (displayManager) {
+        displayManager->showTemporaryMessage("Azuriranje gotovo", "Restartujem...", DISPLAY_MSG_SUCCESS, 5000);
+    }
+    // Same as "reboot": the answer goes out first, then the node restarts
+    // into the new firmware
+    rebootAtMs = millis() + 1500;
+    if (rebootAtMs == 0) rebootAtMs = 1;
+    return createResponse(true, "{\"rebooting\":true}");
 }
 
 String RealMeshAPI::startTrace(const JsonDocument& doc) {

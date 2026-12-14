@@ -65,6 +65,9 @@ public:
     String scheduleReboot();
     String setPosition(const JsonDocument& doc);
     String startTrace(const JsonDocument& doc);
+    String otaBegin(const JsonDocument& doc);
+    String otaStatus();
+    String otaEnd();
     
 private:
     RealMeshNode* meshNode;
