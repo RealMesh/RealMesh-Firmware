@@ -55,6 +55,9 @@ public:
     String changeName(const JsonDocument& doc);
     String getInbox(const JsonDocument& doc);
     String sendSOS();
+    String getSettings();
+    String applySettings(const JsonDocument& doc);
+    String scheduleReboot();
     String setPosition(const JsonDocument& doc);
     
 private:
@@ -79,6 +82,8 @@ private:
     // onWrite() runs in the Bluetooth task while loop() runs in the Arduino
     // task, so the queue must be locked on both sides.
     std::mutex pendingCommandsMutex;
+    
+    uint32_t rebootAtMs = 0;   // restart requested by the app (0 = none)
     
     // Events kept for an app that was away (see RealMeshInbox.h)
     RealMeshInbox inbox;

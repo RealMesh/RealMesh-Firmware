@@ -434,7 +434,7 @@ void RealMeshRouter::pumpTxQueue(uint32_t now) {
     // Copy: the send callback may block for seconds and we must not hold a
     // reference into the queue while it runs
     TxEntry entry = txQueue.at(index);
-    uint32_t airtime = loraAirtimeMs(RealMeshPacket::serializedSize(entry.packet));
+    uint32_t airtime = loraAirtimeMs(RealMeshPacket::serializedSize(entry.packet), spreadingFactor);
 
     if (!dutyCycle.canTransmit(now, airtime)) {
         // Stays queued until the hourly budget frees up
@@ -480,7 +480,7 @@ void RealMeshRouter::onTransmitted(const TxEntry& entry, uint32_t now) {
 
 uint32_t RealMeshRouter::ackTimeoutFor(const MessagePacket& packet) {
     // Time for the packet to travel and the ACK to come back, plus margin
-    uint32_t airtime = loraAirtimeMs(RealMeshPacket::serializedSize(packet));
+    uint32_t airtime = loraAirtimeMs(RealMeshPacket::serializedSize(packet), spreadingFactor);
     if (packet.header.routingFlags & ROUTE_DIRECT) {
         RoutingEntry* route = findRoute(packet.destination);
         uint32_t hops = route ? route->hopCount : 1;

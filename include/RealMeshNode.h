@@ -55,7 +55,8 @@ public:
     bool isNameAvailable(const String& nodeId, const String& subdomain);
     
     // Node status
-    void setStationary(bool stationary);
+    void setStationary(bool stationary);   // kept across restarts
+    bool setTxPower(int8_t dbm);           // applied now and kept
     bool isStationary() const { return router ? router->getOwnStatus() == NODE_STATIONARY : false; }
     
     // Messaging interface. Each returns the message ID (0 = refused).

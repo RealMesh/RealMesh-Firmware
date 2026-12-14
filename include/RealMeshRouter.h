@@ -105,6 +105,9 @@ public:
     void setCallbacks(OnSendPacket sendCallback, OnMessageForUs messageCallback, OnRouteUpdate routeCallback);
     void setDeliveryCallback(OnDeliveryUpdate callback) { deliveryCallback = callback; }
     void setRandomSource(RandomSource source) { randomSource = source; }
+    // Spreading factor the radio really uses, for airtime and timeouts
+    void setSpreadingFactor(uint8_t sf) { spreadingFactor = sf; }
+    uint8_t getSpreadingFactor() const { return spreadingFactor; }
 
     // Short on-air ID of a node (first UUID byte; 0 means "none")
     static uint8_t shortId(const NodeAddress& address) { return address.uuid.bytes[0]; }
@@ -145,6 +148,7 @@ private:
     std::map<uint8_t, Neighbour> neighbours;      // Key: short ID
     std::vector<PendingDelivery> pendingDeliveries;
     std::vector<PendingRepeat> pendingRepeats;
+    uint8_t spreadingFactor = RM_SPREADING_FACTOR;
     NetworkStats stats;
 
     RealMeshSeenCache<RM_SEEN_CACHE_SIZE> seenPackets;       // on-air copies (relay dedupe)

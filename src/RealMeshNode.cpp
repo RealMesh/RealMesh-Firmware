@@ -168,6 +168,9 @@ bool RealMeshNode::begin(const String& desiredNodeId, const String& desiredSubdo
     router->setRandomSource([](uint32_t upperBound) -> uint32_t {
         return upperBound ? esp_random() % upperBound : 0;
     });
+    // Settings from the app
+    router->setSpreadingFactor(radioProfileSpreadingFactor(RealMeshSettings::instance().activeRadioProfile()));
+    router->setOwnStatus(RealMeshSettings::instance().stationary() ? NODE_STATIONARY : NODE_MOBILE);
     
     // Start network discovery
     startNetworkDiscovery();
@@ -352,6 +355,7 @@ size_t RealMeshNode::maxMessageLength(const String& targetAddress) {
 }
 
 void RealMeshNode::setStationary(bool stationary) {
+    RealMeshSettings::instance().setStationary(stationary);
     if (router) {
         router->setOwnStatus(stationary ? NODE_STATIONARY : NODE_MOBILE);
         
@@ -361,6 +365,12 @@ void RealMeshNode::setStationary(bool stationary) {
         
         logEvent("INFO", String("Node status changed to ") + (stationary ? "STATIONARY" : "MOBILE"));
     }
+}
+
+bool RealMeshNode::setTxPower(int8_t dbm) {
+    if (!RealMeshSettings::instance().setTxPower(dbm)) return false;
+    if (radio) radio->setTxPower(dbm);
+    return true;
 }
 
 NetworkStats RealMeshNode::getNetworkStats() {

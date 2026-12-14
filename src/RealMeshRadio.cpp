@@ -1,4 +1,5 @@
 #include "RealMeshRadio.h"
+#include "RealMeshSettings.h"
 #include "RealMeshConfig.h"
 #include <vector>
 
@@ -102,12 +103,16 @@ bool RealMeshRadio::begin() {
     // limitPower(SX126X_MAX_POWER) - we'll do this after begin
     
     // Ensure minimum power (-9dBm minimum for SX1262)
-    int power = RM_TX_POWER_DBM;
+    // Radio profile and power the user chose in the app (default SF12, 20 dBm)
+    RealMeshSettings& settings = RealMeshSettings::instance();
+    uint8_t spreadingFactor = radioProfileSpreadingFactor(settings.radioProfile());
+    settings.markRadioProfileActive();
+    int power = settings.txPower();
     if (power < -9)
         power = -9;
     
     // THE CRITICAL CALL - exact Meshtastic begin() call
-    int res = radio.begin(RM_FREQ_MHZ, RM_BANDWIDTH_KHZ, RM_SPREADING_FACTOR, RM_CODING_RATE, RM_SYNC_WORD, power, RM_PREAMBLE_LENGTH, tcxoVoltage, useRegulatorLDO);
+    int res = radio.begin(RM_FREQ_MHZ, RM_BANDWIDTH_KHZ, spreadingFactor, RM_CODING_RATE, RM_SYNC_WORD, power, RM_PREAMBLE_LENGTH, tcxoVoltage, useRegulatorLDO);
     
     // Meshtastic error checking
     Serial.printf("[RADIO] SX126x init result %d\n", res);
@@ -359,9 +364,9 @@ void RealMeshRadio::printRadioConfig() {
     Serial.println("[RADIO] Current Configuration:");
     Serial.printf("  Frequency: %.3f MHz\n", RM_FREQ_MHZ);
     Serial.printf("  Bandwidth: %.1f kHz\n", RM_BANDWIDTH_KHZ);
-    Serial.printf("  Spreading Factor: SF%d\n", RM_SPREADING_FACTOR);
+    Serial.printf("  Spreading Factor: SF%d\n", radioProfileSpreadingFactor(RealMeshSettings::instance().activeRadioProfile()));
     Serial.printf("  Coding Rate: 4/%d\n", RM_CODING_RATE);
-    Serial.printf("  TX Power: %d dBm\n", RM_TX_POWER_DBM);
+    Serial.printf("  TX Power: %d dBm\n", RealMeshSettings::instance().txPower());
     Serial.printf("  Preamble Length: %d symbols\n", RM_PREAMBLE_LENGTH);
     Serial.printf("  Sync Word: 0x%02X\n", RM_SYNC_WORD);
     Serial.printf("  Current RSSI: %.1f dBm\n", getCurrentRSSI());
@@ -392,10 +397,10 @@ void RealMeshRadio::runRadioTest() {
     // Test 3: Configuration verification
     Serial.printf("[RADIO] Configured frequency: %.3f MHz\n", RM_FREQ_MHZ);
     Serial.printf("[RADIO] Bandwidth: %.1f kHz\n", RM_BANDWIDTH_KHZ);
-    Serial.printf("[RADIO] Spreading Factor: SF%d\n", RM_SPREADING_FACTOR);
+    Serial.printf("[RADIO] Spreading Factor: SF%d\n", radioProfileSpreadingFactor(RealMeshSettings::instance().activeRadioProfile()));
     
     // Test 4: Power measurement
-    Serial.printf("[RADIO] TX Power setting: %d dBm\n", RM_TX_POWER_DBM);
+    Serial.printf("[RADIO] TX Power setting: %d dBm\n", RealMeshSettings::instance().txPower());
     
     // Test 5: Radio state verification
     Serial.printf("[RADIO] Radio initialized: %s\n", initialized ? "YES" : "NO");
@@ -472,4 +477,14 @@ void RealMeshRadio::onTransmitDone() {
 IRAM_ATTR void RealMeshRadio::onReceiveDone() {
     // Keep the ISR minimal: the packet is read in the main loop via processIncoming()
     rxPacketReady = true;
+}
+bool RealMeshRadio::setTxPower(int8_t power) {
+    if (!initialized) return false;
+    int state = radio.setOutputPower(power);
+    if (state != RADIOLIB_ERR_NONE) {
+        Serial.printf("[RADIO] Could not set TX power %d dBm: %d\n", power, state);
+        return false;
+    }
+    Serial.printf("[RADIO] TX power now %d dBm\n", power);
+    return true;
 }

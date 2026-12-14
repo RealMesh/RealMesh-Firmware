@@ -20,6 +20,7 @@ void RealMeshSettings::load() {
     if (radioProfile_ >= RADIO_PROFILE_COUNT) radioProfile_ = RADIO_PROFILE_LONG;
     txPower_ = prefs.getChar("txpow", RM_TX_POWER_DBM);
     if (txPower_ < MIN_TX_POWER || txPower_ > MAX_TX_POWER) txPower_ = RM_TX_POWER_DBM;
+    stationary_ = prefs.getBool("stat", false);
     hasPosition_ = prefs.getBool("haspos", false);
     lat_ = prefs.getDouble("lat", 0);
     lon_ = prefs.getDouble("lon", 0);
@@ -44,6 +45,15 @@ bool RealMeshSettings::setTxPower(int8_t dbm) {
     prefs.putChar("txpow", dbm);
     prefs.end();
     txPower_ = dbm;
+    return true;
+}
+
+bool RealMeshSettings::setStationary(bool stationary) {
+    Preferences prefs;
+    if (!prefs.begin(NS, false)) return false;
+    prefs.putBool("stat", stationary);
+    prefs.end();
+    stationary_ = stationary;
     return true;
 }
 

@@ -46,6 +46,10 @@ public:
     // Call once the radio has been set up with the stored profile
     void markRadioProfileActive() { activeRadioProfile_ = radioProfile_; }
 
+    // Stationary nodes (on a roof, at home) relay more and announce themselves as hubs
+    bool stationary() const { return stationary_; }
+    bool setStationary(bool stationary);
+
     // Last position the phone sent. Kept across restarts; the age is only
     // known for a position set since this start.
     bool hasPosition() const { return hasPosition_; }
@@ -63,6 +67,7 @@ private:
     uint8_t radioProfile_ = RADIO_PROFILE_LONG;
     uint8_t activeRadioProfile_ = RADIO_PROFILE_LONG;
     int8_t txPower_ = RM_TX_POWER_DBM;
+    bool stationary_ = false;
     bool hasPosition_ = false;
     double lat_ = 0;
     double lon_ = 0;

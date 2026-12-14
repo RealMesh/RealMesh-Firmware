@@ -158,6 +158,12 @@ void RealMeshAPI::loop() {
     
     // Process any pending BLE commands asynchronously
     processPendingCommands();
+    
+    // Restart asked for by the app, once its answer has gone out
+    if (rebootAtMs && (int32_t)(millis() - rebootAtMs) >= 0) {
+        Serial.println("Restarting as requested by the app");
+        ESP.restart();
+    }
 }
 
 void RealMeshAPI::queueCommand(const String& command, BLECharacteristic* characteristic) {
@@ -270,6 +276,12 @@ String RealMeshAPI::processJsonCommand(const String& jsonStr) {
         return changeName(doc);
     } else if (command == "inbox") {
         return getInbox(doc);
+    } else if (command == "settings") {
+        return getSettings();
+    } else if (command == "setSettings") {
+        return applySettings(doc);
+    } else if (command == "reboot") {
+        return scheduleReboot();
     } else if (command == "sos") {
         return sendSOS();
     } else if (command == "position") {
@@ -298,6 +310,10 @@ String RealMeshAPI::getStatus() {
     doc["boot"] = inbox.boot();
     doc["inboxLast"] = inbox.lastSeq();
     RealMeshSettings& settings = RealMeshSettings::instance();
+    doc["radioProfile"] = radioProfileName(settings.activeRadioProfile());
+    doc["spreadingFactor"] = radioProfileSpreadingFactor(settings.activeRadioProfile());
+    doc["bandwidth"] = RM_BANDWIDTH_KHZ;
+    doc["txPower"] = settings.txPower();
     if (settings.hasPosition()) {
         JsonObject pos = doc["position"].to<JsonObject>();
         pos["lat"] = settings.latitude();
@@ -701,4 +717,75 @@ void RealMeshAPI::notifySosSent(uint32_t messageId, const String& text) {
     doc["message"] = text;
     doc["timestamp"] = millis() / 1000;
     recordEvent(doc);
+}
+
+String RealMeshAPI::getSettings() {
+    if (!meshNode) {
+        return createResponse(false, "", "Node not initialized");
+    }
+    RealMeshSettings& settings = RealMeshSettings::instance();
+    JsonDocument doc;
+    NodeAddress own = meshNode->getOwnAddress();
+    doc["name"] = own.nodeId;
+    doc["subdomain"] = own.subdomain;
+    doc["stationary"] = meshNode->isStationary();
+    doc["txPower"] = settings.txPower();
+    doc["txPowerMin"] = RealMeshSettings::MIN_TX_POWER;
+    doc["txPowerMax"] = RealMeshSettings::MAX_TX_POWER;
+    doc["radioProfile"] = radioProfileName(settings.radioProfile());          // after restart
+    doc["activeRadioProfile"] = radioProfileName(settings.activeRadioProfile()); // in use now
+    JsonArray profiles = doc["profiles"].to<JsonArray>();
+    for (uint8_t p = 0; p < RADIO_PROFILE_COUNT; p++) {
+        profiles.add(radioProfileName(p));
+    }
+    String result;
+    serializeJson(doc, result);
+    return createResponse(true, result);
+}
+
+String RealMeshAPI::applySettings(const JsonDocument& doc) {
+    // {"command":"setSettings", "txPower":14, "stationary":true,
+    //  "radioProfile":"medium"}: any subset. Power and role apply now;
+    // the radio profile at the next restart.
+    if (!meshNode) {
+        return createResponse(false, "", "Node not initialized");
+    }
+    RealMeshSettings& settings = RealMeshSettings::instance();
+    
+    if (doc["txPower"].is<int>()) {
+        int power = doc["txPower"].as<int>();
+        if (!meshNode->setTxPower((int8_t)power)) {
+            return createResponse(false, "", "txPower must be " + String(RealMeshSettings::MIN_TX_POWER) +
+                                  "-" + String(RealMeshSettings::MAX_TX_POWER) + " dBm");
+        }
+    }
+    if (doc["stationary"].is<bool>()) {
+        meshNode->setStationary(doc["stationary"].as<bool>());
+    }
+    if (doc["radioProfile"].is<const char*>()) {
+        String wanted = doc["radioProfile"].as<const char*>();
+        int found = -1;
+        for (uint8_t p = 0; p < RADIO_PROFILE_COUNT; p++) {
+            if (wanted == radioProfileName(p)) found = p;
+        }
+        if (found < 0 || !settings.setRadioProfile((uint8_t)found)) {
+            return createResponse(false, "", "Unknown radio profile: " + wanted);
+        }
+    }
+    
+    JsonDocument out;
+    out["txPower"] = settings.txPower();
+    out["stationary"] = meshNode->isStationary();
+    out["radioProfile"] = radioProfileName(settings.radioProfile());
+    out["rebootRequired"] = settings.radioProfile() != settings.activeRadioProfile();
+    String result;
+    serializeJson(out, result);
+    return createResponse(true, result);
+}
+
+String RealMeshAPI::scheduleReboot() {
+    // Give the answer a moment to reach the phone first
+    rebootAtMs = millis() + 1500;
+    if (rebootAtMs == 0) rebootAtMs = 1;
+    return createResponse(true, "{\"rebooting\":true}");
 }
