@@ -44,7 +44,7 @@ public:
     // Notifications pushed to the app without a request. They carry a
     // "type" field; answers to commands carry "success" instead.
     void notifyMessageReceived(const ReceivedMessage& message);
-    void notifyDelivery(uint32_t messageId, const String& to, bool delivered);
+    void notifyDelivery(uint32_t messageId, const String& to, const char* status);
     // This node sent an SOS (from its button or from the app)
     void notifySosSent(uint32_t messageId, const String& text);
     // Battery warning level changed (low, critical, or back to ok)

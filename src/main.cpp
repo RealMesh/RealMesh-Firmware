@@ -228,13 +228,13 @@ void setup() {
   });
   
   // Personal messages report whether they arrived
-  meshNode->setOnDeliveryUpdate([](uint32_t messageId, const String& to, bool delivered) {
-    Serial.printf("%s Message %08x to %s %s\n", delivered ? "✅" : "❌", messageId, to.c_str(),
-                  delivered ? "delivered" : "was not delivered");
+  meshNode->setOnDeliveryUpdate([](uint32_t messageId, const String& to, const char* status) {
+    bool failed = strcmp(status, "failed") == 0;
+    Serial.printf("Message %08x to %s: %s\n", messageId, to.c_str(), status);
     if (mobileAPI) {
-      mobileAPI->notifyDelivery(messageId, to, delivered);
+      mobileAPI->notifyDelivery(messageId, to, status);
     }
-    if (displayManager && !delivered) {
+    if (displayManager && failed) {
       displayManager->showTemporaryMessage("Not delivered", "To: " + to, DISPLAY_MSG_WARNING, 5000);
     }
   });

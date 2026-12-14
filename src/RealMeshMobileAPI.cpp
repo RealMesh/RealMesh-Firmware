@@ -780,12 +780,12 @@ void RealMeshAPI::notifyMessageReceived(const ReceivedMessage& message) {
     Serial.printf("[API] Notified app: message from %s\n", message.from.c_str());
 }
 
-void RealMeshAPI::notifyDelivery(uint32_t messageId, const String& to, bool delivered) {
+void RealMeshAPI::notifyDelivery(uint32_t messageId, const String& to, const char* status) {
     JsonDocument doc;
     doc["type"] = "delivery";
     doc["id"] = messageId;
     doc["to"] = to;
-    doc["status"] = delivered ? "delivered" : "failed";
+    doc["status"] = status;   // relayed, delivered or failed
     recordEvent(doc);
 }
 

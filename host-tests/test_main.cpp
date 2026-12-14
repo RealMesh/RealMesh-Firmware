@@ -254,7 +254,8 @@ struct SimNode {
     NodeAddress address;
     std::unique_ptr<RealMeshRouter> router;
     std::vector<Received> inbox;
-    std::vector<std::pair<uint32_t, DeliveryState>> deliveries;
+    std::vector<std::pair<uint32_t, DeliveryState>> deliveries;   // final states only
+    std::vector<uint32_t> relayed;                                 // "relayed" notices
     std::vector<MessagePacket> transmitted;
     RealMeshReassembler parts;   // what RealMeshNode does with long messages
     RealMeshKeys keys;
@@ -298,7 +299,8 @@ struct Sim {
             },
             nullptr);
         n->router->setDeliveryCallback([raw](uint32_t id, const NodeAddress&, DeliveryState s) {
-            raw->deliveries.push_back({id, s});
+            if (s == DELIVERY_RELAYED) raw->relayed.push_back(id);
+            else raw->deliveries.push_back({id, s});
         });
         n->router->setRandomSource([this](uint32_t upper) {
             rngState = rngState * 1664525u + 1013904223u;
@@ -1112,6 +1114,36 @@ static void testClientLeavesFloodsToBackbone() {
     CHECK(sim.countTx(d, MSG_DATA) > before || sim.countTx(k, MSG_DATA) > 0);
 }
 
+
+static void testRelayedStatusReportedOnce() {
+    // A -> B -> C: A hears B pass its message on, which the app shows as
+    // "relayed" before the ACK makes it "delivered".
+    Sim sim;
+    int a = sim.add("ana", "beograd", 1), b = sim.add("bora", "beograd", 2), c = sim.add("ceca", "zemun", 3);
+    sim.link(a, b); sim.link(b, c);
+    uint32_t id = sim[a].router->sendDirectMessage(sim[c].address, "preko");
+    sim.run(15000);
+    CHECK(sim[a].relayed.size() == 1 && sim[a].relayed[0] == id);
+    CHECK(sim[a].deliveries.size() == 1 && sim[a].deliveries[0].second == DELIVERY_DELIVERED);
+
+    // A direct neighbour answers without any relay: no "relayed" notice
+    sim[a].relayed.clear();
+    uint32_t id2 = sim[a].router->sendDirectMessage(sim[b].address, "blizu");
+    sim.run(15000);
+    CHECK(sim[a].relayed.empty());
+    CHECK(sim[a].deliveries.size() == 2 && sim[a].deliveries[1].first == id2 &&
+          sim[a].deliveries[1].second == DELIVERY_DELIVERED);
+
+    // C goes away: B still relays (once reported), then the message fails
+    sim[c].online = false;
+    sim[a].relayed.clear();
+    uint32_t id3 = sim[a].router->sendDirectMessage(sim[c].address, "nema");
+    sim.run(400000);
+    CHECK(sim[a].relayed.size() == 1 && sim[a].relayed[0] == id3);
+    CHECK(sim[a].deliveries.size() == 3 && sim[a].deliveries[2].first == id3 &&
+          sim[a].deliveries[2].second == DELIVERY_FAILED);
+}
+
 int main() {
     testRoundTrip();
     testRejectsOversizedPayloadLength();
@@ -1128,6 +1160,7 @@ int main() {
     testBroadcastAcrossChain();
     testRedundantRelayCancelled();
     testDirectMessageDeliveredAndRouteLearned();
+    testRelayedStatusReportedOnce();
     testOnlyChosenNeighbourRelaysDirectPackets();
     testRetriesThenFailure();
     testLostAckRetriedAndShownOnce();

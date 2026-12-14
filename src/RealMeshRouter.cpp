@@ -74,6 +74,7 @@ bool RealMeshRouter::processIncomingPacket(const MessagePacket& packet, int16_t 
 
     // Our own packet, relayed back to us by a neighbour
     if (isOwnPacket(packet)) {
+        noteOwnEcho(packet);
         return false;
     }
 
@@ -488,7 +489,7 @@ uint32_t RealMeshRouter::sendDirectMessage(const NodeAddress& destination, const
         return 0;
     }
     if (packets.size() > 1) {
-        PartGroup group = {packets[0].header.messageId, destination, {}, false};
+        PartGroup group = {packets[0].header.messageId, destination, {}, false, false};
         for (const auto& p : packets) group.waiting.push_back(p.header.messageId);
         if (partGroups.size() >= RM_MAX_PENDING_DELIVERIES) partGroups.erase(partGroups.begin());
         partGroups.push_back(group);
@@ -584,6 +585,27 @@ uint32_t RealMeshRouter::sendPackets(std::vector<MessagePacket>& packets, bool t
         if (i == 0) first = id;
     }
     return first;
+}
+
+void RealMeshRouter::noteOwnEcho(const MessagePacket& packet) {
+    // A copy of our own direct message, sent on by a neighbour: it left
+    // our radio range. Told to the app once, as an in-between state.
+    if (packet.header.hopCount == 0) return;
+    for (PendingDelivery& pending : pendingDeliveries) {
+        if (pending.packet.header.messageId != packet.header.messageId) continue;
+        if (pending.relayReported) return;
+        pending.relayReported = true;
+        uint32_t id = packet.header.messageId;
+        for (PartGroup& group : partGroups) {
+            if (std::find(group.waiting.begin(), group.waiting.end(), id) == group.waiting.end()) continue;
+            if (group.relayReported || group.failed) return;
+            group.relayReported = true;
+            id = group.messageId;
+            break;
+        }
+        if (deliveryCallback) deliveryCallback(id, pending.packet.destination, DELIVERY_RELAYED);
+        return;
+    }
 }
 
 void RealMeshRouter::reportDelivery(uint32_t messageId, const NodeAddress& destination, DeliveryState state) {
@@ -824,6 +846,7 @@ uint32_t RealMeshRouter::originate(MessagePacket& packet, bool trackDelivery) {
         pending.awaitingTransmit = true;
         pending.sentViaRoute = usedRoute;
         pending.ackDeadline = 0;
+        pending.relayReported = false;
         pendingDeliveries.push_back(pending);
     }
 

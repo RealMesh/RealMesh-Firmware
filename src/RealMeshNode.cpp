@@ -159,11 +159,12 @@ bool RealMeshNode::begin(const String& desiredNodeId, const String& desiredSubdo
         }
     );
     router->setDeliveryCallback([this](uint32_t messageId, const NodeAddress& destination, DeliveryState state) {
-        bool delivered = state == DELIVERY_DELIVERED;
-        logEvent("INFO", String("Message ") + String(messageId, HEX) + (delivered ? " delivered to " : " NOT delivered to ") +
+        const char* status = state == DELIVERY_DELIVERED ? "delivered"
+                           : state == DELIVERY_RELAYED ? "relayed" : "failed";
+        logEvent("INFO", String("Message ") + String(messageId, HEX) + " " + status + ": " +
                  destination.getFullAddress());
         if (deliveryUpdateCallback) {
-            deliveryUpdateCallback(messageId, destination.getFullAddress(), delivered);
+            deliveryUpdateCallback(messageId, destination.getFullAddress(), status);
         }
     });
     router->setTraceCallback([this](uint32_t id, const NodeAddress& target, bool success,

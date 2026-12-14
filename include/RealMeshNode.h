@@ -98,7 +98,8 @@ public:
     
     // Event callbacks
     typedef std::function<void(const ReceivedMessage& message)> OnMessageReceived;
-    typedef std::function<void(uint32_t messageId, const String& to, bool delivered)> OnDeliveryUpdate;
+    // status: "relayed" (a neighbour passed it on), "delivered" or "failed"
+    typedef std::function<void(uint32_t messageId, const String& to, const char* status)> OnDeliveryUpdate;
     typedef std::function<void(const String& event, const String& details)> OnNetworkEvent;
     typedef std::function<void(NodeState oldState, NodeState newState)> OnStateChanged;
     

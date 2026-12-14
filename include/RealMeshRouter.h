@@ -33,7 +33,8 @@
 
 enum DeliveryState : uint8_t {
     DELIVERY_DELIVERED = 1,
-    DELIVERY_FAILED = 2
+    DELIVERY_FAILED = 2,
+    DELIVERY_RELAYED = 3     // a neighbour was heard passing it on (not final)
 };
 
 // One step of a traceroute: the node that heard the previous transmitter,
@@ -172,6 +173,7 @@ private:
         bool awaitingTransmit;     // queued, not on air yet
         bool sentViaRoute;         // last attempt used a learned route
         uint32_t ackDeadline;      // valid once transmitted
+        bool relayReported;        // "relayed" already told to the app
     };
 
     struct PendingRepeat {
@@ -215,6 +217,7 @@ private:
         NodeAddress destination;
         std::vector<uint32_t> waiting;
         bool failed;
+        bool relayReported;
     };
     std::vector<PartGroup> partGroups;
     uint16_t nextPartGroup = 0;
@@ -249,6 +252,7 @@ private:
     void processKeyWaits(uint32_t now);
     void releaseKeyWait(const NodeAddress& peer, bool send);
     void reportDelivery(uint32_t messageId, const NodeAddress& destination, DeliveryState state);
+    void noteOwnEcho(const MessagePacket& packet);
     std::vector<PendingRepeat> pendingRepeats;
     uint8_t spreadingFactor = RM_SPREADING_FACTOR;
     NetworkStats stats;
