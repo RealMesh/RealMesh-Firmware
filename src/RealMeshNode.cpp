@@ -445,7 +445,7 @@ void RealMeshNode::printNodeInfo() {
     Serial.printf("Internal: %s\n", ownAddress.getInternalAddress().c_str());
     Serial.printf("UUID: %s\n", ownAddress.uuid.toString().c_str());
     Serial.printf("State: %d\n", currentState);
-    Serial.printf("Status: %s\n", isStationary() ? "STATIONARY" : "MOBILE");
+    Serial.printf("Role: %s%s\n", roleName(), backboneNearby() ? " (backbone node near)" : "");
     Serial.printf("Uptime: %d seconds\n", (millis() - nodeStartTime) / 1000);
     
     if (preferences.begin(STORAGE_NAMESPACE, true)) {

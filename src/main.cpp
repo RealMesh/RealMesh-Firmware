@@ -150,7 +150,7 @@ void setup() {
   if (displayManager && meshNode) {
     displayManager->setNodeName(meshNode->getOwnAddress().nodeId);
     displayManager->setNodeAddress(meshNode->getOwnAddress().getFullAddress());
-    displayManager->setNodeType(meshNode->isStationary() ? "Stationary" : "Mobile");
+    displayManager->setNodeType(meshNode->isBackbone() ? "Backbone" : "Client");
     Serial.printf("[DEBUG] Initial display update - nodeId: %s, fullAddress: %s\n", 
                   meshNode->getOwnAddress().nodeId.c_str(), 
                   meshNode->getOwnAddress().getFullAddress().c_str());
@@ -179,7 +179,7 @@ void setup() {
     if (displayManager && meshNode) {
       displayManager->setNodeName(meshNode->getOwnAddress().nodeId);
       displayManager->setNodeAddress(meshNode->getOwnAddress().getFullAddress());
-      displayManager->setNodeType(meshNode->isStationary() ? "Stationary" : "Mobile");
+      displayManager->setNodeType(meshNode->isBackbone() ? "Backbone" : "Client");
     }
   });
   
@@ -418,7 +418,7 @@ void processCommand(const String& command) {
     showStatus();
   } else if (cmd == "name") {
     changeName(args);
-  } else if (cmd == "type") {
+  } else if (cmd == "type" || cmd == "role") {
     changeType(args);
   } else if (cmd == "wifi") {
     controlWiFi(args);
@@ -496,7 +496,7 @@ void showHelp() {
   Serial.println("");
   Serial.println("Configuration:");
   Serial.println("  name <id> <domain> - Change node name and domain");
-  Serial.println("  type <mobile|stationary> - Change node type");
+  Serial.println("  role <client|backbone> - Client (carried, saves power) or backbone (fixed, relays for others)");
   Serial.println("");
   Serial.println("Hardware:");
   Serial.println("  led on|off|toggle - Control LED state");
@@ -645,7 +645,7 @@ void scanNetwork() {
         Serial.printf("  - %-28s %d hop%s, RSSI %d, SNR %.1f, heard %lus ago%s\n",
                       node.address.getFullAddress().c_str(), node.hops, node.hops == 1 ? "" : "s",
                       node.rssi, node.snr, (unsigned long)((now - node.lastHeardMs) / 1000),
-                      node.status == NODE_STATIONARY ? " [stationary]" : "");
+                      node.status == NODE_STATIONARY ? " [backbone]" : "");
       }
     }
     
@@ -699,50 +699,36 @@ void changeName(const String& args) {
 }
 
 void changeType(const String& args) {
-  if (args.isEmpty()) {
-    Serial.println("Usage: type <mobile|stationary>");
-    Serial.println("  mobile     - Node moves frequently");
-    Serial.println("  stationary - Node stays in fixed location");
+  // "role client|backbone"; the older "type mobile|stationary" still works
+  String role = args;
+  role.trim();
+  role.toLowerCase();
+  if (role == "mobile") role = "client";
+  if (role == "stationary") role = "backbone";
+  if (role != "client" && role != "backbone") {
+    Serial.println("Usage: role <client|backbone>");
+    Serial.println("  client   - carried around; leaves relaying to backbone nodes when one is near");
+    Serial.println("  backbone - fixed and powered; relays for others and answers route requests");
+    if (meshNode) {
+      Serial.printf("Now: %s%s\n", meshNode->roleName(),
+                    meshNode->backboneNearby() ? " (a backbone node is near)" : "");
+    }
     return;
   }
-  
-  String type = args;
-  type.trim();
-  type.toLowerCase();
-  
-  if (meshNode) {
-    bool currentStationary = meshNode->isStationary();
-    String currentType = currentStationary ? "stationary" : "mobile";
-    
-    if (type == "mobile") {
-      if (!currentStationary) {
-        Serial.println("Node is already mobile");
-        return;
-      }
-      meshNode->setStationary(false);
-      Serial.println("Changed node type from stationary to mobile");
-      if (displayManager) {
-        displayManager->showTemporaryMessage("Type Changed", "Now: Mobile", DISPLAY_MSG_INFO, 3000);
-      }
-    } else if (type == "stationary") {
-      if (currentStationary) {
-        Serial.println("Node is already stationary");
-        return;
-      }
-      meshNode->setStationary(true);
-      Serial.println("Changed node type from mobile to stationary");
-      if (displayManager) {
-        displayManager->showTemporaryMessage("Type Changed", "Now: Stationary", DISPLAY_MSG_INFO, 3000);
-      }
-    } else {
-      Serial.println("Error: Invalid type '" + type + "'");
-      Serial.println("Valid types: mobile, stationary");
-      return;
-    }
-    
-    Serial.println("Type change applied immediately");
-  } else {
+  if (!meshNode) {
     Serial.println("ERROR: Node not initialized");
+    return;
+  }
+  bool backbone = role == "backbone";
+  if (backbone == meshNode->isBackbone()) {
+    Serial.printf("Node is already a %s node\n", meshNode->roleName());
+    return;
+  }
+  meshNode->setStationary(backbone);
+  Serial.printf("Role changed to %s\n", meshNode->roleName());
+  if (displayManager) {
+    displayManager->setNodeType(backbone ? "Backbone" : "Client");
+    displayManager->showTemporaryMessage("Role", backbone ? "Now: Backbone" : "Now: Client", DISPLAY_MSG_INFO, 3000);
   }
 }
 

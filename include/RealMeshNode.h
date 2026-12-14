@@ -60,6 +60,11 @@ public:
     void setStationary(bool stationary);   // kept across restarts
     bool setTxPower(int8_t dbm);           // applied now and kept
     bool isStationary() const { return router ? router->getOwnStatus() == NODE_STATIONARY : false; }
+    // Backbone = stationary node: fixed, powered, carries traffic for others
+    bool isBackbone() const { return isStationary(); }
+    const char* roleName() const { return isBackbone() ? "backbone" : "client"; }
+    bool backboneNearby() const { return router ? router->backboneNearby() : false; }
+    size_t waitingForRouteCount() const { return router ? router->getWaitingForRouteCount() : 0; }
     
     // Messaging interface. Each returns the message ID (0 = refused).
     // "svet" or "@" as target sends to everyone.

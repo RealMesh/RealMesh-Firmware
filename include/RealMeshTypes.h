@@ -17,8 +17,8 @@ enum MessageType : uint8_t {
     MSG_HEARTBEAT = 0x03,
     MSG_ACK = 0x04,
     MSG_NACK = 0x05,
-    MSG_ROUTE_REQUEST = 0x06,
-    MSG_ROUTE_REPLY = 0x07,
+    MSG_ROUTE_REQUEST = 0x06,  // "who knows the way to X?", sent to X; backbone nodes may answer for it
+    MSG_ROUTE_REPLY = 0x07,    // the answer: X's address and how many hops it is from the one answering
     MSG_NAME_CONFLICT = 0x08,
     MSG_TRACE = 0x09,          // traceroute request: each relay adds itself and its link quality
     MSG_TRACE_REPLY = 0x0A,    // traceroute answer: the path there, then the path back
@@ -37,7 +37,7 @@ enum MessagePriority : uint8_t {
 // Routing Flags
 enum RoutingFlags : uint8_t {
     ROUTE_DIRECT = 0x01,
-    ROUTE_SUBDOMAIN_RETRY = 0x02,
+    ROUTE_RETRY = 0x02,           // a retry: client nodes relay it even when a backbone node is near
     ROUTE_FLOOD = 0x04,
     ROUTE_INTERMEDIARY_ASSIST = 0x08,
     ROUTE_ENCRYPTED = 0x10,
@@ -166,6 +166,9 @@ struct NetworkStats {
     uint32_t messagesForwarded;
     uint32_t messagesDropped;    // duplicates, expired and overflowing queue entries
     uint32_t relaysCancelled;    // relays skipped because a neighbour relayed first
+    uint32_t relaysLeftToBackbone; // client: first attempts left to a nearby backbone node
+    uint32_t routeRequests;      // routes we asked for
+    uint32_t routeAnswers;       // route requests we answered (for ourselves or for others)
     uint32_t messagesDelivered;  // our direct messages confirmed by ACK
     uint32_t messagesFailed;     // our direct messages that got no ACK after all retries
     uint32_t routingTableSize;

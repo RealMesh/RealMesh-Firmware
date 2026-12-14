@@ -93,6 +93,10 @@ bool RealMeshRouter::processIncomingPacket(const MessagePacket& packet, int16_t 
     stats.avgRSSI = (stats.messagesReceived == 1) ? rssi : (stats.avgRSSI * 0.9f) + (rssi * 0.1f);
 
     learnFromPacket(packet, rssi, snr);
+    if (packet.header.messageType == MSG_ROUTE_REPLY) {
+        // Every node on the way back learns the route too
+        learnFromRouteReply(packet, rssi, snr);
+    }
 
     if (isPacketForUs(packet)) {
         switch (packet.header.messageType) {
@@ -121,12 +125,27 @@ bool RealMeshRouter::processIncomingPacket(const MessagePacket& packet, int16_t 
             case MSG_KEY_REPLY:
                 handleKeyPacket(packet);
                 return false;
+            case MSG_ROUTE_REQUEST:
+                // Asked for us: we are the way. Retry copies get one answer.
+                if (!deliveredMessages.checkAndRemember(packet.source.uuid.bytes, RM_UUID_LENGTH,
+                                                        packet.header.messageId, millis())) {
+                    sendRouteReply(packet.source, ownAddress, 0);
+                }
+                return false;
+            case MSG_ROUTE_REPLY:
+                return false;   // learned above
             default:
                 // Control, route and name-conflict messages: phase 2 (ROADMAP.md)
                 Serial.printf("[ROUTER] Ignoring message type %d from %s\n",
                               packet.header.messageType, packet.source.getFullAddress().c_str());
                 return false;
         }
+    }
+
+    // A backbone node that knows the way answers for the destination, so
+    // the request needn't travel farther
+    if (packet.header.messageType == MSG_ROUTE_REQUEST && answerRouteRequest(packet)) {
+        return false;
     }
 
     return queueRelay(packet, rssi, snr);
@@ -141,6 +160,11 @@ void RealMeshRouter::learnFromPacket(const MessagePacket& packet, int16_t rssi, 
         uint8_t id = shortId(packet.source);
         if (id != 0) {
             neighbours[id] = { packet.source, now };
+            if (packet.header.messageType == MSG_HEARTBEAT && packet.header.payloadLength >= 1) {
+                if (packet.payload[0] == NODE_STATIONARY) noteBackbone(id, now);
+                else backboneHeard.erase(id);   // it became a client
+            }
+            if (backboneHeard.count(id)) noteBackbone(id, now);
             // Routes learned through this neighbour before we knew its name
             for (auto& kv : routingTable) {
                 if (kv.second.nextHopId == id && !kv.second.nextHop.isValid()) kv.second.nextHop = packet.source;
@@ -154,6 +178,7 @@ void RealMeshRouter::learnFromPacket(const MessagePacket& packet, int16_t rssi, 
     // Its short ID is enough to send back the same way, even if we have not
     // heard that neighbour's own address yet.
     if (lastHop == 0) return;
+    if (backboneHeard.count(lastHop)) noteBackbone(lastHop, now);
     NodeAddress relay;
     auto it = neighbours.find(lastHop);
     if (it != neighbours.end()) {
@@ -168,7 +193,10 @@ void RealMeshRouter::learnFromPacket(const MessagePacket& packet, int16_t rssi, 
         }
     }
 
-    addRouteVia(packet.source, lastHop, relay, packet.header.hopCount + 1, rssi, snr);
+    // A retry that reached us this way: the sender's earlier tries (and
+    // probably our answers) went another way that no longer works
+    bool prefer = (packet.header.routingFlags & ROUTE_RETRY) && !isBroadcast(packet);
+    addRouteVia(packet.source, lastHop, relay, packet.header.hopCount + 1, rssi, snr, prefer);
 }
 
 void RealMeshRouter::handleDataMessage(const MessagePacket& packet, int16_t rssi, float snr) {
@@ -200,10 +228,11 @@ void RealMeshRouter::handleDataMessage(const MessagePacket& packet, int16_t rssi
 // Keys for encrypted direct messages
 // ----------------------------------------------------------------------------
 
-void RealMeshRouter::sendKeyPacket(const NodeAddress& peer, MessageType type) {
+void RealMeshRouter::sendKeyPacket(const NodeAddress& peer, MessageType type, bool retry) {
     if (!keys || !keys->ready()) return;
     MessagePacket packet = RealMeshPacket::createDataPacket(ownAddress, peer, "", PRIORITY_DIRECT);
     packet.header.messageType = type;
+    if (retry) packet.header.routingFlags |= ROUTE_RETRY;
     memcpy(packet.payload, keys->ownPublic(), RealMeshCrypto::KEY_SIZE);
     packet.header.payloadLength = RealMeshCrypto::KEY_SIZE;
     originate(packet, false);
@@ -253,6 +282,7 @@ void RealMeshRouter::handleKeyPacket(const MessagePacket& packet) {
 
 void RealMeshRouter::releaseKeyWait(const NodeAddress& peer, bool send) {
     for (size_t i = 0; i < keyWaits.size(); i++) {
+        if (keyWaits[i].forRoute) continue;
         if (!(keyWaits[i].peer.uuid == peer.uuid) &&
             keyWaits[i].peer.getFullAddress() != peer.getFullAddress()) continue;
         KeyWait wait = keyWaits[i];
@@ -273,10 +303,19 @@ void RealMeshRouter::processKeyWaits(uint32_t now) {
     for (size_t i = 0; i < keyWaits.size();) {
         KeyWait& wait = keyWaits[i];
         if ((int32_t)(now - wait.deadline) < 0) { i++; continue; }
+        if (wait.forRoute) {
+            // Nobody answered: send it the old way, flooding. Its retries
+            // reach farther (client nodes relay them).
+            KeyWait gone = wait;
+            keyWaits.erase(keyWaits.begin() + i);
+            Serial.printf("[ROUTER] No route answer for %s, flooding\n", gone.peer.getFullAddress().c_str());
+            sendPackets(gone.packets, true);
+            continue;
+        }
         if (wait.requests < RM_KEY_REQUESTS) {
             wait.requests++;
             wait.deadline = now + RM_KEY_WAIT_MS;
-            sendKeyPacket(wait.peer, MSG_KEY_REQUEST);
+            sendKeyPacket(wait.peer, MSG_KEY_REQUEST, true);
             i++;
             continue;
         }
@@ -359,6 +398,10 @@ bool RealMeshRouter::queueRelay(const MessagePacket& packet, int16_t rssi, float
     // A targeted packet is relayed only by the neighbour it names
     if (arrivedDirect && packet.header.nextHop != shortId(ownAddress)) return false;
     if (!arrivedDirect && !arrivedFlood) return false;
+    if (arrivedFlood && clientSkipsRelay(packet)) {
+        stats.relaysLeftToBackbone++;
+        return false;
+    }
 
     MessagePacket forward = packet;
     forward.header.hopCount++;
@@ -395,6 +438,12 @@ bool RealMeshRouter::queueRelay(const MessagePacket& packet, int16_t rssi, float
         float clamped = std::max(-20.0f, std::min(10.0f, snr));
         uint32_t snrDelay = (uint32_t)((clamped + 20.0f) / 30.0f * RM_RELAY_DELAY_SPREAD_MS);
         delay = RM_RELAY_DELAY_MIN_MS + snrDelay + randomBelow(RM_RELAY_JITTER_MS);
+        // Public messages: a nearby backbone node goes first; we usually hear
+        // it and drop our copy
+        if (!isBackbone() && isBroadcast(packet) && backboneNearby() &&
+            packet.header.priority != PRIORITY_EMERGENCY) {
+            delay += RM_CLIENT_PUBLIC_DELAY_MS;
+        }
     }
 
     enqueue(forward, now + delay, true, arrivedFlood);
@@ -433,6 +482,7 @@ uint32_t RealMeshRouter::sendDirectMessage(const NodeAddress& destination, const
 
     size_t waiting = 0;
     for (const auto& w : keyWaits) waiting += w.packets.size();
+    bool haveRoute = findRoute(target) != nullptr;
     if (packets.size() > 1 && pendingDeliveries.size() + waiting + packets.size() > RM_MAX_PENDING_DELIVERIES) {
         Serial.println("[ROUTER] Too many messages waiting for delivery");
         return 0;
@@ -445,10 +495,13 @@ uint32_t RealMeshRouter::sendDirectMessage(const NodeAddress& destination, const
     }
     uint32_t id = packets[0].header.messageId;
 
-    if (encrypted && !keys->hasKey(target)) {
-        // Park the message until the destination tells us its key
+    bool needKey = encrypted && !keys->hasKey(target);
+    if (needKey || !haveRoute) {
+        // Park the message until the destination tells us its key (that
+        // exchange also finds the way), or until someone tells us the way
+        bool forRoute = !needKey;
         for (auto& w : keyWaits) {
-            if (w.peer.uuid == destination.uuid && w.peer.getFullAddress() == destination.getFullAddress()) {
+            if (w.forRoute == forRoute && w.peer.getFullAddress() == destination.getFullAddress()) {
                 w.packets.insert(w.packets.end(), packets.begin(), packets.end());
                 return id;
             }
@@ -457,9 +510,15 @@ uint32_t RealMeshRouter::sendDirectMessage(const NodeAddress& destination, const
             for (const auto& p : packets) reportDelivery(p.header.messageId, destination, DELIVERY_FAILED);
             return id;
         }
-        keyWaits.push_back({destination, packets, millis() + RM_KEY_WAIT_MS, 1});
-        sendKeyPacket(destination, MSG_KEY_REQUEST);
-        Serial.printf("[ROUTER] Asking %s for its key first\n", destination.getFullAddress().c_str());
+        if (forRoute) {
+            keyWaits.push_back({target, packets, millis() + RM_ROUTE_WAIT_MS, 1, true});
+            sendRouteRequest(target);
+            Serial.printf("[ROUTER] Asking the way to %s first\n", destination.getFullAddress().c_str());
+        } else {
+            keyWaits.push_back({destination, packets, millis() + RM_KEY_WAIT_MS, 1, false});
+            sendKeyPacket(destination, MSG_KEY_REQUEST);
+            Serial.printf("[ROUTER] Asking %s for its key first\n", destination.getFullAddress().c_str());
+        }
         return id;
     }
     return sendPackets(packets, true) ? id : 0;
@@ -912,6 +971,7 @@ void RealMeshRouter::processDeliveries(uint32_t now) {
         uint32_t delay = RETRY_DELAYS_MS[pending.retries];
         pending.retries++;
         pending.packet.header.sequenceNumber++;
+        pending.packet.header.routingFlags |= ROUTE_RETRY;   // every node relays a retry
         pending.sentViaRoute = prepareRouting(pending.packet);
         pending.awaitingTransmit = true;
         seenPackets.checkAndRemember(ownAddress.uuid.bytes, RM_UUID_LENGTH, packetKey(pending.packet), now);
@@ -934,6 +994,164 @@ void RealMeshRouter::removeQueuedCopies(uint32_t messageId) {
     }
 }
 
+// ----------------------------------------------------------------------------
+// Backbone nodes and routes on demand
+// ----------------------------------------------------------------------------
+
+void RealMeshRouter::noteBackbone(uint8_t id, uint32_t now) {
+    if (id == 0 || id == shortId(ownAddress)) return;
+    backboneHeard[id] = now;
+}
+
+bool RealMeshRouter::backboneNearby() const {
+    uint32_t now = millis();
+    for (const auto& kv : backboneHeard) {
+        if (now - kv.second < RM_BACKBONE_NEAR_MS) return true;
+    }
+    return false;
+}
+
+std::vector<NodeAddress> RealMeshRouter::getBackboneNeighbours() const {
+    std::vector<NodeAddress> list;
+    uint32_t now = millis();
+    for (const auto& kv : backboneHeard) {
+        if (now - kv.second >= RM_BACKBONE_NEAR_MS) continue;
+        auto it = neighbours.find(kv.first);
+        if (it != neighbours.end()) list.push_back(it->second.address);
+    }
+    return list;
+}
+
+size_t RealMeshRouter::getWaitingForKeyCount() const {
+    size_t n = 0;
+    for (const auto& w : keyWaits) if (!w.forRoute) n++;
+    return n;
+}
+
+size_t RealMeshRouter::getWaitingForRouteCount() const {
+    size_t n = 0;
+    for (const auto& w : keyWaits) if (w.forRoute) n++;
+    return n;
+}
+
+bool RealMeshRouter::clientSkipsRelay(const MessagePacket& packet) const {
+    // DESIGN.md: client nodes save airtime and battery; backbone nodes carry
+    // the traffic. Without a backbone nearby a client relays like everyone.
+    if (isBackbone() || !backboneNearby()) return false;
+    if (packet.header.priority == PRIORITY_EMERGENCY) return false;  // SOS: everyone helps
+    if (packet.header.routingFlags & ROUTE_RETRY) return false;     // first try didn't get through
+    if (isBroadcast(packet)) return false;                          // public: only delayed (queueRelay)
+    switch (packet.header.messageType) {
+        case MSG_DATA:
+        case MSG_ROUTE_REQUEST:
+        case MSG_KEY_REQUEST:
+        case MSG_TRACE:
+            return true;
+        default:
+            return false;   // answers and ACKs: rare, and someone waits for them
+    }
+}
+
+bool RealMeshRouter::requestRoute(const NodeAddress& target) {
+    if (!target.isValid() || target.getFullAddress() == ownAddress.getFullAddress()) return false;
+    sendRouteRequest(target);
+    return true;
+}
+
+void RealMeshRouter::sendRouteRequest(const NodeAddress& target) {
+    // Addressed to the target itself, flooded; the payload is empty
+    MessagePacket packet = RealMeshPacket::createDataPacket(ownAddress, target, "", PRIORITY_DIRECT);
+    packet.header.messageType = MSG_ROUTE_REQUEST;
+    packet.header.payloadLength = 0;
+    stats.routeRequests++;
+    originate(packet, false);
+}
+
+// Reply payload: [name len][name][sub len][sub][uuid 8][hops from the one answering]
+void RealMeshRouter::sendRouteReply(const NodeAddress& requester, const NodeAddress& target, uint8_t hops) {
+    MessagePacket packet = RealMeshPacket::createDataPacket(ownAddress, requester, "", PRIORITY_DIRECT);
+    packet.header.messageType = MSG_ROUTE_REPLY;
+    size_t capacity = RealMeshPacket::maxPayloadFor(ownAddress, requester);
+    size_t need = 2 + target.nodeId.length() + target.subdomain.length() + RM_UUID_LENGTH + 1;
+    if (need > capacity || target.nodeId.length() > 255 || target.subdomain.length() > 255) return;
+    uint8_t* p = packet.payload;
+    size_t o = 0;
+    p[o++] = (uint8_t)target.nodeId.length();
+    memcpy(p + o, target.nodeId.c_str(), target.nodeId.length()); o += target.nodeId.length();
+    p[o++] = (uint8_t)target.subdomain.length();
+    memcpy(p + o, target.subdomain.c_str(), target.subdomain.length()); o += target.subdomain.length();
+    memcpy(p + o, target.uuid.bytes, RM_UUID_LENGTH); o += RM_UUID_LENGTH;
+    p[o++] = hops;
+    packet.header.payloadLength = (uint8_t)o;
+    stats.routeAnswers++;
+    originate(packet, false);   // goes back along the way the request came
+}
+
+static bool readReplyTarget(const MessagePacket& packet, NodeAddress& target, uint8_t& hops) {
+    const uint8_t* p = packet.payload;
+    size_t len = packet.header.payloadLength, o = 0;
+    if (o >= len) return false;
+    size_t n = p[o++];
+    if (o + n > len) return false;
+    target.nodeId = String((const char*)p + o, n); o += n;
+    if (o >= len) return false;
+    n = p[o++];
+    if (o + n + RM_UUID_LENGTH + 1 > len) return false;
+    target.subdomain = String((const char*)p + o, n); o += n;
+    memcpy(target.uuid.bytes, p + o, RM_UUID_LENGTH); o += RM_UUID_LENGTH;
+    hops = p[o];
+    return target.isValid();
+}
+
+bool RealMeshRouter::answerRouteRequest(const MessagePacket& packet) {
+    if (!isBackbone()) return false;
+    if (packet.header.hopCount + 1 >= packet.header.maxHops) return false;
+    RoutingEntry* route = findRoute(packet.destination);
+    if (!route || millis() - route->lastHeard > RM_ROUTE_PROXY_FRESH_MS) return false;
+    // Not back through the node that asked, nor through whoever just passed it to us
+    uint8_t from = packet.header.hopCount == 0 ? shortId(packet.source) : packet.header.pathHistory[0];
+    if (route->nextHopId == shortId(packet.source) || route->nextHopId == from) return false;
+    if (deliveredMessages.checkAndRemember(packet.source.uuid.bytes, RM_UUID_LENGTH,
+                                           packet.header.messageId ^ 0x5A5A5A5Au, millis())) {
+        return true;   // answered a copy already
+    }
+    Serial.printf("[ROUTER] Answering for %s (%d hops from here) to %s\n",
+                  route->destination.getFullAddress().c_str(), route->hopCount,
+                  packet.source.getFullAddress().c_str());
+    sendRouteReply(packet.source, route->destination, (uint8_t)std::min<uint16_t>(route->hopCount, 255));
+    return true;
+}
+
+void RealMeshRouter::learnFromRouteReply(const MessagePacket& packet, int16_t rssi, float snr) {
+    NodeAddress target;
+    uint8_t hops = 0;
+    if (!readReplyTarget(packet, target, hops)) return;
+    if (target.getFullAddress() == ownAddress.getFullAddress()) return;
+
+    if (hops > 0) {
+        // Someone answered for the target: it is that many hops beyond them,
+        // and we reach them the way their reply came
+        uint8_t via = packet.header.hopCount == 0 ? shortId(packet.source) : packet.header.pathHistory[0];
+        NodeAddress viaAddress;
+        auto it = neighbours.find(via);
+        if (it != neighbours.end()) viaAddress = it->second.address;
+        addRouteVia(target, via, viaAddress, packet.header.hopCount + 1 + hops, rssi, snr);
+    }
+
+    if (isPacketForUs(packet) && !isBroadcast(packet)) {
+        // Our answer: send what waited for this route
+        for (size_t i = 0; i < keyWaits.size(); i++) {
+            if (!keyWaits[i].forRoute || keyWaits[i].peer.getFullAddress() != target.getFullAddress()) continue;
+            KeyWait wait = keyWaits[i];
+            keyWaits.erase(keyWaits.begin() + i);
+            for (auto& p : wait.packets) p.destination = target;   // now with its UUID
+            Serial.printf("[ROUTER] Way to %s found, sending\n", target.getFullAddress().c_str());
+            sendPackets(wait.packets, true);
+            break;
+        }
+    }
+}
+
 static String hopName(uint8_t id, const NodeAddress& address) {
     if (address.isValid()) return address.getFullAddress();
     char buf[8];
@@ -951,7 +1169,7 @@ void RealMeshRouter::addRoute(const NodeAddress& destination, const NodeAddress&
 }
 
 void RealMeshRouter::addRouteVia(const NodeAddress& destination, uint8_t nextHopId, const NodeAddress& nextHop,
-                                 uint8_t hopCount, int16_t rssi, float snr) {
+                                 uint8_t hopCount, int16_t rssi, float snr, bool prefer) {
     if (nextHopId == 0 || !destination.isValid() || destination.getFullAddress() == ownAddress.getFullAddress()) {
         return;
     }
@@ -1002,7 +1220,7 @@ void RealMeshRouter::addRouteVia(const NodeAddress& destination, uint8_t nextHop
     entry.snr = snr;
     entry.destination.uuid = destination.uuid;
 
-    if (sameNextHop || better || stale) {
+    if (sameNextHop || better || stale || prefer) {
         if (nextHop.isValid() || !sameNextHop) entry.nextHop = nextHop;
         entry.nextHopId = nextHopId;
         entry.hopCount = hopCount;

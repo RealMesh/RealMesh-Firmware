@@ -117,6 +117,16 @@
 #define RM_MAX_MESSAGE_LENGTH      400
 #define RM_KEY_WAIT_MS             45000    // wait this long for a key reply, then ask once more
 #define RM_KEY_REQUESTS            2
+// Routes on demand (DESIGN.md): with no route, a node first asks for one
+// with a small packet; the data then goes along one path. Backbone nodes
+// that know the way answer for the destination. No answer: the message
+// floods as before.
+#define RM_ROUTE_WAIT_MS           20000
+#define RM_ROUTE_PROXY_FRESH_MS    900000   // a backbone answers for a node it heard within 15 min
+// A client node that heard a backbone node within this time leaves first
+// attempts of personal floods to the backbone; retries it relays as usual
+#define RM_BACKBONE_NEAR_MS        7200000  // 2 hours
+#define RM_CLIENT_PUBLIC_DELAY_MS  1500     // public messages: clients wait this much longer than backbones
 #define RM_SEGMENT_TIMEOUT_MS      180000   // receiver forgets an unfinished message after this
 
 // Queue Configuration

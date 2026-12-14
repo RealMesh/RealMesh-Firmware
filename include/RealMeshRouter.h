@@ -115,7 +115,14 @@ public:
     // Ask a node for its key now (also done automatically before the first
     // encrypted message)
     bool requestKey(const NodeAddress& peer);
-    size_t getWaitingForKeyCount() const { return keyWaits.size(); }
+    size_t getWaitingForKeyCount() const;
+    size_t getWaitingForRouteCount() const;
+
+    // Backbone nodes (fixed, powered) carry traffic for client nodes.
+    bool isBackbone() const { return ownStatus == NODE_STATIONARY; }
+    bool backboneNearby() const;              // heard a backbone neighbour recently
+    std::vector<NodeAddress> getBackboneNeighbours() const;
+    bool requestRoute(const NodeAddress& target);   // ask the network now
 
     // Routing table
     void addRoute(const NodeAddress& destination, const NodeAddress& nextHop, uint8_t hopCount,
@@ -155,8 +162,10 @@ public:
     void printNetworkStats();
 
 private:
+    // prefer: take this path even if it's not shorter (a retry came this
+    // way, so the way we knew probably broke)
     void addRouteVia(const NodeAddress& destination, uint8_t nextHopId, const NodeAddress& nextHop,
-                     uint8_t hopCount, int16_t rssi, float snr);
+                     uint8_t hopCount, int16_t rssi, float snr, bool prefer = false);
     struct PendingDelivery {
         MessagePacket packet;
         uint8_t retries;           // retries already queued
@@ -221,11 +230,19 @@ private:
         std::vector<MessagePacket> packets;   // built, not sealed yet
         uint32_t deadline;
         uint8_t requests;
+        bool forRoute;                        // waiting for a route, not a key
     };
+    std::map<uint8_t, uint32_t> backboneHeard;   // short ID -> millis() last heard
+    void noteBackbone(uint8_t id, uint32_t now);
+    void sendRouteRequest(const NodeAddress& target);
+    void sendRouteReply(const NodeAddress& requester, const NodeAddress& target, uint8_t hops);
+    bool answerRouteRequest(const MessagePacket& packet);
+    void learnFromRouteReply(const MessagePacket& packet, int16_t rssi, float snr);
+    bool clientSkipsRelay(const MessagePacket& packet) const;
     std::vector<KeyWait> keyWaits;
     uint32_t lastKeyRequestMs = 0;
     NodeAddress lastKeyRequestPeer;
-    void sendKeyPacket(const NodeAddress& peer, MessageType type);
+    void sendKeyPacket(const NodeAddress& peer, MessageType type, bool retry = false);
     void handleKeyPacket(const MessagePacket& packet);
     void handleEncryptedData(const MessagePacket& packet, int16_t rssi, float snr);
     void learnKey(const NodeAddress& peer, const uint8_t* key);

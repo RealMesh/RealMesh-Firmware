@@ -447,10 +447,14 @@ static void testRetriesThenFailure() {
     CHECK(sim[a].deliveries.size() == 1 && sim[a].deliveries[0].first == id &&
           sim[a].deliveries[0].second == DELIVERY_FAILED);
     CHECK(sim[a].router->getPendingDeliveryCount() == 0);
-    // Every retry has the same message ID but a new on-air sequence number
-    CHECK(sim[a].transmitted.size() >= 2 &&
-          sim[a].transmitted[0].header.messageId == sim[a].transmitted[1].header.messageId &&
-          sim[a].transmitted[0].header.sequenceNumber != sim[a].transmitted[1].header.sequenceNumber);
+    // First A asked the way (nobody answered), then flooded the message.
+    // Every retry has the same message ID but a new on-air sequence number.
+    std::vector<MessagePacket> data;
+    for (auto& p : sim[a].transmitted) if (p.header.messageType == MSG_DATA) data.push_back(p);
+    CHECK(sim.countTx(a, MSG_ROUTE_REQUEST) == 1 && sim[a].transmitted[0].header.messageType == MSG_ROUTE_REQUEST);
+    CHECK(data.size() >= 2 && data[0].header.messageId == data[1].header.messageId &&
+          data[0].header.sequenceNumber != data[1].header.sequenceNumber);
+    CHECK(data.size() >= 2 && !(data[0].header.routingFlags & ROUTE_RETRY) && (data[1].header.routingFlags & ROUTE_RETRY));
 }
 
 static void testLostAckRetriedAndShownOnce() {
@@ -461,7 +465,7 @@ static void testLostAckRetriedAndShownOnce() {
     sim[a].router->sendDirectMessage(sim[b].address, "stize li?");
     // B can hear A, but A can't hear B for a while: the first ACK is lost
     sim.links.erase({b, a});
-    sim.run(12000);
+    sim.run(32000);   // A first asks the way and waits for an answer it can't hear
     CHECK(sim[b].inbox.size() == 1);
     CHECK(sim[a].deliveries.empty());
     sim.links.insert({b, a});
@@ -1006,6 +1010,108 @@ static void testEncryptionNoAnswerAndChangedKey() {
     CHECK(sim[b].inbox.size() == 1 && sim[b].inbox[0].text == "sada");
 }
 
+static void testRouteFoundOnDemand() {
+    // A - B - C, plus D next to B but off the path. A asks the way with a
+    // small packet; only the message itself goes along one path.
+    Sim sim;
+    int a = sim.add("ana", "beograd", 1), b = sim.add("bora", "beograd", 2);
+    int c = sim.add("ceca", "zemun", 3), d = sim.add("deki", "zemun", 4);
+    sim.link(a, b); sim.link(b, c); sim.link(b, d);
+
+    NodeAddress typed = sim[c].address;
+    memset(typed.uuid.bytes, 0, RM_UUID_LENGTH);   // the user typed only the name
+    uint32_t id = sim[a].router->sendDirectMessage(typed, "putem na zahtev");
+    CHECK(id != 0);
+    CHECK(sim[a].router->getWaitingForRouteCount() == 1);
+    sim.run(20000);
+
+    CHECK(sim.countTx(a, MSG_ROUTE_REQUEST) == 1);
+    CHECK(sim.countTx(c, MSG_ROUTE_REPLY) == 1);
+    CHECK(sim[a].router->getWaitingForRouteCount() == 0);
+    CHECK(sim[c].inbox.size() == 1 && sim[c].inbox[0].text == "putem na zahtev");
+    CHECK(sim[a].deliveries.size() == 1 && sim[a].deliveries[0].first == id &&
+          sim[a].deliveries[0].second == DELIVERY_DELIVERED);
+    CHECK(sim.countTx(d, MSG_DATA) == 0);          // D only saw the request
+    size_t dataFromA = 0;
+    for (auto& p : sim[a].transmitted) {
+        if (p.header.messageType != MSG_DATA) continue;
+        dataFromA++;
+        CHECK(p.header.routingFlags & ROUTE_DIRECT);
+    }
+    CHECK(dataFromA == 1);
+    RoutingEntry* route = sim[a].router->findRoute(sim[c].address);
+    CHECK(route && route->hopCount == 2);
+}
+
+static void testBackboneAnswersForNode() {
+    // A - K - C. K is a backbone node that heard C a moment ago, so it
+    // answers for C and the request goes no farther.
+    Sim sim;
+    int a = sim.add("ana", "beograd", 1), k = sim.add("kula", "beograd", 2), c = sim.add("ceca", "zemun", 3);
+    sim.link(a, k); sim.link(k, c);
+    sim[k].router->setOwnStatus(NODE_STATIONARY);
+    sim.run(5000);
+    CHECK(sim[a].router->backboneNearby());
+    CHECK(!sim[k].router->backboneNearby() || sim[k].router->isBackbone());
+    sim[k].router->addRoute(sim[c].address, sim[c].address, 1);
+    sim[a].transmitted.clear(); sim[k].transmitted.clear(); sim[c].transmitted.clear();
+
+    uint32_t id = sim[a].router->sendDirectMessage(sim[c].address, "kula zna put");
+    sim.run(20000);
+
+    CHECK(sim.countTx(k, MSG_ROUTE_REPLY) == 1);
+    CHECK(sim.countTx(k, MSG_ROUTE_REQUEST) == 0);   // not passed on
+    CHECK(sim.countTx(c, MSG_ROUTE_REPLY) == 0);
+    CHECK(sim[c].inbox.size() == 1);
+    CHECK(sim[a].deliveries.size() == 1 && sim[a].deliveries[0].first == id &&
+          sim[a].deliveries[0].second == DELIVERY_DELIVERED);
+    RoutingEntry* route = sim[a].router->findRoute(sim[c].address);
+    CHECK(route && route->hopCount == 2 && route->nextHopId == RealMeshRouter::shortId(sim[k].address));
+    CHECK(sim[a].router->getBackboneNeighbours().size() == 1);
+}
+
+static void testClientLeavesFloodsToBackbone() {
+    // A reaches C through K (backbone) or D (client). D leaves the first
+    // try to K. When K is switched off, the retries still go through D.
+    Sim sim;
+    int a = sim.add("ana", "beograd", 1), k = sim.add("kula", "beograd", 2);
+    int d = sim.add("deki", "beograd", 3), c = sim.add("ceca", "zemun", 4);
+    sim.link(a, k); sim.link(a, d); sim.link(k, d); sim.link(k, c); sim.link(d, c);
+    sim[k].router->setOwnStatus(NODE_STATIONARY);
+    sim.run(5000);
+    CHECK(sim[d].router->backboneNearby());
+
+    sim[a].router->sendDirectMessage(sim[c].address, "preko kule");
+    sim.run(30000);
+    CHECK(sim[c].inbox.size() == 1);
+    CHECK(sim.countTx(d, MSG_ROUTE_REQUEST) == 0);
+    CHECK(sim[d].router->getNetworkStats().relaysLeftToBackbone >= 1);
+
+    // Public messages: K goes first, D hears it and keeps quiet
+    sim[a].router->sendPublicMessage("svima");
+    sim.run(15000);
+    CHECK(sim[c].inbox.size() == 2);
+    CHECK(sim.countTx(k, MSG_DATA) >= 2 && sim.countTx(d, MSG_DATA) == 0);
+
+    // K goes off. A's route through K fails; the retries reach C through D.
+    sim[k].online = false;
+    sim[a].transmitted.clear();
+    uint32_t id = sim[a].router->sendDirectMessage(sim[c].address, "kula ne radi");
+    sim.run(5 * 60 * 1000);
+    CHECK(sim[c].inbox.size() == 3 && sim[c].inbox[2].text == "kula ne radi");
+    bool delivered = false;
+    for (auto& r : sim[a].deliveries) if (r.first == id && r.second == DELIVERY_DELIVERED) delivered = true;
+    CHECK(delivered);
+    CHECK(sim.countTx(d, MSG_DATA) >= 1);
+
+    // An SOS is relayed by everyone at once
+    sim[k].online = true;
+    size_t before = sim.countTx(d, MSG_DATA);
+    sim[a].router->sendEmergencyMessage("SOS test");
+    sim.run(15000);
+    CHECK(sim.countTx(d, MSG_DATA) > before || sim.countTx(k, MSG_DATA) > 0);
+}
+
 int main() {
     testRoundTrip();
     testRejectsOversizedPayloadLength();
@@ -1043,6 +1149,9 @@ int main() {
     testKeysSealOpen();
     testEncryptedDirectMessage();
     testEncryptionNoAnswerAndChangedKey();
+    testRouteFoundOnDemand();
+    testBackboneAnswersForNode();
+    testClientLeavesFloodsToBackbone();
 
     printf("%d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;

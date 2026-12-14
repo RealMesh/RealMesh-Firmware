@@ -391,6 +391,8 @@ String RealMeshAPI::getStatus() {
     doc["state"] = (int)meshNode->getCurrentState();
     doc["uptime"] = millis() / 1000;
     doc["stationary"] = meshNode->isStationary();
+    doc["role"] = meshNode->roleName();
+    doc["backboneNearby"] = meshNode->backboneNearby();
     doc["firmware"] = RM_FIRMWARE_VERSION;
     doc["protocol"] = RM_PROTOCOL_VERSION;
     doc["frequency"] = RM_FREQ_MHZ;
@@ -450,6 +452,7 @@ String RealMeshAPI::getNodes(size_t offset) {
         n["snr"] = node.snr;
         n["lastHeard"] = (now - node.lastHeardMs) / 1000;   // seconds ago
         n["stationary"] = node.status == NODE_STATIONARY;
+        n["backbone"] = node.status == NODE_STATIONARY;
     }
     
     doc["count"] = knownNodes.size();
@@ -989,6 +992,7 @@ String RealMeshAPI::getSettings() {
     doc["name"] = own.nodeId;
     doc["subdomain"] = own.subdomain;
     doc["stationary"] = meshNode->isStationary();
+    doc["role"] = meshNode->roleName();
     doc["txPower"] = settings.txPower();
     doc["txPowerMin"] = RealMeshSettings::MIN_TX_POWER;
     doc["txPowerMax"] = RealMeshSettings::MAX_TX_POWER;
@@ -1010,7 +1014,8 @@ String RealMeshAPI::getSettings() {
 }
 
 String RealMeshAPI::applySettings(const JsonDocument& doc) {
-    // {"command":"setSettings", "txPower":14, "stationary":true,
+    // {"command":"setSettings", "txPower":14, "role":"backbone" (or the
+    //  older "stationary":true),
     //  "radioProfile":"medium"}: any subset. Power and role apply now;
     // the radio profile at the next restart.
     if (!meshNode) {
@@ -1027,6 +1032,13 @@ String RealMeshAPI::applySettings(const JsonDocument& doc) {
     }
     if (doc["stationary"].is<bool>()) {
         meshNode->setStationary(doc["stationary"].as<bool>());
+    }
+    if (doc["role"].is<const char*>()) {
+        String role = doc["role"].as<const char*>();
+        if (role != "backbone" && role != "client") {
+            return createResponse(false, "", "role must be backbone or client");
+        }
+        meshNode->setStationary(role == "backbone");
     }
     if (doc["radioProfile"].is<const char*>()) {
         String wanted = doc["radioProfile"].as<const char*>();
@@ -1057,6 +1069,7 @@ String RealMeshAPI::applySettings(const JsonDocument& doc) {
     out["blePin"] = settings.blePin();
     out["txPower"] = settings.txPower();
     out["stationary"] = meshNode->isStationary();
+    out["role"] = meshNode->roleName();
     out["encryptDirect"] = settings.encryptDirect();
     out["radioProfile"] = radioProfileName(settings.radioProfile());
     out["rebootRequired"] = settings.radioProfile() != settings.activeRadioProfile();
