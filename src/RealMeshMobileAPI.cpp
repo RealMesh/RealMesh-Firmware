@@ -523,6 +523,8 @@ String RealMeshAPI::getNetworkStats() {
     doc["lastAnnounce"] = stats.lastHeartbeat;
     doc["airtimeUsedMs"] = stats.airtimeUsedMs;      // in the last hour
     doc["dutyCycleUsed"] = stats.networkLoad;        // % of the hourly budget
+    doc["heldMessages"] = stats.heldMessages;        // backbone: kept for nodes out of reach
+    doc["heldReleased"] = stats.heldReleased;
     
     String result;
     serializeJson(doc, result);

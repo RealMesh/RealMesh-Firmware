@@ -175,6 +175,8 @@ struct NetworkStats {
     uint32_t routeAnswers;       // route requests we answered (for ourselves or for others)
     uint32_t messagesDelivered;  // our direct messages confirmed by ACK
     uint32_t messagesFailed;     // our direct messages that got no ACK after all retries
+    uint32_t heldMessages;       // backbone: messages kept for nodes out of reach
+    uint32_t heldReleased;       // backbone: held messages sent again when their node came back
     uint32_t routingTableSize;
     uint32_t lastHeartbeat;      // last announce we sent (millis)
     uint32_t airtimeUsedMs;      // our transmit time in the last hour

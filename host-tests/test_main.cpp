@@ -1223,6 +1223,42 @@ static void testPrivateChannels() {
     CHECK(copy.remove("porodica") && copy.count() == 0);
 }
 
+static void testStoreAndForward() {
+    // A - K - C. K is a backbone node; C is switched off when A writes.
+    // A gives up, K keeps the message, C comes back later and gets it,
+    // and A finally hears that it was delivered.
+    Sim sim;
+    int a = sim.add("ana", "beograd", 1), k = sim.add("kula", "beograd", 2), c = sim.add("ceca", "zemun", 3);
+    sim.link(a, k); sim.link(k, c);
+    sim[k].router->setOwnStatus(NODE_STATIONARY);
+    sim.run(5000);
+    // Keys are exchanged while C is around (encrypted messages need them)
+    sim[a].router->sendDirectMessage(sim[c].address, "zdravo", true);
+    sim.run(30000);
+    CHECK(sim[c].inbox.size() == 1 && sim[k].router->getHeldCount() == 0);   // the ACK went past K
+    sim[c].inbox.clear();
+    sim[a].deliveries.clear();
+    sim[c].online = false;
+    uint32_t id = sim[a].router->sendDirectMessage(sim[c].address, "javi se kad stignes", true);
+    sim.run(400000);
+    CHECK(sim[c].inbox.empty());
+    CHECK(sim[a].deliveries.size() == 1 && sim[a].deliveries[0].second == DELIVERY_FAILED);
+    CHECK(sim[k].router->getHeldCount() >= 1);
+
+    // C is back and says something: K sends the held message
+    sim[c].online = true;
+    sim[c].router->sendPublicMessage("evo me");
+    sim.run(60000);
+    CHECK(sim[c].inbox.size() == 1 && sim[c].inbox[0].text == "javi se kad stignes");
+    CHECK(sim[k].router->getHeldCount() == 0);   // the ACK went past K
+    CHECK(sim[a].deliveries.size() == 2 && sim[a].deliveries[1].first == id &&
+          sim[a].deliveries[1].second == DELIVERY_DELIVERED);
+    CHECK(sim[k].router->getNetworkStats().heldReleased == 1);
+
+    // Client nodes keep nothing
+    CHECK(sim[a].router->getHeldCount() == 0);
+}
+
 static void testRemoteAdmin() {
     using namespace RealMeshAdmin;
     // Texts: build and split
@@ -1317,6 +1353,7 @@ int main() {
     testBackboneAnswersForNode();
     testClientLeavesFloodsToBackbone();
     testRemoteAdmin();
+    testStoreAndForward();
 
     printf("%d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;

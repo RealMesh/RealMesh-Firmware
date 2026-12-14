@@ -123,6 +123,9 @@ public:
     bool requestKey(const NodeAddress& peer);
     size_t getWaitingForKeyCount() const;
     size_t getWaitingForRouteCount() const;
+    // Store and forward: messages a backbone node keeps for client nodes
+    // that were out of reach
+    size_t getHeldCount() const { return held.size(); }
 
     // Backbone nodes (fixed, powered) carry traffic for client nodes.
     bool isBackbone() const { return ownStatus == NODE_STATIONARY; }
@@ -182,6 +185,22 @@ private:
         uint32_t ackDeadline;      // valid once transmitted
         bool relayReported;        // "relayed" already told to the app
     };
+
+    struct HeldMessage {
+        MessagePacket packet;      // as we relayed it
+        uint32_t heldAtMs;
+        uint32_t lastTryMs;
+        uint8_t attempts;
+    };
+    std::vector<HeldMessage> held;
+    void holdForLater(const MessagePacket& forward, uint32_t now);
+    void dropHeld(uint32_t messageId, const NodeAddress& destination);
+    void releaseHeldFor(const NodeAddress& node, uint32_t now);
+    void processHeld(uint32_t now);
+    // Our messages reported as failed: an ACK may still come if a backbone
+    // node delivers them later
+    struct LateAck { uint32_t messageId; NodeAddress destination; uint32_t failedAtMs; };
+    std::vector<LateAck> lateAcks;
 
     struct PendingRepeat {
         MessagePacket packet;

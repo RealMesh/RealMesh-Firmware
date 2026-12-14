@@ -53,6 +53,7 @@ void RealMeshRouter::loop() {
     processRepeats(now);
     processTraces(now);
     processKeyWaits(now);
+    processHeld(now);
     txQueue.dropExpired(now, RM_MESSAGE_MAX_AGE);
     pumpTxQueue(now);
 
@@ -94,6 +95,16 @@ bool RealMeshRouter::processIncomingPacket(const MessagePacket& packet, int16_t 
     stats.avgRSSI = (stats.messagesReceived == 1) ? rssi : (stats.avgRSSI * 0.9f) + (rssi * 0.1f);
 
     learnFromPacket(packet, rssi, snr);
+    if (!held.empty()) {
+        // An ACK on its way back: the message got through, forget our copy
+        if ((packet.header.messageType == MSG_ACK) && packet.header.payloadLength >= sizeof(uint32_t)) {
+            uint32_t ackedId;
+            memcpy(&ackedId, packet.payload, sizeof(uint32_t));
+            dropHeld(ackedId, packet.source);
+        }
+        // The node is back: send what it missed
+        releaseHeldFor(packet.source, millis());
+    }
     if (packet.header.messageType == MSG_ROUTE_REPLY) {
         // Every node on the way back learns the route too
         learnFromRouteReply(packet, rssi, snr);
@@ -402,6 +413,17 @@ void RealMeshRouter::handleAckMessage(const MessagePacket& packet) {
         }
         return;
     }
+
+    // A message we gave up on, delivered later by a backbone node
+    for (size_t i = 0; i < lateAcks.size(); i++) {
+        if (lateAcks[i].messageId != ackedId) continue;
+        NodeAddress destination = lateAcks[i].destination;
+        lateAcks.erase(lateAcks.begin() + i);
+        stats.messagesDelivered++;
+        Serial.printf("[ROUTER] Message %08x delivered late to %s\n", ackedId, destination.getFullAddress().c_str());
+        if (deliveryCallback) deliveryCallback(ackedId, destination, DELIVERY_DELIVERED);
+        return;
+    }
 }
 
 bool RealMeshRouter::queueRelay(const MessagePacket& packet, int16_t rssi, float snr) {
@@ -464,7 +486,83 @@ bool RealMeshRouter::queueRelay(const MessagePacket& packet, int16_t rssi, float
     }
 
     enqueue(forward, now + delay, true, arrivedFlood);
+    if (isBackbone() && forward.header.messageType == MSG_DATA && !isBroadcast(forward)) {
+        holdForLater(forward, now);
+    }
     return true;
+}
+
+// ----------------------------------------------------------------------------
+// Store and forward (backbone nodes)
+// ----------------------------------------------------------------------------
+
+void RealMeshRouter::holdForLater(const MessagePacket& forward, uint32_t now) {
+    for (HeldMessage& h : held) {
+        if (h.packet.header.messageId == forward.header.messageId &&
+            memcmp(h.packet.source.uuid.bytes, forward.source.uuid.bytes, RM_UUID_LENGTH) == 0) {
+            return;   // a retry of one we already keep
+        }
+    }
+    if (held.size() >= RM_HOLD_MAX_MESSAGES) held.erase(held.begin());   // oldest goes
+    HeldMessage h;
+    h.packet = forward;
+    h.heldAtMs = now;
+    h.lastTryMs = 0;
+    h.attempts = 0;
+    held.push_back(h);
+}
+
+void RealMeshRouter::dropHeld(uint32_t messageId, const NodeAddress& destination) {
+    for (size_t i = 0; i < held.size(); i++) {
+        if (held[i].packet.header.messageId == messageId &&
+            held[i].packet.destination.getFullAddress() == destination.getFullAddress()) {
+            held.erase(held.begin() + i);
+            return;
+        }
+    }
+}
+
+void RealMeshRouter::releaseHeldFor(const NodeAddress& node, uint32_t now) {
+    String address = node.getFullAddress();
+    for (HeldMessage& h : held) {
+        if (h.packet.destination.getFullAddress() != address) continue;
+        // While the sender is still retrying, its own copies will do
+        if (now - h.heldAtMs < RM_HOLD_ARM_MS) continue;
+        if (h.lastTryMs && now - h.lastTryMs < RM_HOLD_RETRY_MS) continue;
+        if (h.attempts >= RM_HOLD_ATTEMPTS) continue;
+        MessagePacket copy = h.packet;
+        // New sequence number: relays see a new copy; the receiver still
+        // shows it once and ACKs it to the original sender
+        copy.header.sequenceNumber += 0x40 + h.attempts;
+        // Still our relay of the sender's packet (hops and path stay), but
+        // aimed at the node now that we have heard it
+        uint8_t keep = copy.header.routingFlags & ~(ROUTE_DIRECT | ROUTE_FLOOD);
+        RoutingEntry* route = findRoute(copy.destination);
+        copy.header.routingFlags = keep | ROUTE_RETRY | (route ? ROUTE_DIRECT : ROUTE_FLOOD);
+        copy.header.nextHop = route ? route->nextHopId : 0;
+        seenPackets.checkAndRemember(copy.source.uuid.bytes, RM_UUID_LENGTH, packetKey(copy), now);
+        // Give the node a moment to finish what it is sending
+        enqueue(copy, now + 1500 + randomBelow(RM_RELAY_JITTER_MS), false, false);
+        h.attempts++;
+        h.lastTryMs = now;
+        stats.heldReleased++;
+        Serial.printf("[ROUTER] %s is back: resending held message %08x (try %u)\n",
+                      address.c_str(), copy.header.messageId, h.attempts);
+    }
+}
+
+void RealMeshRouter::processHeld(uint32_t now) {
+    for (size_t i = 0; i < held.size();) {
+        const HeldMessage& h = held[i];
+        bool expired = now - h.heldAtMs > RM_HOLD_MAX_AGE_MS;
+        bool givenUp = h.attempts >= RM_HOLD_ATTEMPTS && now - h.lastTryMs > RM_HOLD_RETRY_MS;
+        if (expired || givenUp || !isBackbone()) held.erase(held.begin() + i);
+        else i++;
+    }
+    for (size_t i = 0; i < lateAcks.size();) {
+        if (now - lateAcks[i].failedAtMs > RM_HOLD_MAX_AGE_MS) lateAcks.erase(lateAcks.begin() + i);
+        else i++;
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -668,6 +766,10 @@ void RealMeshRouter::reportDelivery(uint32_t messageId, const NodeAddress& desti
         if (group.waiting.empty()) partGroups.erase(partGroups.begin() + g);
         if (report && deliveryCallback) deliveryCallback(reportedId, destination, state);
         return;
+    }
+    if (state == DELIVERY_FAILED) {
+        if (lateAcks.size() >= RM_LATE_ACK_MEMORY) lateAcks.erase(lateAcks.begin());
+        lateAcks.push_back({messageId, destination, millis()});
     }
     if (deliveryCallback) deliveryCallback(messageId, destination, state);
 }
@@ -1399,6 +1501,7 @@ NetworkStats RealMeshRouter::getNetworkStats() const {
     NetworkStats s = stats;
     uint32_t now = millis();
     s.routingTableSize = routingTable.size();
+    s.heldMessages = held.size();
     s.airtimeUsedMs = dutyCycle.usedMs(now);
     s.networkLoad = dutyCycle.loadPercent(now);
     return s;

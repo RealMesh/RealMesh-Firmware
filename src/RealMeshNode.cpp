@@ -1297,7 +1297,9 @@ String RealMeshNode::runAdminCommand(const String& from, const String& command) 
         out["tx"] = settings.effectiveTxPower();
         out["nodes"] = getKnownNodesCount();
         out["queue"] = getTxQueueSize();
-        out["duty"] = getNetworkStats().networkLoad;   // % of the hourly airtime budget
+        NetworkStats stats = getNetworkStats();
+        out["duty"] = stats.networkLoad;   // % of the hourly airtime budget
+        if (isBackbone()) out["held"] = stats.heldMessages;   // kept for nodes out of reach
         RealMeshBattery& battery = RealMeshBattery::instance();
         if (battery.present()) {
             out["mv"] = battery.millivolts();

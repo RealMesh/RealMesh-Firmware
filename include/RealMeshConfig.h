@@ -150,6 +150,14 @@
 #define RM_MAX_RETRY_ATTEMPTS      3        // retries after the first send
 #define RM_SOS_REPEATS             2        // SOS is sent again this many times
 #define RM_SOS_REPEAT_INTERVAL_MS  30000    // ... this far apart
+// Store and forward (backbone nodes): direct messages that a client node
+// missed are kept and sent again when that node is heard
+#define RM_HOLD_MAX_MESSAGES       16       // ~300 B each
+#define RM_HOLD_MAX_AGE_MS         (24UL * 3600UL * 1000UL)
+#define RM_HOLD_ARM_MS             240000   // after the sender's own retries end
+#define RM_HOLD_RETRY_MS           60000    // between our tries once the node is back
+#define RM_HOLD_ATTEMPTS           3
+#define RM_LATE_ACK_MEMORY         8        // failed messages that may still be delivered later
 #define RM_MAX_PENDING_TRACES      4        // traceroutes waiting for an answer
 #define RM_SOS_HOLD_MS             3000     // hold the USR button this long for SOS
 #define RM_CONGESTION_THRESHOLD    80       // Percentage
