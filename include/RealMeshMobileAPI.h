@@ -50,6 +50,7 @@ public:
     // Battery warning level changed (low, critical, or back to ok)
     void notifyBattery();
     void notifyKeyEvent(const String& peer, const String& event);
+    void setSlowAdvertising(bool slow);   // power saving: advertise about once a second
     // Pairing with a phone: the node shows its PIN while a phone pairs and
     // reports whether pairing worked. Called from loop(), not the BLE task.
     enum PairingEvent : uint8_t { PAIRING_NONE = 0, PAIRING_SHOW_PIN, PAIRING_OK, PAIRING_FAILED };

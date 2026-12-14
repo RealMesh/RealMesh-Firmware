@@ -29,6 +29,7 @@ void RealMeshSettings::load() {
     lat_ = prefs.getDouble("lat", 0);
     lon_ = prefs.getDouble("lon", 0);
     encryptDirect_ = prefs.getBool("enc", true);
+    powerSave_ = prefs.getBool("psave", true);
     prefs.end();
     activeRadioProfile_ = radioProfile_;
     if (!isValidBlePin(blePin_)) {
@@ -55,6 +56,15 @@ bool RealMeshSettings::setEncryptDirect(bool on) {
     prefs.putBool("enc", on);
     prefs.end();
     encryptDirect_ = on;
+    return true;
+}
+
+bool RealMeshSettings::setPowerSave(bool on) {
+    Preferences prefs;
+    if (!prefs.begin(NS, false)) return false;
+    prefs.putBool("psave", on);
+    prefs.end();
+    powerSave_ = on;
     return true;
 }
 

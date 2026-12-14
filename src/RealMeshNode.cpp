@@ -411,6 +411,10 @@ size_t RealMeshNode::maxMessageLength(const String& targetAddress) {
     return router->maxMessageLength(target, encrypt);
 }
 
+bool RealMeshNode::powerSaveActive() const {
+    return RealMeshSettings::instance().powerSave() && !isBackbone();
+}
+
 void RealMeshNode::setStationary(bool stationary) {
     RealMeshSettings::instance().setStationary(stationary);
     if (router) {

@@ -38,6 +38,8 @@ void showHelp();
 void showStatus();
 void changeName(const String& args);
 void changeType(const String& args);
+void changePower(const String& args);
+void updatePowerMode();
 void controlWiFi(const String& args);
 void controlBluetooth(const String& args);
 void controlLED(const String& args);
@@ -358,6 +360,8 @@ void loop() {
   if (mobileAPI) {
     mobileAPI->loop();
   }
+
+  updatePowerMode();
   
   // Display refreshes automatically when content changes
   // No need for periodic polling - saves power and reduces e-ink wear
@@ -420,6 +424,8 @@ void processCommand(const String& command) {
     changeName(args);
   } else if (cmd == "type" || cmd == "role") {
     changeType(args);
+  } else if (cmd == "power") {
+    changePower(args);
   } else if (cmd == "wifi") {
     controlWiFi(args);
   } else if (cmd == "ble") {
@@ -497,6 +503,7 @@ void showHelp() {
   Serial.println("Configuration:");
   Serial.println("  name <id> <domain> - Change node name and domain");
   Serial.println("  role <client|backbone> - Client (carried, saves power) or backbone (fixed, relays for others)");
+  Serial.println("  power <save|full>  - Power saving on a client node (slower CPU and Bluetooth, no LED blink)");
   Serial.println("");
   Serial.println("Hardware:");
   Serial.println("  led on|off|toggle - Control LED state");
@@ -730,6 +737,43 @@ void changeType(const String& args) {
     displayManager->setNodeType(backbone ? "Backbone" : "Client");
     displayManager->showTemporaryMessage("Role", backbone ? "Now: Backbone" : "Now: Client", DISPLAY_MSG_INFO, 3000);
   }
+}
+
+// Applies the power mode when the setting or the role changed (the app,
+// the CLI or a restart). Light sleep is not used: the node must hear every
+// LoRa packet and stay reachable for the phone.
+static int appliedPowerSave = -1;
+void updatePowerMode() {
+  static uint32_t lastCheck = 0;
+  if (appliedPowerSave >= 0 && millis() - lastCheck < 1000) return;
+  lastCheck = millis();
+  if (!meshNode) return;
+  bool save = meshNode->powerSaveActive();
+  if ((int)save == appliedPowerSave) return;
+  appliedPowerSave = save;
+  // 80 MHz is the lowest speed Bluetooth works at; the radio and the
+  // display don't need more
+  setCpuFrequencyMhz(save ? 80 : 240);
+  if (ledManager) ledManager->setHeartbeatEnabled(!save);
+  if (mobileAPI) mobileAPI->setSlowAdvertising(save);
+  Serial.printf("Power: %s (CPU %u MHz)\n", save ? "saving" : "full", (unsigned)getCpuFrequencyMhz());
+}
+
+void changePower(const String& args) {
+  String mode = args;
+  mode.trim();
+  mode.toLowerCase();
+  if (mode == "save" || mode == "on") {
+    RealMeshSettings::instance().setPowerSave(true);
+  } else if (mode == "full" || mode == "off") {
+    RealMeshSettings::instance().setPowerSave(false);
+  } else if (!mode.isEmpty()) {
+    Serial.println("Usage: power <save|full>");
+    return;
+  }
+  updatePowerMode();
+  Serial.printf("Power saving %s%s\n", RealMeshSettings::instance().powerSave() ? "on" : "off",
+                meshNode && meshNode->isBackbone() ? " (backbone nodes always run at full power)" : "");
 }
 
 void controlWiFi(const String& args) {

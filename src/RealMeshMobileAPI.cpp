@@ -393,6 +393,7 @@ String RealMeshAPI::getStatus() {
     doc["stationary"] = meshNode->isStationary();
     doc["role"] = meshNode->roleName();
     doc["backboneNearby"] = meshNode->backboneNearby();
+    doc["powerSave"] = meshNode->powerSaveActive();
     doc["firmware"] = RM_FIRMWARE_VERSION;
     doc["protocol"] = RM_PROTOCOL_VERSION;
     doc["frequency"] = RM_FREQ_MHZ;
@@ -939,6 +940,18 @@ void RealMeshAPI::notifyTrace(uint32_t traceId, const NodeAddress& target, bool 
     recordEvent(doc);
 }
 
+void RealMeshAPI::setSlowAdvertising(bool slow) {
+    // Units of 0.625 ms: about 0.5-1 s when saving power, else ~100 ms
+    BLEAdvertising* advertising = BLEDevice::getAdvertising();
+    if (!advertising) return;
+    advertising->setMinInterval(slow ? 0x320 : 0x20);
+    advertising->setMaxInterval(slow ? 0x640 : 0xA0);
+    if (bleServer && bleServer->getConnectedCount() == 0) {
+        advertising->stop();
+        advertising->start();
+    }
+}
+
 String RealMeshAPI::securityCommand(const JsonDocument& doc) {
     // {"command":"security","address":"deki@zemun"}: the security code for
     // that node (compare it in person), {"forget":true} to drop a changed
@@ -1006,6 +1019,8 @@ String RealMeshAPI::getSettings() {
     doc["blePin"] = settings.blePin();
     doc["pairedPhones"] = pairedPhoneCount();
     doc["encryptDirect"] = settings.encryptDirect();
+    doc["powerSave"] = settings.powerSave();
+    doc["powerSaveActive"] = meshNode->powerSaveActive();
     doc["keyFingerprint"] = meshNode->keyFingerprint();
     doc["knownKeys"] = meshNode->knownKeyCount();
     String result;
@@ -1054,6 +1069,9 @@ String RealMeshAPI::applySettings(const JsonDocument& doc) {
     if (doc["encryptDirect"].is<bool>()) {
         settings.setEncryptDirect(doc["encryptDirect"].as<bool>());
     }
+    if (doc["powerSave"].is<bool>()) {
+        settings.setPowerSave(doc["powerSave"].as<bool>());   // main loop applies it
+    }
     if (!doc["blePin"].isNull()) {
         uint32_t pin = doc["blePin"].as<uint32_t>();
         if (!isValidBlePin(pin)) {
@@ -1071,6 +1089,8 @@ String RealMeshAPI::applySettings(const JsonDocument& doc) {
     out["stationary"] = meshNode->isStationary();
     out["role"] = meshNode->roleName();
     out["encryptDirect"] = settings.encryptDirect();
+    out["powerSave"] = settings.powerSave();
+    out["powerSaveActive"] = meshNode->powerSaveActive();
     out["radioProfile"] = radioProfileName(settings.radioProfile());
     out["rebootRequired"] = settings.radioProfile() != settings.activeRadioProfile();
     String result;

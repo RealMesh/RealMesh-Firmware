@@ -72,6 +72,11 @@ public:
     bool encryptDirect() const { return encryptDirect_; }
     bool setEncryptDirect(bool on);
 
+    // Power saving on client nodes: slower CPU, slower Bluetooth
+    // advertising, no LED blink. Backbone nodes always run at full power.
+    bool powerSave() const { return powerSave_; }
+    bool setPowerSave(bool on);
+
     static constexpr int8_t MIN_TX_POWER = 2;
     static constexpr int8_t MAX_TX_POWER = 22;
 
@@ -87,4 +92,5 @@ private:
     uint32_t positionSetMs_ = 0;
     uint32_t blePin_ = 0;
     bool encryptDirect_ = true;
+    bool powerSave_ = true;
 };

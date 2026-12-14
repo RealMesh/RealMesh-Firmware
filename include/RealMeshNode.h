@@ -64,6 +64,8 @@ public:
     bool isBackbone() const { return isStationary(); }
     const char* roleName() const { return isBackbone() ? "backbone" : "client"; }
     bool backboneNearby() const { return router ? router->backboneNearby() : false; }
+    // Power saving applies to client nodes only
+    bool powerSaveActive() const;
     size_t waitingForRouteCount() const { return router ? router->getWaitingForRouteCount() : 0; }
     
     // Messaging interface. Each returns the message ID (0 = refused).

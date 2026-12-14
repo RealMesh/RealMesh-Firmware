@@ -164,6 +164,6 @@
 
 // Version Information
 #define RM_PROTOCOL_VERSION        3        // 3: 18-byte header, CRC over whole packet, long messages in parts
-#define RM_FIRMWARE_VERSION        "0.3.0"
+#define RM_FIRMWARE_VERSION        "0.4.0"
 
 #endif // REALMESH_CONFIG_H
