@@ -594,6 +594,27 @@ void processCommand(const String& command) {
     }
   } else if (cmd == "mqtt") {
     controlMqtt(args);
+  } else if (cmd == "map") {
+    // What this node puts in its announces, and what it heard from others
+    RealMeshSettings& settings = RealMeshSettings::instance();
+    if (args == "share on" || args == "share off") {
+      settings.setSharePosition(args == "share on");
+      if (settings.sharePosition() && settings.hasPosition()) meshNode->announceNow();
+    } else if (args == "announce") {
+      Serial.println(meshNode->announceNow() ? "Announce queued" : "Announced a few minutes ago; try later");
+    }
+    Serial.printf("Position %s, %s\n",
+                  settings.hasPosition() ? (String(settings.latitude(), 5) + ", " + String(settings.longitude(), 5)).c_str() : "not set",
+                  settings.sharePosition() ? "shared in announces" : "not shared");
+    uint32_t now = millis();
+    for (const auto& h : meshNode->getHeardTelemetry()) {
+      const NodeTelemetry& t = h.telemetry;
+      Serial.printf("  %s:", h.address.getFullAddress().c_str());
+      if (t.hasBattery()) Serial.printf(" %u%% %umV", t.batteryPercent, t.millivolts);
+      if (t.hasTemperature()) Serial.printf(" %.1fC", t.temperature());
+      if (t.hasPosition()) Serial.printf(" %.5f,%.5f", t.latitude(), t.longitude());
+      Serial.printf(" (%lu min ago)\n", (unsigned long)((now - h.heardMs) / 60000));
+    }
   } else if (cmd == "key") {
     Serial.printf("Encryption key %s, %u keys of other nodes, direct messages %s\n",
                   meshNode->keyFingerprint().c_str(), (unsigned)meshNode->knownKeyCount(),
@@ -655,6 +676,9 @@ void showHelp() {
   Serial.println("  mqtt              - MQTT bridge for Home Assistant (state and settings)");
   Serial.println("  mqtt wifi <ssid> [password] / mqtt server <host> [port] [user] [password]");
   Serial.println("  mqtt prefix <p> / mqtt on / mqtt off");
+  Serial.println("  map               - Battery and positions heard from nodes nearby");
+  Serial.println("  map share on|off  - Put this node's position in its announces");
+  Serial.println("  map announce      - Send battery and position now (at most every 5 min)");
   Serial.println("  admin             - Who may send admin commands to this node");
   Serial.println("  admin add|remove <addr>  - Allow or stop an admin");
   Serial.println("  admin send <addr> <cmd>  - status, get, set <tx|role|power|region> <value>, reboot");

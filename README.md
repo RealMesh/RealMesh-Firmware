@@ -154,6 +154,26 @@ encrypt on
 # Range test: 20 traceroutes, one every 30 s ("range stop" ends it)
 range deki@zemun 20 30
 
+# Radio region: frequency, power limit and duty cycle (after restart)
+region EU_868
+
+# Private channels: only nodes with the key read them
+channel add porodica
+channel remove porodica
+
+# Remote admin of backbone nodes (encrypted; the node must list you)
+admin add ana@beograd
+admin send krov@zemun status
+
+# Home Assistant over Wi-Fi (MQTT)
+mqtt wifi MyWifi secret
+mqtt server 192.168.1.10 1883
+mqtt on
+
+# Map: battery and positions heard nearby; share this node's position
+map
+map share on
+
 # Reboot device
 reboot
 
@@ -317,6 +337,59 @@ Traceroute result:
 Each hop is the node that received the packet and how well it heard the
 previous one. `success: false` means no answer came in time.
 
+## New in 0.5.0
+
+**Per-message status.** Direct messages report `queued`, `relayed` (a
+neighbour passed it on), `delivered` or `failed`; the app can send a failed
+message again.
+
+**Regions.** `setSettings {"region":"US_915"}`: EU_868 (869.525 MHz, 10%
+duty), US_915, ANZ_915, IN_865. Applied at the next restart; all nodes must
+use the same region.
+
+**Private channels.** `addChannel {"name","key"}` (no key: a new random
+one), `removeChannel`, `channels`. Channel messages are encrypted with the
+channel key (AES-CCM); other nodes relay them without reading them. Send to
+`#name`. The app shares a channel or your address as a QR code
+(`realmesh://channel?name=&key=`, `realmesh://contact?addr=`).
+
+**Remote admin.** A backbone node takes commands only from addresses on its
+admin list (`addAdmin`, `removeAdmin`, `admins`), only over an encrypted
+direct message. `{"command":"admin","to":"krov@zemun","cmd":"status"}`
+answers with a `tag`; the reply comes as an `adminReply` event. Commands:
+`status`, `get`, `set tx|role|power|region <value>`, `reboot`.
+
+**Store and forward.** A backbone node that relays a direct message keeps a
+copy (up to 16, for 24 hours). If no ACK comes back and the destination is
+heard again later, it sends the copy again. A late ACK still marks the
+message delivered at the sender.
+
+**Home Assistant (MQTT).** `setMqtt {"enabled":true,"ssid","wifiPass",
+"host","port","user","pass","prefix"}`; `mqtt` shows the state (`off`,
+`wifi`, `broker`, `online`), never the passwords. The node publishes:
+
+| Topic | What |
+|---|---|
+| `<prefix>/<node>/status` | `online` / `offline` (retained) |
+| `<prefix>/<node>/message` | every received message, JSON |
+| `<prefix>/<node>/telemetry` | battery, temperature, known nodes, airtime (every 5 min) |
+| `<prefix>/<node>/sent` | result of a message sent through MQTT |
+
+and listens on `<prefix>/<node>/send` (`{"to":"svet|#channel|name@sub","text":"..."}`)
+and `<prefix>/<node>/send/svet` (plain text). `<node>` is the address with
+`@` as `_`. Sensors appear in Home Assistant by MQTT discovery. Wi-Fi uses
+much more power than LoRa: use the bridge on a powered node.
+
+**Map and sensors.** Announces (once after joining, then every 6 hours, 2
+hops) carry the node's battery, chip temperature and, only with
+`setSettings {"sharePosition":true}`, the position the phone last sent.
+`nodes` includes `bat`, `mv`, `temp`, `lat`, `lon`, `tAge` where known;
+`map` returns this node (`self`) and every node heard with telemetry, 4 per
+page (`offset`). `announce` sends now (at most every 5 minutes).
+
+All of this keeps protocol 3, but channel and admin messages look like
+garbage to 0.4.0 nodes, so update every node to 0.5.0.
+
 ## Installing from the browser
 
 The **Web flasher** workflow (run it from the Actions tab, or push a `v*`
@@ -410,6 +483,8 @@ reboot
 - [x] Client and backbone roles, routes on demand
 - [x] Long messages (up to 400 bytes), protocol 3
 - [x] BLE pairing PIN, range test, power saving on clients
+- [x] Per-message status, regions, private channels, QR sharing
+- [x] Remote admin, store and forward, MQTT / Home Assistant, map and sensors
 - [ ] Time synchronization
 
 ## Host Tests
