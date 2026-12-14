@@ -363,7 +363,8 @@ channel key (AES-CCM); other nodes relay them without reading them. Send to
 admin list (`addAdmin`, `removeAdmin`, `admins`), only over an encrypted
 direct message. `{"command":"admin","to":"krov@zemun","cmd":"status"}`
 answers with a `tag`; the reply comes as an `adminReply` event. Commands:
-`status`, `air` (see 0.6.0), `get`, `set tx|role|power|region <value>`, `reboot`.
+`status`, `air` (see 0.6.0), `get`, `set tx|role|power|region <value>`, `reboot`,
+and from 0.7.0 `probe`, `heard`, `routes`, `route`.
 
 **Store and forward.** A backbone node that relays a direct message keeps a
 copy (up to 16, for 24 hours). If no ACK comes back and the destination is
@@ -437,6 +438,40 @@ choosing where a backbone node hears best.
 
 `stats` adds `hopResends`, `unsentTries`, `noiseFloor`, `receiveErrors` and
 `channelBusy`.
+
+## New in 0.7.0
+
+**Who hears me?** `probe` (BLE), `whohears` (CLI), `probe` and `heard`
+(remote admin). The node asks its neighbours (one hop only) to answer with
+how well they heard the question; each answers once, in a random time slot.
+Up to three rounds: each round lists the neighbours already heard, so only
+the others answer, and the number of slots grows with the number of known
+neighbours. The result, best first, has the signal both ways and which
+neighbours are backbone nodes; it arrives as a `probe` event in the mailbox
+(at most about three minutes at SF12). One question a minute.
+
+**Name conflicts.** Every packet carries the sender's UUID. A node that
+hears its own name with another UUID tells that node. A backbone node also
+keeps a list of up to 64 names with their UUIDs; a name stays with its holder
+for 72 hours after the holder was last heard, then a new node may take it.
+When two nodes have both used a name for a while, the one that used it
+longer keeps it (the lower UUID on a tie). A node told that its name is
+taken shows it on the screen, reports `nameTaken` in `status` and a
+`nameTaken` event, and refuses to send anything but an SOS until the owner
+picks another name. The old automatic rename (`name_123`) is gone. A
+backbone node's list is kept in memory only, so it starts empty after a
+restart.
+
+**Static routes.** `routes`, `setRoute {"pattern":"*","via":"kula@divcibare"}`,
+`removeRoute {"pattern":"*"}` (BLE), `route add|del|clear` (CLI), `routes`
+and `route <pattern> <via>` / `route del <pattern>` (remote admin). Up to 8
+rules: `*` (everything), `@subdomain` or `name@subdomain`; the most specific
+one wins. A static route is used only when no route was learned, so it
+saves the route request flood; the neighbour has to have been heard, a
+message is never sent back to a node it already passed, and a resend after
+a failed try floods as before. Kept across restarts.
+
+`stats` adds `staticRouted` and `nameConflicts`.
 
 ## Installing from the browser
 

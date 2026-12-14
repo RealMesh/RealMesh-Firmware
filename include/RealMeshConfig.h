@@ -93,7 +93,15 @@
 #define RM_ANNOUNCE_MIN_GAP_MS     300000   // an announce asked for by the owner: at most every 5 min
 #define RM_TELEMETRY_MAX_NODES     32       // nodes whose battery/position we keep (from announces)
 #define RM_MESSAGE_MAX_AGE         600000   // 10 minutes
-#define RM_NAME_CONFLICT_TIMEOUT   259200000 // 72 hours
+#define RM_NAME_CONFLICT_TIMEOUT   259200000 // 72 hours: a silent node keeps its name this long
+#define RM_NAME_REGISTRY_SIZE      64       // backbone: names (and their owners' UUIDs) remembered
+#define RM_NAME_NOTICE_GAP_MS      600000   // one "name taken" notice per node per 10 minutes
+// "Who hears me?" (MSG_PROBE): neighbours answer in random slots
+#define RM_PROBE_MIN_SLOTS         6        // answer slots in one round...
+#define RM_PROBE_MAX_SLOTS         16       // ...about two per neighbour expected
+#define RM_PROBE_ROUNDS            3        // later rounds list who was heard; the rest answer again
+#define RM_PROBE_MIN_GAP_MS        60000    // between two probes of ours
+#define RM_PROBE_ANSWER_GAP_MS     30000    // we answer the same asker at most this often
 #define RM_NETWORK_JOIN_TIMEOUT    30000    // 30 seconds
 
 // Airtime budget: share of any rolling hour this node may transmit.
@@ -204,6 +212,6 @@
 
 // Version Information
 #define RM_PROTOCOL_VERSION        3        // 3: 18-byte header, CRC over whole packet, long messages in parts
-#define RM_FIRMWARE_VERSION        "0.6.0"
+#define RM_FIRMWARE_VERSION        "0.7.0"
 
 #endif // REALMESH_CONFIG_H

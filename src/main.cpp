@@ -258,6 +258,30 @@ void setup() {
     }
   });
 
+  // "Who hears me?" answers
+  meshNode->setOnProbeDone([](const std::vector<ProbeResult>& results) {
+    Serial.printf("Who hears me: %u neighbour(s)\n", (unsigned)results.size());
+    for (const ProbeResult& r : results) {
+      Serial.printf("  %s%s: hears us %d dBm / %.1f dB, we hear it %d dBm / %.1f dB\n",
+                    r.address.getFullAddress().c_str(), r.backbone ? " (backbone)" : "",
+                    r.theirRssi, r.theirSnr, r.ourRssi, r.ourSnr);
+    }
+    if (mobileAPI) mobileAPI->notifyProbe(results);
+    if (displayManager) {
+      displayManager->showTemporaryMessage("Ko me cuje", String(results.size()) + " suseda", DISPLAY_MSG_INFO, 5000);
+    }
+  });
+
+  // Our name is held by another node: say so until it is changed
+  meshNode->setOnNameTaken([](const RealMeshNode::NameTakenInfo& info) {
+    Serial.printf("NAME TAKEN: %s is used by another node (told by %s). Pick another name with: name <new>\n",
+                  meshNode->getOwnAddress().getFullAddress().c_str(), info.toldBy.c_str());
+    if (mobileAPI) mobileAPI->notifyNameTaken(info);
+    if (displayManager) {
+      displayManager->showTemporaryMessage("Ime zauzeto!", "Promeni ime", DISPLAY_MSG_WARNING, 15000);
+    }
+  });
+
   // MQTT bridge (Home Assistant): messages from MQTT go out on the mesh
   RealMeshMqtt::instance().load();
   RealMeshMqtt::instance().setSendHandler([](const String& to, const String& text) -> String {
@@ -606,6 +630,40 @@ void processCommand(const String& command) {
     } else {
       Serial.println(meshNode->unblock(addr) ? "Unblocked: " + addr : String("Not blocked: ") + addr);
     }
+  } else if (cmd == "whohears" || cmd == "probe") {
+    // Neighbours answer one by one in their own time slot; results print when done
+    if (meshNode->probeRunning()) {
+      Serial.println("Already asking, wait for the answers");
+    } else if (meshNode->probeNeighbours()) {
+      Serial.printf("Asking who hears us; answers within %u s\n", (unsigned)((meshNode->probeWindowMs() + 999) / 1000));
+    } else {
+      Serial.println("Asked less than a minute ago; try again later");
+    }
+  } else if (cmd == "route" || cmd == "routes") {
+    String a = args;
+    a.trim();
+    int sp = a.indexOf(' ');
+    String action = sp < 0 ? a : a.substring(0, sp);
+    String rest = sp < 0 ? String("") : a.substring(sp + 1);
+    rest.trim();
+    if (action == "add") {
+      int sp2 = rest.indexOf(' ');
+      String pattern = sp2 < 0 ? rest : rest.substring(0, sp2);
+      String via = sp2 < 0 ? String("") : rest.substring(sp2 + 1);
+      via.trim();
+      Serial.println(meshNode->addStaticRoute(pattern, via) ? "Route: " + pattern + " via " + via
+                     : String("Not added: route add <*|@subdomain|name@subdomain> <neighbour name@subdomain>, at most 8"));
+    } else if (action == "del" || action == "remove") {
+      Serial.println(meshNode->removeStaticRoute(rest) ? "Route removed" : "No such route");
+    } else if (action == "clear") {
+      meshNode->clearStaticRoutes();
+      Serial.println("Static routes cleared");
+    } else {
+      const RealMeshStaticRoutes& list = meshNode->staticRouteList();
+      if (list.size() == 0) Serial.println("No static routes. Add: route add * <neighbour name@subdomain>");
+      for (const auto& r : list.routes()) Serial.println("  " + r.pattern + " -> " + r.via);
+      Serial.printf("%u messages sent along static routes since start\n", (unsigned)meshNode->getNetworkStats().staticRouted);
+    }
   } else if (cmd == "history") {
     // Missed public messages arrive as ordinary messages, marked as old
     Serial.println(meshNode->requestHistory() ? "Asked a backbone node nearby for missed public messages"
@@ -700,9 +758,14 @@ void showHelp() {
   Serial.println("  map announce      - Send battery and position now (at most every 5 min)");
   Serial.println("  block [addr]      - Hide messages from a node (no addr: list)");
   Serial.println("  unblock <addr>    - Show its messages again");
+  Serial.println("  whohears          - Ask the neighbours how well they hear this node");
+  Serial.println("  routes            - Static routes (used when no route was learned)");
+  Serial.println("  route add <*|@sub|name@sub> <via> - e.g. route add * kula@divcibare");
+  Serial.println("  route del <pattern> / route clear");
   Serial.println("  admin             - Who may send admin commands to this node");
   Serial.println("  admin add|remove <addr>  - Allow or stop an admin");
-  Serial.println("  admin send <addr> <cmd>  - status, air, get, set <tx|role|power|region> <value>, reboot");
+  Serial.println("  admin send <addr> <cmd>  - status, air, get, set <tx|role|power|region> <value>, reboot,");
+  Serial.println("                             probe, heard, routes, route <pattern> <via>, route del <pattern>");
   Serial.println("");
   Serial.println("Messaging:");
   Serial.println("  send <addr> <msg> - Send message (use 'svet' for public)");

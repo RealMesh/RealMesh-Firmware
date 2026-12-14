@@ -1661,6 +1661,7 @@ static void testTelemetry() {
 }
 
 #include "test_stress.h"
+#include "test_v07.h"
 
 static void testNoiseFloor() {
     RealMeshNoiseFloor nf;
@@ -1679,6 +1680,12 @@ static void testNoiseFloor() {
 
 int main() {
     testNoiseFloor();
+    // RM_V07_ONLY=1 runs just the 0.7.0 tests
+    if (getenv("RM_V07_ONLY")) {
+        runV07Tests();
+        printf("%d checks, %d failures\n", checks, failures);
+        return failures == 0 ? 0 : 1;
+    }
     // RM_STRESS_ONLY=1 runs just the mesh scenarios on realistic air
     if (getenv("RM_STRESS_ONLY")) {
         runStressTests();
@@ -1736,6 +1743,7 @@ int main() {
     testStoreAndForward();
     testMqttTopics();
     testTelemetry();
+    runV07Tests();
     runStressTests();
 
     printf("%d checks, %d failures\n", checks, failures);

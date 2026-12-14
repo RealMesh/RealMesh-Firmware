@@ -25,7 +25,9 @@ enum MessageType : uint8_t {
     MSG_TRACE_REPLY = 0x0A,    // traceroute answer: the path there, then the path back
     MSG_KEY_REQUEST = 0x0B,    // "here is my public key, send me yours" (RealMeshKeys.h)
     MSG_KEY_REPLY = 0x0C,      // the answer: the other node's public key
-    MSG_HISTORY_REQUEST = 0x0D // "what did svet say while I was away?", to a backbone neighbour
+    MSG_HISTORY_REQUEST = 0x0D, // "what did svet say while I was away?", to a backbone neighbour
+    MSG_PROBE = 0x0E,          // "who hears me?": neighbours only, never relayed
+    MSG_PROBE_REPLY = 0x0F     // "I do, this well": to the asker, one hop
 };
 
 // Message Priority
@@ -182,6 +184,8 @@ struct NetworkStats {
     uint32_t historyReceived;    // missed public messages we got that way
     uint32_t routeRequests;      // routes we asked for
     uint32_t routeAnswers;       // route requests we answered (for ourselves or for others)
+    uint32_t staticRouted;       // first tries sent along a static route
+    uint32_t nameConflicts;      // nodes told that the name they use is taken
     uint32_t messagesDelivered;  // our direct messages confirmed by ACK
     uint32_t messagesFailed;     // our direct messages that got no ACK after all retries
     uint32_t heldMessages;       // backbone: messages kept for nodes out of reach

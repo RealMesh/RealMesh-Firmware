@@ -113,6 +113,36 @@ public:
     bool block(const String& address);
     bool unblock(const String& address);
     uint32_t hiddenCount() const { return hiddenMessages; }
+
+    // "Who hears me?": ask the neighbours to answer with how well they hear
+    // us. Results come through setOnProbeDone after about probeWindowMs().
+    // False if one is running or the last one was under a minute ago.
+    bool probeNeighbours();
+    bool probeRunning() const { return router && router->probeRunning(); }
+    uint32_t probeWindowMs() const { return router ? router->probeWindowMs() : 0; }
+    const std::vector<ProbeResult>& lastProbeResults() const;
+    typedef RealMeshRouter::OnProbeDone OnProbeDone;
+    void setOnProbeDone(OnProbeDone callback) { probeDoneCallback = callback; }
+
+    // Another node holds our name: messages from us would reach it. Until
+    // the owner picks another name only an SOS can be sent.
+    bool isNameTaken() const { return nameTakenInfo.taken; }
+    struct NameTakenInfo {
+        bool taken = false;
+        String holderUuid;     // the other node's UUID
+        uint32_t holderAgeMin = 0;   // when it was last heard
+        String toldBy;         // who told us
+    };
+    const NameTakenInfo& nameTakenDetails() const { return nameTakenInfo; }
+    typedef std::function<void(const NameTakenInfo& info)> OnNameTaken;
+    void setOnNameTaken(OnNameTaken callback) { nameTakenCallback = callback; }
+
+    // Static routes: "everything I don't know goes through X". Kept across
+    // restarts; used only when no route was learned.
+    const RealMeshStaticRoutes& staticRouteList() const { return staticRoutes; }
+    bool addStaticRoute(const String& pattern, const String& via);
+    bool removeStaticRoute(const String& pattern);
+    void clearStaticRoutes();
     bool addAdmin(const String& address);
     bool removeAdmin(const String& address);
     uint16_t sendAdminCommand(const String& targetAddress, const String& command);
@@ -192,6 +222,12 @@ private:
     uint32_t hiddenMessages = 0;
     void loadBlocked();
     void saveBlocked();
+    RealMeshStaticRoutes staticRoutes;
+    void loadStaticRoutes();
+    void saveStaticRoutes();
+    OnProbeDone probeDoneCallback;
+    NameTakenInfo nameTakenInfo;
+    OnNameTaken nameTakenCallback;
     RealMeshAdminRequests adminRequests;
     OnAdminReply adminReplyCallback;
     uint16_t nextAdminTag = 0;
@@ -211,14 +247,8 @@ private:
     NodeState currentState;
     String desiredNodeId;
     String desiredSubdomain;
-    String baseNodeId;
     bool hasValidIdentity;
     
-    // Name conflict resolution
-    uint32_t nameConflictStartTime;
-    uint8_t nameConflictRetries;
-    std::vector<String> rejectedNames;
-    bool nameConflictActive;
     
     // Network discovery
     uint32_t lastDiscoveryBroadcast;
@@ -254,8 +284,6 @@ private:
     bool validateStoredIdentity();
     
     // Name management
-    void startNameConflictResolution();
-    void handleNameConflictTimeout();
     String generateAlternateName();
     bool isNameInRejectedList(const String& nodeId);
     void addToRejectedList(const String& nodeId);

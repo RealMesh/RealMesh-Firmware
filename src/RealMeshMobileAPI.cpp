@@ -386,6 +386,10 @@ String RealMeshAPI::processJsonCommand(const String& jsonStr) {
         return createResponse(true, "{\"announced\":true}");
     } else if (command == "blocked" || command == "block" || command == "unblock") {
         return blockCommand(command, doc);
+    } else if (command == "probe") {
+        return probeCommand();
+    } else if (command == "routes" || command == "setRoute" || command == "removeRoute") {
+        return routesCommand(command, doc);
     } else if (command == "history") {
         // Ask a backbone node nearby for the public messages we missed
         if (!meshNode) return createResponse(false, "", "Node not initialized");
@@ -418,6 +422,14 @@ String RealMeshAPI::getStatus() {
     doc["role"] = meshNode->roleName();
     doc["backboneNearby"] = meshNode->backboneNearby();
     doc["powerSave"] = meshNode->powerSaveActive();
+    if (meshNode->isNameTaken()) {
+        // Another node holds this name: only an SOS can be sent until it changes
+        JsonObject taken = doc["nameTaken"].to<JsonObject>();
+        taken["holder"] = meshNode->nameTakenDetails().holderUuid;
+        taken["heardMinutesAgo"] = meshNode->nameTakenDetails().holderAgeMin;
+        taken["toldBy"] = meshNode->nameTakenDetails().toldBy;
+    }
+    doc["probeRunning"] = meshNode->probeRunning();
     doc["firmware"] = RM_FIRMWARE_VERSION;
     doc["protocol"] = RM_PROTOCOL_VERSION;
     doc["frequency"] = regionInfo(RealMeshSettings::instance().activeRegion()).frequencyMHz;
@@ -548,6 +560,8 @@ String RealMeshAPI::getNetworkStats() {
     doc["dutyCycleUsed"] = stats.networkLoad;        // % of the hourly budget
     doc["heldMessages"] = stats.heldMessages;        // backbone: kept for nodes out of reach
     doc["heldReleased"] = stats.heldReleased;
+    doc["staticRouted"] = stats.staticRouted;        // sent along a static route
+    doc["nameConflicts"] = stats.nameConflicts;      // nodes told their name is taken
     RealMeshNode::AirStats air = meshNode->getAirStats();
     if (air.noiseKnown) doc["noiseFloor"] = (int)lroundf(air.noiseFloor);   // dBm
     doc["receiveErrors"] = air.receiveErrors;
@@ -1038,6 +1052,36 @@ void RealMeshAPI::notifyKeyEvent(const String& peer, const String& event) {
     recordEvent(doc);
 }
 
+void RealMeshAPI::notifyProbe(const std::vector<ProbeResult>& results) {
+    // "Who hears me?" answers, best first. "there" = how the neighbour heard
+    // our question, "here" = how we heard its answer.
+    JsonDocument doc;
+    doc["type"] = "probe";
+    doc["timestamp"] = millis() / 1000;
+    JsonArray nodes = doc["nodes"].to<JsonArray>();
+    for (const ProbeResult& r : results) {
+        JsonObject o = nodes.add<JsonObject>();
+        o["address"] = r.address.getFullAddress();
+        o["rssiThere"] = r.theirRssi;
+        o["snrThere"] = r.theirSnr;
+        o["rssiHere"] = r.ourRssi;
+        o["snrHere"] = r.ourSnr;
+        o["backbone"] = r.backbone;
+    }
+    recordEvent(doc);
+}
+
+void RealMeshAPI::notifyNameTaken(const RealMeshNode::NameTakenInfo& info) {
+    JsonDocument doc;
+    doc["type"] = "nameTaken";
+    doc["address"] = meshNode ? meshNode->getOwnAddress().getFullAddress() : String("");
+    doc["holder"] = info.holderUuid;
+    doc["heardMinutesAgo"] = info.holderAgeMin;
+    doc["toldBy"] = info.toldBy;
+    doc["timestamp"] = millis() / 1000;
+    recordEvent(doc);
+}
+
 void RealMeshAPI::notifyBattery() {
     RealMeshBattery& battery = RealMeshBattery::instance();
     JsonDocument doc;
@@ -1408,6 +1452,48 @@ String RealMeshAPI::blockCommand(const String& command, const JsonDocument& doc)
     for (size_t i = 0; i < blocked.count(); i++) list.add(blocked.at(i));
     out["max"] = RealMeshBlockList::MAX_BLOCKED;
     out["hidden"] = meshNode->hiddenCount();
+    String result;
+    serializeJson(out, result);
+    return createResponse(true, result);
+}
+
+String RealMeshAPI::probeCommand() {
+    // {"command":"probe"}: ask the neighbours how well they hear us. The
+    // answers come later as a "probe" event in the mailbox.
+    if (!meshNode) return createResponse(false, "", "Node not initialized");
+    if (meshNode->probeRunning()) return createResponse(false, "", "Already asking; wait for the answers");
+    if (!meshNode->probeNeighbours()) return createResponse(false, "", "Asked less than a minute ago; try again later");
+    JsonDocument out;
+    out["started"] = true;
+    out["seconds"] = (meshNode->probeWindowMs() + 999) / 1000;   // longest it can take
+    String result;
+    serializeJson(out, result);
+    return createResponse(true, result);
+}
+
+String RealMeshAPI::routesCommand(const String& command, const JsonDocument& doc) {
+    // {"command":"routes"}: static routes, used when no route was learned
+    // {"command":"setRoute","pattern":"*" | "@sub" | "node@sub","via":"node@sub"}
+    // {"command":"removeRoute","pattern":"..."}
+    if (!meshNode) return createResponse(false, "", "Node not initialized");
+    String pattern = doc["pattern"].is<const char*>() ? String(doc["pattern"].as<const char*>()) : String("");
+    String via = doc["via"].is<const char*>() ? String(doc["via"].as<const char*>()) : String("");
+    if (command == "setRoute" && !meshNode->addStaticRoute(pattern, via)) {
+        return createResponse(false, "", "Use *, @subdomain or name@subdomain, and a neighbour's name@subdomain; at most " +
+                              String(RealMeshStaticRoutes::MAX_ROUTES) + " routes");
+    }
+    if (command == "removeRoute" && !meshNode->removeStaticRoute(pattern)) {
+        return createResponse(false, "", "No route for " + pattern);
+    }
+    JsonDocument out;
+    JsonArray list = out["routes"].to<JsonArray>();
+    for (const auto& r : meshNode->staticRouteList().routes()) {
+        JsonObject o = list.add<JsonObject>();
+        o["pattern"] = r.pattern;
+        o["via"] = r.via;
+    }
+    out["max"] = RealMeshStaticRoutes::MAX_ROUTES;
+    out["used"] = meshNode->getNetworkStats().staticRouted;
     String result;
     serializeJson(out, result);
     return createResponse(true, result);

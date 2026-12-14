@@ -51,6 +51,8 @@ public:
     // Battery warning level changed (low, critical, or back to ok)
     void notifyBattery();
     void notifyKeyEvent(const String& peer, const String& event);
+    void notifyProbe(const std::vector<ProbeResult>& results);
+    void notifyNameTaken(const RealMeshNode::NameTakenInfo& info);
     void setSlowAdvertising(bool slow);   // power saving: advertise about once a second
     // Pairing with a phone: the node shows its PIN while a phone pairs and
     // reports whether pairing worked. Called from loop(), not the BLE task.
@@ -89,6 +91,8 @@ public:
     String adminCommand(const String& command, const JsonDocument& doc);
     String mqttCommand(const String& command, const JsonDocument& doc);
     String blockCommand(const String& command, const JsonDocument& doc);
+    String probeCommand();
+    String routesCommand(const String& command, const JsonDocument& doc);
     String getMap(size_t offset);
     void addTelemetry(JsonObject n, const NodeAddress& address, uint32_t now);
     void putTelemetry(JsonObject n, const NodeTelemetry& t);

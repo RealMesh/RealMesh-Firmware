@@ -62,6 +62,7 @@ void RealMeshRouter::loop() {
     }
     processRepeats(now);
     processTraces(now);
+    processProbe(now);
     processKeyWaits(now);
     processHeld(now);
     txQueue.dropExpired(now, RM_MESSAGE_MAX_AGE);
@@ -126,7 +127,9 @@ bool RealMeshRouter::processIncomingPacket(const MessagePacket& packet, int16_t 
     stats.messagesReceived++;
     stats.avgRSSI = (stats.messagesReceived == 1) ? rssi : (stats.avgRSSI * 0.9f) + (rssi * 0.1f);
 
-    learnFromPacket(packet, rssi, snr);
+    // A node using a name someone else holds: tell it, and don't let it
+    // take over the holder's route
+    if (checkName(packet, millis())) learnFromPacket(packet, rssi, snr);
     if (!held.empty()) {
         // An ACK on its way back: the message got through, forget our copy
         if ((packet.header.messageType == MSG_ACK) && packet.header.payloadLength >= sizeof(uint32_t)) {
@@ -187,6 +190,17 @@ bool RealMeshRouter::processIncomingPacket(const MessagePacket& packet, int16_t 
             case MSG_HISTORY_REQUEST:
                 handleHistoryRequest(packet);
                 return false;
+            case MSG_PROBE:
+                handleProbe(packet, rssi, snr);
+                return false;
+            case MSG_PROBE_REPLY:
+                handleProbeReply(packet, rssi, snr);
+                return false;
+            case MSG_NAME_CONFLICT:
+                // Meant for the node with the payload's UUID; if that is
+                // another node using our name, pass it on
+                if (handleNameConflict(packet)) return false;
+                return queueRelay(packet, rssi, snr);
             default:
                 // Control, route and name-conflict messages: phase 2 (ROADMAP.md)
                 Serial.printf("[ROUTER] Ignoring message type %d from %s\n",
@@ -508,6 +522,12 @@ bool RealMeshRouter::queueRelay(const MessagePacket& packet, int16_t rssi, float
             forward.header.routingFlags = keep | ROUTE_DIRECT;
             forward.header.nextHop = route->nextHopId;
             route->lastUsed = millis();
+        } else if (uint8_t via = (forward.header.routingFlags & ROUTE_RETRY) ? 0
+                                 : staticNextHop(forward.destination, &packet)) {
+            // Planned route (first tries only)
+            forward.header.routingFlags = keep | ROUTE_DIRECT;
+            forward.header.nextHop = via;
+            stats.staticRouted++;
         } else {
             // We were chosen but don't know the way on: fall back to flooding
             forward.header.routingFlags = keep | ROUTE_FLOOD;
@@ -655,7 +675,7 @@ uint32_t RealMeshRouter::sendDirectMessage(const NodeAddress& destination, const
 
     size_t waiting = 0;
     for (const auto& w : keyWaits) waiting += w.packets.size();
-    bool haveRoute = findRoute(target) != nullptr;
+    bool haveRoute = findRoute(target) != nullptr || staticNextHop(target) != 0;
     if (packets.size() > 1 && pendingDeliveries.size() + waiting + packets.size() > RM_MAX_PENDING_DELIVERIES) {
         Serial.println("[ROUTER] Too many messages waiting for delivery");
         return 0;
@@ -1061,7 +1081,7 @@ uint32_t RealMeshRouter::originate(MessagePacket& packet, bool trackDelivery) {
     return packet.header.messageId;
 }
 
-bool RealMeshRouter::prepareRouting(MessagePacket& packet) {
+bool RealMeshRouter::prepareRouting(MessagePacket& packet, bool allowStatic) {
     uint8_t keep = packet.header.routingFlags & ~(ROUTE_DIRECT | ROUTE_FLOOD);
     packet.header.hopCount = 0;
     memset(packet.header.pathHistory, 0, RM_PATH_HISTORY_SIZE);
@@ -1073,6 +1093,13 @@ bool RealMeshRouter::prepareRouting(MessagePacket& packet) {
         packet.header.nextHop = route->nextHopId;
         route->lastUsed = millis();
         return true;
+    }
+    uint8_t via = (allowStatic && !isBroadcast(packet)) ? staticNextHop(packet.destination) : 0;
+    if (via) {
+        packet.header.routingFlags = keep | ROUTE_DIRECT;
+        packet.header.nextHop = via;
+        stats.staticRouted++;
+        return false;   // not a learned route: nothing to forget if it fails
     }
 
     packet.header.routingFlags = keep | ROUTE_FLOOD;
@@ -1142,6 +1169,10 @@ void RealMeshRouter::pumpTxQueue(uint32_t now) {
 }
 
 void RealMeshRouter::onTransmitted(const TxEntry& entry, uint32_t now) {
+    if (probeActive && entry.packet.header.messageType == MSG_PROBE &&
+        entry.packet.header.messageId == probeId) {
+        probeDeadline = now + probeRoundMs(probeSlots);   // answers come after it's on air
+    }
     watchHop(entry, now);
     if (entry.hopResends > 0) {
         stats.hopResends++;
@@ -1222,7 +1253,7 @@ void RealMeshRouter::processDeliveries(uint32_t now) {
         pending.retries++;
         pending.packet.header.sequenceNumber++;
         pending.packet.header.routingFlags |= ROUTE_RETRY;   // every node relays a retry
-        pending.sentViaRoute = prepareRouting(pending.packet);
+        pending.sentViaRoute = prepareRouting(pending.packet, false);
         pending.awaitingTransmit = true;
         seenPackets.checkAndRemember(ownAddress.uuid.bytes, RM_UUID_LENGTH, packetKey(pending.packet), now);
         enqueue(pending.packet, now + delay, false, false);
@@ -1979,4 +2010,293 @@ bool RealMeshRouter::getTelemetry(const NodeAddress& node, NodeTelemetry& out, u
         }
     }
     return false;
+}
+
+// ----------------------------------------------------------------------------
+// "Who hears me?"
+// ----------------------------------------------------------------------------
+
+// Reply payload: [probe ID 4][RSSI int16 LE][SNR x4 int8][status]
+static const size_t PROBE_REPLY_SIZE = 8;
+
+uint32_t RealMeshRouter::probeSlotMs() const {
+    // One answer on air plus a guard; the answer is a small one-hop packet
+    MessagePacket sample = RealMeshPacket::createDataPacket(ownAddress, ownAddress, "", PRIORITY_CONTROL);
+    sample.header.payloadLength = PROBE_REPLY_SIZE;
+    return loraAirtimeMs(RealMeshPacket::serializedSize(sample), spreadingFactor) + RM_RELAY_SLOT_GUARD_MS;
+}
+
+uint32_t RealMeshRouter::probeRoundMs(uint8_t slots) const {
+    // Every slot, plus room for an answer delayed by a busy channel
+    return (slots + 2) * probeSlotMs() + RM_RELAY_JITTER_MS;
+}
+
+uint32_t RealMeshRouter::probeWindowMs() const {
+    return RM_PROBE_ROUNDS * (probeRoundMs(RM_PROBE_MAX_SLOTS) + loraAirtimeMs(64, spreadingFactor));
+}
+
+// Neighbours heard in the last hour that have not answered yet
+size_t RealMeshRouter::probeUnansweredNeighbours(uint32_t now) const {
+    size_t n = 0;
+    for (const auto& kv : neighbours) {
+        if (now - kv.second.lastHeard > 3600000UL) continue;
+        bool answered = false;
+        for (const auto& r : probeResults) if (shortId(r.address) == kv.first) answered = true;
+        if (!answered) n++;
+    }
+    return n;
+}
+
+bool RealMeshRouter::probeNeighbours() {
+    uint32_t now = millis();
+    if (probeActive) return false;
+    if (probedOnce && now - lastProbeMs < RM_PROBE_MIN_GAP_MS) return false;
+    probeActive = true;
+    probedOnce = true;
+    lastProbeMs = now;
+    probeRound = 0;
+    probeRoundIds.clear();
+    probeResults.clear();
+    sendProbeRound();
+    Serial.println("[ROUTER] Asking who hears us");
+    return true;
+}
+
+// Question payload: [slots][round][count][short IDs already heard...]
+void RealMeshRouter::sendProbeRound() {
+    uint32_t now = millis();
+    // About two slots per node we expect to answer: fewer collisions
+    // without making a quiet neighbourhood wait
+    size_t known = probeUnansweredNeighbours(now);
+    uint8_t slots;
+    if (probeRound == 0 && known < 3) {
+        // We hardly know who is around (just started?): a long first round
+        // costs less than answers lost to collisions
+        slots = RM_PROBE_MAX_SLOTS;
+    } else {
+        size_t expected = std::max<size_t>(known, 2);
+        slots = (uint8_t)std::max<size_t>(RM_PROBE_MIN_SLOTS, std::min<size_t>(RM_PROBE_MAX_SLOTS, expected * 2));
+    }
+    if (probeRound > 0 && probeResults.size() - probeHeardBefore >= 2) {
+        // A round that still found nodes: there may be more we didn't know
+        // of, and answers that collided. Don't shrink.
+        slots = std::max<uint8_t>(slots, probeSlots);
+    }
+    probeSlots = slots;
+    probeHeardBefore = probeResults.size();
+
+    NodeAddress everyone;   // empty name and subdomain: the whole network
+    MessagePacket packet = RealMeshPacket::createDataPacket(ownAddress, everyone, "", PRIORITY_CONTROL);
+    packet.header.messageType = MSG_PROBE;
+    packet.header.maxHops = 1;   // neighbours only
+    packet.payload[0] = probeSlots;
+    packet.payload[1] = probeRound;
+    size_t count = std::min<size_t>(probeResults.size(), RM_MAX_PAYLOAD_SIZE - 3);
+    packet.payload[2] = (uint8_t)count;
+    for (size_t i = 0; i < count; i++) packet.payload[3 + i] = shortId(probeResults[i].address);
+    packet.header.payloadLength = 3 + count;
+    originate(packet, false);
+
+    probeId = packet.header.messageId;
+    probeRoundIds.push_back(probeId);
+    // Until it is on air (onTransmitted moves this): the queue may hold it
+    probeDeadline = now + probeRoundMs(probeSlots) + RM_MESSAGE_MAX_AGE;
+}
+
+void RealMeshRouter::handleProbe(const MessagePacket& packet, int16_t rssi, float snr) {
+    if (packet.header.hopCount != 0) return;   // only the asker's own copy counts
+    uint32_t now = millis();
+    uint8_t asker = shortId(packet.source);
+    uint8_t slots = packet.header.payloadLength >= 1 ? packet.payload[0] : RM_PROBE_MIN_SLOTS;
+    uint8_t round = packet.header.payloadLength >= 2 ? packet.payload[1] : 0;
+    if (packet.header.payloadLength >= 3) {
+        // Already heard: stay quiet
+        size_t count = std::min<size_t>(packet.payload[2], packet.header.payloadLength - 3);
+        for (size_t i = 0; i < count; i++) if (packet.payload[3 + i] == shortId(ownAddress)) return;
+    }
+    auto it = probeAnswered.find(asker);
+    if (round == 0 && it != probeAnswered.end() && now - it->second < RM_PROBE_ANSWER_GAP_MS) return;
+    if (round >= RM_PROBE_ROUNDS) return;
+    if (probeAnswered.size() >= 32) probeAnswered.clear();
+    probeAnswered[asker] = now;
+
+    MessagePacket reply = RealMeshPacket::createDataPacket(ownAddress, packet.source, "", PRIORITY_CONTROL);
+    reply.header.messageType = MSG_PROBE_REPLY;
+    reply.header.maxHops = 1;
+    reply.header.routingFlags = ROUTE_DIRECT;
+    reply.header.nextHop = asker;
+    reply.header.hopCount = 0;
+    memset(reply.header.pathHistory, 0, RM_PATH_HISTORY_SIZE);
+    addToPathHistory(reply);
+    memcpy(reply.payload, &packet.header.messageId, 4);
+    int16_t r = rssi;
+    reply.payload[4] = (uint8_t)(r & 0xFF);
+    reply.payload[5] = (uint8_t)((r >> 8) & 0xFF);
+    float s4 = std::max(-128.0f, std::min(127.0f, snr * 4.0f));
+    reply.payload[6] = (uint8_t)(int8_t)(s4 < 0 ? s4 - 0.5f : s4 + 0.5f);
+    reply.payload[7] = (uint8_t)ownStatus;
+    reply.header.payloadLength = PROBE_REPLY_SIZE;
+
+    if (slots == 0 || slots > 32) slots = RM_PROBE_MIN_SLOTS;
+    uint32_t delay = randomBelow(slots) * probeSlotMs() + randomBelow(RM_RELAY_SLOT_JITTER_MS);
+    seenPackets.checkAndRemember(ownAddress.uuid.bytes, RM_UUID_LENGTH, packetKey(reply), now);
+    enqueue(reply, now + delay, false, false);
+}
+
+void RealMeshRouter::handleProbeReply(const MessagePacket& packet, int16_t rssi, float snr) {
+    if (!probeActive || packet.header.hopCount != 0 || packet.header.payloadLength < PROBE_REPLY_SIZE) return;
+    uint32_t id;
+    memcpy(&id, packet.payload, 4);
+    if (std::find(probeRoundIds.begin(), probeRoundIds.end(), id) == probeRoundIds.end()) return;
+    for (const auto& r : probeResults) {
+        if (r.address.uuid == packet.source.uuid) return;
+    }
+    ProbeResult result;
+    result.address = packet.source;
+    result.theirRssi = (int16_t)(packet.payload[4] | (packet.payload[5] << 8));
+    result.theirSnr = (int8_t)packet.payload[6] / 4.0f;
+    result.ourRssi = rssi;
+    result.ourSnr = snr;
+    result.backbone = packet.payload[7] == NODE_STATIONARY;
+    probeResults.push_back(result);
+}
+
+void RealMeshRouter::processProbe(uint32_t now) {
+    if (!probeActive || (int32_t)(now - probeDeadline) < 0) return;
+    // Always a second round: answers that collided are lost without a
+    // trace. After that, more rounds while they still find someone or a
+    // neighbour we know hasn't answered.
+    size_t newAnswers = probeResults.size() - probeHeardBefore;
+    bool more = probeRound == 0 || newAnswers > 0 || probeUnansweredNeighbours(now) > 0;
+    if (probeRound + 1 < RM_PROBE_ROUNDS && more) {
+        probeRound++;
+        sendProbeRound();
+        return;
+    }
+    probeActive = false;
+    // Strongest first
+    std::sort(probeResults.begin(), probeResults.end(), [](const ProbeResult& a, const ProbeResult& b) {
+        return a.theirSnr + a.ourSnr > b.theirSnr + b.ourSnr;
+    });
+    Serial.printf("[ROUTER] %u neighbours hear us\n", (unsigned)probeResults.size());
+    if (probeCallback) probeCallback(probeResults);
+}
+
+// ----------------------------------------------------------------------------
+// Names
+// ----------------------------------------------------------------------------
+
+// Payload: [newcomer UUID 8][holder UUID 8][holder last heard, minutes ago, uint16 LE]
+//          [minutes the sender has used the name, uint16 LE; 0xFFFF from a backbone node]
+static const size_t NAME_CONFLICT_SIZE = 2 * RM_UUID_LENGTH + 4;
+static const uint16_t NAME_USE_UNKNOWN = 0xFFFF;
+
+bool RealMeshRouter::checkName(const MessagePacket& packet, uint32_t now) {
+    const NodeAddress& sender = packet.source;
+    if (RealMeshNameRegistry::isZero(sender.uuid)) return true;
+    // Notices themselves don't count (a holder's notice carries its name)
+    if (packet.header.messageType == MSG_NAME_CONFLICT) return true;
+
+    if (sender.getFullAddress() == ownAddress.getFullAddress()) {
+        // Our own name, another UUID (our own packets were filtered out
+        // before): the active node keeps its name. Once told that we are
+        // the newcomer, we stop claiming it.
+        if (!nameTaken) sendNameConflict(packet, ownAddress.uuid, 0, now);
+        return false;
+    }
+    if (!isBackbone()) return true;
+    RealMeshNameRegistry::Entry holder;
+    RealMeshNameRegistry::Verdict verdict = names.check(sender, now, &holder);
+    if (verdict == RealMeshNameRegistry::NAME_TAKEN_OVER) {
+        Serial.printf("[ROUTER] %s now belongs to a new node (old one silent over 72 h)\n",
+                      sender.getFullAddress().c_str());
+        removeRoute(sender);
+        return true;
+    }
+    if (verdict != RealMeshNameRegistry::NAME_TAKEN) return true;
+    sendNameConflict(packet, holder.uuid, now - holder.lastHeard, now);
+    return false;
+}
+
+void RealMeshRouter::sendNameConflict(const MessagePacket& offending, const NodeUUID& holder,
+                                      uint32_t holderAgeMs, uint32_t now) {
+    String key = offending.source.uuid.toString();
+    auto it = nameNoticeSent.find(key);
+    if (it != nameNoticeSent.end() && now - it->second < RM_NAME_NOTICE_GAP_MS) return;
+    if (nameNoticeSent.size() >= 16) nameNoticeSent.clear();
+    nameNoticeSent[key] = now;
+
+    MessagePacket notice = RealMeshPacket::createDataPacket(ownAddress, offending.source, "", PRIORITY_CONTROL);
+    notice.header.messageType = MSG_NAME_CONFLICT;
+    // As far as the newcomer's packet came, and one hop more
+    notice.header.maxHops = std::min<uint8_t>(RM_MAX_HOP_COUNT, offending.header.hopCount + 2);
+    memcpy(notice.payload, offending.source.uuid.bytes, RM_UUID_LENGTH);
+    memcpy(notice.payload + RM_UUID_LENGTH, holder.bytes, RM_UUID_LENGTH);
+    uint32_t minutes = std::min<uint32_t>(holderAgeMs / 60000UL, 0xFFFF);
+    notice.payload[2 * RM_UUID_LENGTH] = minutes & 0xFF;
+    notice.payload[2 * RM_UUID_LENGTH + 1] = (minutes >> 8) & 0xFF;
+    uint32_t using_ = (ownAddress.uuid == holder) ? std::min<uint32_t>((now - startedAt) / 60000UL, 0xFFFE)
+                                                  : NAME_USE_UNKNOWN;
+    notice.payload[2 * RM_UUID_LENGTH + 2] = using_ & 0xFF;
+    notice.payload[2 * RM_UUID_LENGTH + 3] = (using_ >> 8) & 0xFF;
+    notice.header.payloadLength = NAME_CONFLICT_SIZE;
+
+    // Flooded: a route to this name leads to the node that holds it
+    notice.header.hopCount = 0;
+    memset(notice.header.pathHistory, 0, RM_PATH_HISTORY_SIZE);
+    addToPathHistory(notice);
+    notice.header.routingFlags = ROUTE_FLOOD;
+    notice.header.nextHop = 0;
+    seenPackets.checkAndRemember(ownAddress.uuid.bytes, RM_UUID_LENGTH, packetKey(notice), now);
+    enqueue(notice, now + randomBelow(RM_RELAY_JITTER_MS), false, false);
+    stats.nameConflicts++;
+    Serial.printf("[ROUTER] Told a new node that %s is taken\n", offending.source.getFullAddress().c_str());
+}
+
+bool RealMeshRouter::handleNameConflict(const MessagePacket& packet) {
+    if (packet.header.payloadLength < NAME_CONFLICT_SIZE) return false;
+    if (memcmp(packet.payload, ownAddress.uuid.bytes, RM_UUID_LENGTH) != 0) return false;   // another node with our name
+    NodeUUID holder;
+    memcpy(holder.bytes, packet.payload + RM_UUID_LENGTH, RM_UUID_LENGTH);
+    if (holder == ownAddress.uuid) return true;
+    uint32_t minutes = packet.payload[2 * RM_UUID_LENGTH] | (packet.payload[2 * RM_UUID_LENGTH + 1] << 8);
+    uint16_t theirUse = packet.payload[2 * RM_UUID_LENGTH + 2] | (packet.payload[2 * RM_UUID_LENGTH + 3] << 8);
+    if (theirUse != NAME_USE_UNKNOWN) {
+        // The holder itself says so. Two nodes that both used the name for
+        // a while (they were far apart, then met): the one that has used
+        // it longer keeps it; a tie goes to the lower UUID.
+        uint32_t ourUse = (millis() - startedAt) / 60000UL;
+        if (ourUse > theirUse ||
+            (ourUse == theirUse && memcmp(ownAddress.uuid.bytes, holder.bytes, RM_UUID_LENGTH) < 0)) {
+            return true;
+        }
+    }
+    if (nameTaken) return true;   // already told
+    nameTaken = true;
+    Serial.printf("[ROUTER] Our name %s is taken (by %s)\n", ownAddress.getFullAddress().c_str(),
+                  packet.source.getFullAddress().c_str());
+    if (nameConflictCallback) nameConflictCallback(holder, minutes, packet.source);
+    return true;
+}
+
+// ----------------------------------------------------------------------------
+// Static routes
+// ----------------------------------------------------------------------------
+
+uint8_t RealMeshRouter::staticNextHop(const NodeAddress& destination, const MessagePacket* passing) const {
+    if (!staticRoutes || staticRoutes->size() == 0) return 0;
+    String via = staticRoutes->lookup(destination);
+    if (via.isEmpty()) return 0;
+    String own = ownAddress.getFullAddress();
+    own.toLowerCase();
+    if (via == own) return 0;   // we are the way: no static hop from here
+    for (const auto& kv : neighbours) {
+        String name = kv.second.address.getFullAddress();
+        name.toLowerCase();
+        if (name != via) continue;
+        uint8_t id = kv.first;
+        if (passing && isInPathHistory(*passing, kv.second.address)) return 0;   // would go back
+        return id;
+    }
+    return 0;   // never heard it: we don't know its short ID
 }

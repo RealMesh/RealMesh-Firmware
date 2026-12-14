@@ -8,6 +8,8 @@
 #include "RealMeshSeenCache.h"
 #include "RealMeshTxQueue.h"
 #include "RealMeshAirtime.h"
+#include "RealMeshNameRegistry.h"
+#include "RealMeshStaticRoutes.h"
 #include <map>
 #include <vector>
 #include <functional>
@@ -44,6 +46,16 @@ struct TraceHop {
     uint8_t id;        // short ID (first UUID byte)
     int16_t rssi;
     float snr;
+};
+
+// One neighbour's answer to "who hears me?"
+struct ProbeResult {
+    NodeAddress address;
+    int16_t theirRssi;     // how well it heard our question
+    float theirSnr;
+    int16_t ourRssi;       // how well we heard its answer
+    float ourSnr;
+    bool backbone;
 };
 
 struct KnownNode {
@@ -99,6 +111,30 @@ public:
     uint32_t sendTrace(const NodeAddress& destination);
     void setTraceCallback(OnTraceResult callback) { traceCallback = callback; }
     size_t getPendingTraceCount() const { return pendingTraces.size(); }
+
+    // "Who hears me?" (DESIGN.md, HEALTH_CHECK): a question to the
+    // neighbours, never relayed; each answers in a random slot with how well
+    // it heard us. Answers can collide, so up to RM_PROBE_ROUNDS rounds: each
+    // later one lists who was heard and only the others answer. The callback
+    // gets the answers at the end. False if a probe is running or the last
+    // one was too recent. probeWindowMs() is the longest it can take.
+    typedef std::function<void(const std::vector<ProbeResult>&)> OnProbeDone;
+    bool probeNeighbours();
+    bool probeRunning() const { return probeActive; }
+    uint32_t probeWindowMs() const;
+    const std::vector<ProbeResult>& getProbeResults() const { return probeResults; }
+    void setProbeCallback(OnProbeDone callback) { probeCallback = callback; }
+
+    // Names (RealMeshNameRegistry.h): a node using our name, or (backbone)
+    // a name another node holds, is told so. The node told gets this
+    // callback with the holder's UUID and how long ago the holder was heard.
+    typedef std::function<void(const NodeUUID& holder, uint32_t holderAgeMin, const NodeAddress& toldBy)> OnNameConflict;
+    void setNameConflictCallback(OnNameConflict callback) { nameConflictCallback = callback; }
+    size_t getNameRegistrySize() const { return names.size(); }
+    bool isNameTaken() const { return nameTaken; }
+
+    // Static routes (RealMeshStaticRoutes.h), used when nothing was learned
+    void setStaticRoutes(RealMeshStaticRoutes* routes) { staticRoutes = routes; }
 
     // Full address of a node we know by its short ID (empty if unknown)
     NodeAddress addressForShortId(uint8_t id) const;
@@ -330,9 +366,46 @@ private:
     uint32_t relaySlotMs(const MessagePacket& packet) const;   // one flood relay slot: airtime + guard
     uint32_t floodRoundTripMs() const;   // a flooded question out and its answer back
 
+    // Probes
+    bool probeActive = false;
+    uint32_t probeId = 0;          // this round's question
+    std::vector<uint32_t> probeRoundIds;
+    uint8_t probeRound = 0;
+    uint8_t probeSlots = RM_PROBE_MIN_SLOTS;
+    size_t probeHeardBefore = 0;   // answers before this round
+    uint32_t probeDeadline = 0;
+    uint32_t lastProbeMs = 0;
+    bool probedOnce = false;
+    std::vector<ProbeResult> probeResults;
+    std::map<uint8_t, uint32_t> probeAnswered;   // asker short ID -> millis()
+    OnProbeDone probeCallback;
+    void handleProbe(const MessagePacket& packet, int16_t rssi, float snr);
+    void handleProbeReply(const MessagePacket& packet, int16_t rssi, float snr);
+    void processProbe(uint32_t now);
+    uint32_t probeSlotMs() const;
+    uint32_t probeRoundMs(uint8_t slots) const;
+    void sendProbeRound();
+    size_t probeUnansweredNeighbours(uint32_t now) const;
+
+    // Names
+    RealMeshNameRegistry names{RM_NAME_REGISTRY_SIZE, RM_NAME_CONFLICT_TIMEOUT};
+    std::map<String, uint32_t> nameNoticeSent;  // newcomer UUID -> millis()
+    OnNameConflict nameConflictCallback;
+    bool checkName(const MessagePacket& packet, uint32_t now);   // false: the sender uses a taken name
+    void sendNameConflict(const MessagePacket& offending, const NodeUUID& holder, uint32_t holderAgeMs, uint32_t now);
+    bool handleNameConflict(const MessagePacket& packet);   // true: it was meant for us
+    bool nameTaken = false;
+
+    // Static routes
+    RealMeshStaticRoutes* staticRoutes = nullptr;
+    // Short ID of the neighbour a static route names for this destination,
+    // 0 if none fits, it was never heard, or the packet already passed it
+    uint8_t staticNextHop(const NodeAddress& destination, const MessagePacket* passing = nullptr) const;
+
     // Outgoing
     uint32_t originate(MessagePacket& packet, bool trackDelivery);
-    bool prepareRouting(MessagePacket& packet);
+    // allowStatic: a static route may be used (first tries only)
+    bool prepareRouting(MessagePacket& packet, bool allowStatic = true);
     void enqueue(const MessagePacket& packet, uint32_t notBefore, bool isRelay, bool cancelOnDuplicate,
                  uint8_t hopResends = 0);
     // Hop by hop (RM_HOP_RESENDS): what we sent along a route and are

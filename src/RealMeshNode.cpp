@@ -30,9 +30,6 @@ RealMeshNode::RealMeshNode() :
     router(nullptr),
     currentState(STATE_INITIALIZING),
     hasValidIdentity(false),
-    nameConflictStartTime(0),
-    nameConflictRetries(0),
-    nameConflictActive(false),
     lastDiscoveryBroadcast(0),
     discoveryStartTime(0),
     discoveryComplete(false),
@@ -182,7 +179,22 @@ bool RealMeshNode::begin(const String& desiredNodeId, const String& desiredSubdo
     loadChannels();
     loadAdmins();
     loadBlocked();
+    loadStaticRoutes();
+    router->setStaticRoutes(&staticRoutes);
     router->setChannels(&channels);
+    router->setProbeCallback([this](const std::vector<ProbeResult>& results) {
+        logEvent("INFO", "Who hears me: " + String(results.size()) + " neighbours answered");
+        if (probeDoneCallback) probeDoneCallback(results);
+    });
+    router->setNameConflictCallback([this](const NodeUUID& holder, uint32_t holderAgeMin, const NodeAddress& toldBy) {
+        nameTakenInfo.taken = true;
+        nameTakenInfo.holderUuid = holder.toString();
+        nameTakenInfo.holderAgeMin = holderAgeMin;
+        nameTakenInfo.toldBy = toldBy.getFullAddress();
+        logEvent("WARNING", "Name " + ownAddress.getFullAddress() + " is taken by another node (told by " +
+                 nameTakenInfo.toldBy + "). Pick another name.");
+        if (nameTakenCallback) nameTakenCallback(nameTakenInfo);
+    });
     router->setKeyCallback([this](const NodeAddress& peer, RealMeshRouter::KeyEvent event) {
         const char* name = event == RealMeshRouter::KEY_LEARNED ? "learned"
                          : event == RealMeshRouter::KEY_CHANGED ? "changed" : "noAnswer";
@@ -225,10 +237,6 @@ void RealMeshNode::loop() {
     
     // Handle state-specific processing
     switch (currentState) {
-        case STATE_NAME_CONFLICT:
-            handleNameConflictTimeout();
-            break;
-            
         case STATE_DISCOVERING:
             handleDiscoveryTimeout();
             break;
@@ -306,6 +314,10 @@ uint32_t RealMeshNode::sendMessage(const String& targetAddress, const String& me
         lastSendError = "messages can't start with ESC";
         return 0;
     }
+    if (nameTakenInfo.taken) {
+        lastSendError = "name taken: pick another name";
+        return 0;
+    }
     
     if (isPublicTarget(targetAddress)) {
         return sendPublicMessage(message);
@@ -351,6 +363,10 @@ uint32_t RealMeshNode::sendPublicMessage(const String& message) {
     lastSendError = "";
     if (!router || currentState == STATE_ERROR) {
         lastSendError = "node not running";
+        return 0;
+    }
+    if (nameTakenInfo.taken) {
+        lastSendError = "name taken: pick another name";
         return 0;
     }
     NodeAddress everyone;
@@ -838,15 +854,6 @@ void RealMeshNode::onRadioMessageReceived(const MessagePacket& packet, int16_t r
         logEvent("DEBUG", "Radio received: " + RealMeshPacket::packetToString(packet));
     }
     
-    // Handle name conflict messages directly
-    if (packet.header.messageType == MSG_NAME_CONFLICT && 
-        packet.destination.getFullAddress() == ownAddress.getFullAddress()) {
-        
-        logEvent("WARNING", "Name conflict detected from " + packet.source.getFullAddress());
-        startNameConflictResolution();
-        return;
-    }
-    
     // Pass to router for processing
     if (router) {
         router->processIncomingPacket(packet, rssi, snr);
@@ -1147,41 +1154,10 @@ void RealMeshNode::onRadioTransmitComplete(bool success, const String& error) {
     }
 }
 
-void RealMeshNode::startNameConflictResolution() {
-    Serial.println("[NAME] Starting name conflict resolution");
-    // Set a flag for name conflict resolution
-    nameConflictActive = true;
-    nameConflictStartTime = millis();
-    
-    // Generate a new random suffix
-    String newNodeId = baseNodeId + "_" + String(random(100, 999));
-    Serial.print("[NAME] Proposing new name: ");
-    Serial.println(newNodeId);
-    
-    // Update current node ID temporarily
-    ownAddress.nodeId = newNodeId;
-}
-
 void RealMeshNode::updateNodeStatistics() {
     // Routing table and caches clean themselves up in router->loop()
     nodeStats.uptimeSeconds = millis() / 1000;
     nodeStats.lastHeartbeat = lastAnnounce;
-}
-
-void RealMeshNode::handleNameConflictTimeout() {
-    if (nameConflictActive && (millis() - nameConflictStartTime > RM_NAME_TIMEOUT_MS)) {
-        Serial.println("[NAME] Name conflict timeout - accepting new name");
-        
-        // Accept the new name and store it
-        baseNodeId = ownAddress.nodeId;
-        nameConflictActive = false;
-        
-        // Save the new identity
-        storeIdentity();
-        
-        Serial.print("[NAME] New identity established: ");
-        Serial.println(getOwnAddress().getFullAddress());
-    }
 }
 
 // Network information methods
@@ -1428,6 +1404,37 @@ String RealMeshNode::runAdminCommand(const String& from, const String& command) 
             out["key"] = key;
             if (reboot) out["reboot"] = true;
         }
+    } else if (cmd == "probe") {
+        // Start "who hears me?" there; read the answers later with "heard"
+        bool ok = probeNeighbours();
+        out["ok"] = ok;
+        if (ok) out["s"] = (probeWindowMs() + 999) / 1000;
+        else out["err"] = probeRunning() ? "running" : "too soon";
+    } else if (cmd == "heard") {
+        // Last "who hears me?" answers, best first: [name, SNR there, SNR here]
+        out["run"] = probeRunning();
+        JsonArray list = out["n"].to<JsonArray>();
+        const std::vector<ProbeResult>& results = lastProbeResults();
+        for (size_t i = 0; i < results.size() && i < 10; i++) {
+            JsonArray row = list.add<JsonArray>();
+            row.add(results[i].address.getFullAddress());
+            row.add((int)lroundf(results[i].theirSnr));
+            row.add((int)lroundf(results[i].ourSnr));
+        }
+        if (results.size() > 10) out["more"] = results.size() - 10;
+    } else if (cmd == "routes") {
+        JsonArray list = out["r"].to<JsonArray>();
+        for (const auto& r : staticRoutes.routes()) list.add(r.pattern + ">" + r.via);
+        out["used"] = getNetworkStats().staticRouted;
+    } else if (cmd == "route") {
+        // "route <pattern> <via>" sets, "route del <pattern>" removes
+        int split = rest.indexOf(' ');
+        String first = split > 0 ? rest.substring(0, split) : rest;
+        String second = split > 0 ? rest.substring(split + 1) : String("");
+        second.trim();
+        bool ok = first == "del" ? removeStaticRoute(second) : addStaticRoute(first, second);
+        if (ok) out["ok"] = true;
+        else out["err"] = "bad route";
     } else if (cmd == "reboot") {
         rebootAtMs = millis() + 20000;   // time for the answer to arrive
         if (rebootAtMs == 0) rebootAtMs = 1;
@@ -1479,4 +1486,50 @@ bool RealMeshNode::getNodeTelemetry(const NodeAddress& node, NodeTelemetry& out,
 std::vector<RealMeshRouter::HeardTelemetry> RealMeshNode::getHeardTelemetry() const {
     if (!router) return {};
     return router->getHeardTelemetry();
+}
+
+// ----------------------------------------------------------------------------
+// "Who hears me?" and static routes ("rmroutes" in NVS)
+// ----------------------------------------------------------------------------
+
+bool RealMeshNode::probeNeighbours() {
+    if (!router || currentState == STATE_ERROR) return false;
+    return router->probeNeighbours();
+}
+
+const std::vector<ProbeResult>& RealMeshNode::lastProbeResults() const {
+    static const std::vector<ProbeResult> none;
+    return router ? router->getProbeResults() : none;
+}
+
+void RealMeshNode::loadStaticRoutes() {
+    Preferences prefs;
+    if (!prefs.begin("rmroutes", true)) return;
+    staticRoutes.deserialize(prefs.getString("list", ""));
+    prefs.end();
+}
+
+void RealMeshNode::saveStaticRoutes() {
+    Preferences prefs;
+    if (!prefs.begin("rmroutes", false)) return;
+    prefs.putString("list", staticRoutes.serialize());
+    prefs.end();
+}
+
+bool RealMeshNode::addStaticRoute(const String& pattern, const String& via) {
+    if (!staticRoutes.set(pattern, via)) return false;
+    saveStaticRoutes();
+    logEvent("INFO", "Static route: " + pattern + " via " + via);
+    return true;
+}
+
+bool RealMeshNode::removeStaticRoute(const String& pattern) {
+    if (!staticRoutes.remove(pattern)) return false;
+    saveStaticRoutes();
+    return true;
+}
+
+void RealMeshNode::clearStaticRoutes() {
+    staticRoutes.clear();
+    saveStaticRoutes();
 }
