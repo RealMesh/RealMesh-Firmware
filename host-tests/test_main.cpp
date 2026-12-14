@@ -9,6 +9,7 @@
 #include "RealMeshSegments.h"
 #include "RealMeshKeys.h"
 #include "RealMeshChannels.h"
+#include "RealMeshAdmin.h"
 #include "RealMeshRouter.h"
 #include "RealMeshRegion.h"
 #include "RealMeshSeenCache.h"
@@ -263,6 +264,7 @@ struct SimNode {
     RealMeshKeys keys;
     RealMeshChannels channels;
     std::vector<int> inboxChannel;   // channel slot of each inbox entry (0 = none)
+    std::vector<bool> inboxEncrypted;
     std::vector<std::pair<String, RealMeshRouter::KeyEvent>> keyEvents;
     bool online = true;
 };
@@ -301,6 +303,7 @@ struct Sim {
                 }
                 raw->inbox.push_back({p.source.getFullAddress(), text, p.destination.nodeId.isEmpty()});
                 raw->inboxChannel.push_back(p.channelSlot);
+                raw->inboxEncrypted.push_back((p.header.routingFlags & ROUTE_ENCRYPTED) != 0);
             },
             nullptr);
         n->router->setDeliveryCallback([raw](uint32_t id, const NodeAddress&, DeliveryState s) {
@@ -1220,6 +1223,56 @@ static void testPrivateChannels() {
     CHECK(copy.remove("porodica") && copy.count() == 0);
 }
 
+static void testRemoteAdmin() {
+    using namespace RealMeshAdmin;
+    // Texts: build and split
+    String req = buildRequest(4711, "set tx 14");
+    CHECK(isAdminText(req) && !isAdminText("zdravo") && !isAdminText(""));
+    char kind = 0; uint16_t tag = 0; String body;
+    CHECK(parse(req, kind, tag, body) && kind == REQUEST && tag == 4711 && body == "set tx 14");
+    String rep = buildReply(4711, "{\"ok\":true}");
+    CHECK(parse(rep, kind, tag, body) && kind == REPLY && tag == 4711 && body == "{\"ok\":true}");
+    CHECK(!parse("zdravo", kind, tag, body));
+    CHECK(!parse(String(PREFIX) + "A0 status", kind, tag, body));       // tag 0 is not used
+    CHECK(!parse(String(PREFIX) + "A70000 status", kind, tag, body));   // too big
+    CHECK(!parse(String(PREFIX) + "X12 status", kind, tag, body));
+    CHECK(!parse(String(PREFIX) + "A12status", kind, tag, body));
+
+    // Admin list
+    RealMeshAdminList admins;
+    CHECK(admins.add("Ana@Beograd") && admins.contains("ana@beograd") && admins.contains("ANA@beograd"));
+    CHECK(!admins.add("bez-majmuna") && !admins.add("@beograd") && !admins.add("ana@") && !admins.add("a b@c"));
+    CHECK(admins.add("ana@beograd") && admins.count() == 1);   // no duplicates
+    for (int i = 0; i < 10; i++) admins.add("n" + String(i) + "@test");
+    CHECK(admins.count() == RealMeshAdminList::MAX_ADMINS);
+    RealMeshAdminList copy;
+    copy.load(admins.save());
+    CHECK(copy.count() == admins.count() && copy.contains("n6@test") && !copy.contains("n7@test"));
+    CHECK(copy.remove("ana@beograd") && !copy.contains("ana@beograd") && !copy.remove("ana@beograd"));
+    copy.load("");
+    CHECK(copy.count() == 0);
+
+    // Answers are accepted only from the node asked, with its tag, in time
+    RealMeshAdminRequests waiting;
+    waiting.remember(10, "toranj@novisad", 1000);
+    CHECK(!waiting.take(10, "neko@drugi", 2000));
+    CHECK(!waiting.take(11, "toranj@novisad", 2000));
+    CHECK(waiting.take(10, "Toranj@NoviSad", 2000));
+    CHECK(!waiting.take(10, "toranj@novisad", 2000));     // only once
+    waiting.remember(12, "toranj@novisad", 1000);
+    CHECK(!waiting.take(12, "toranj@novisad", 1000 + RealMeshAdminRequests::TIMEOUT_MS + 1));
+
+    // A command crosses the mesh encrypted and arrives byte for byte, marked
+    // as encrypted (that is what makes the receiving node trust it)
+    Sim sim;
+    int a = sim.add("ana", "beograd", 1), b = sim.add("bora", "beograd", 2), c = sim.add("toranj", "zemun", 3);
+    sim.link(a, b); sim.link(b, c);
+    sim[a].router->sendDirectMessage(sim[c].address, req, true);
+    sim.run(40000);
+    CHECK(sim[c].inbox.size() == 1 && sim[c].inbox[0].text == req && sim[c].inboxEncrypted[0]);
+    CHECK(!airContains(sim[b], "set tx"));
+}
+
 int main() {
     testRoundTrip();
     testRejectsOversizedPayloadLength();
@@ -1263,6 +1316,7 @@ int main() {
     testRouteFoundOnDemand();
     testBackboneAnswersForNode();
     testClientLeavesFloodsToBackbone();
+    testRemoteAdmin();
 
     printf("%d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;

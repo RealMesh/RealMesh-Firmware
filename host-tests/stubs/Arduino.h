@@ -34,6 +34,12 @@ public:
     char operator[](size_t i) const { return s_[i]; }
     char charAt(size_t i) const { return s_[i]; }
     int indexOf(char c) const { auto p = s_.find(c); return p == std::string::npos ? -1 : (int)p; }
+    int indexOf(char c, size_t from) const { auto p = s_.find(c, from); return p == std::string::npos ? -1 : (int)p; }
+    bool equalsIgnoreCase(const String& o) const {
+        if (o.s_.size() != s_.size()) return false;
+        for (size_t i = 0; i < s_.size(); i++) if (tolower((unsigned char)s_[i]) != tolower((unsigned char)o.s_[i])) return false;
+        return true;
+    }
     String substring(size_t from) const { return from >= s_.size() ? String() : String(s_.substr(from)); }
     String substring(size_t from, size_t to) const { return String(s_.substr(from, to - from)); }
     void getBytes(uint8_t* buf, size_t bufsize) const {

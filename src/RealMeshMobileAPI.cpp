@@ -375,6 +375,8 @@ String RealMeshAPI::processJsonCommand(const String& jsonStr) {
         return securityCommand(doc);
     } else if (command == "channels" || command == "addChannel" || command == "removeChannel") {
         return channelsCommand(command, doc);
+    } else if (command == "admins" || command == "addAdmin" || command == "removeAdmin" || command == "admin") {
+        return adminCommand(command, doc);
     } else if (command == "otaAbort") {
         RealMeshOta::instance().abort("Cancelled from the app");
         return otaStatus();
@@ -791,6 +793,20 @@ void RealMeshAPI::notifyDelivery(uint32_t messageId, const String& to, const cha
     doc["id"] = messageId;
     doc["to"] = to;
     doc["status"] = status;   // relayed, delivered or failed
+    recordEvent(doc);
+}
+
+void RealMeshAPI::notifyAdminReply(const String& from, uint16_t tag, const String& json) {
+    JsonDocument doc;
+    doc["type"] = "adminReply";
+    doc["from"] = from;
+    doc["tag"] = tag;
+    JsonDocument reply;
+    if (deserializeJson(reply, json) == DeserializationError::Ok) {
+        doc["reply"] = reply;
+    } else {
+        doc["text"] = json;
+    }
     recordEvent(doc);
 }
 
@@ -1288,6 +1304,45 @@ String RealMeshAPI::channelsCommand(const String& command, const JsonDocument& d
     }
     out["max"] = RealMeshChannels::MAX_CHANNELS;
     out["maxLength"] = meshNode->maxMessageLength("#x");
+    String result;
+    serializeJson(out, result);
+    return createResponse(true, result);
+}
+
+String RealMeshAPI::adminCommand(const String& command, const JsonDocument& doc) {
+    // {"command":"admins"}: who may administer this node
+    // {"command":"addAdmin","address":"ana@beograd"} / removeAdmin
+    // {"command":"admin","to":"toranj@zemun","cmd":"status"}: sends a
+    //   command to another node; the answer comes as an "adminReply" event
+    if (!meshNode) {
+        return createResponse(false, "", "Node not initialized");
+    }
+    if (command == "admin") {
+        String to = doc["to"].is<const char*>() ? String(doc["to"].as<const char*>()) : String("");
+        String cmd = doc["cmd"].is<const char*>() ? String(doc["cmd"].as<const char*>()) : String("");
+        uint16_t tag = meshNode->sendAdminCommand(to, cmd);
+        if (!tag) {
+            return createResponse(false, "", meshNode->getLastSendError());
+        }
+        JsonDocument out;
+        out["tag"] = tag;
+        out["to"] = to;
+        String result;
+        serializeJson(out, result);
+        return createResponse(true, result);
+    }
+    String address = doc["address"].is<const char*>() ? String(doc["address"].as<const char*>()) : String("");
+    if (command == "addAdmin" && !meshNode->addAdmin(address)) {
+        return createResponse(false, "", "Use name@subdomain; at most " + String(RealMeshAdminList::MAX_ADMINS) + " admins");
+    }
+    if (command == "removeAdmin" && !meshNode->removeAdmin(address)) {
+        return createResponse(false, "", "Not on the list: " + address);
+    }
+    JsonDocument out;
+    JsonArray list = out["admins"].to<JsonArray>();
+    const RealMeshAdminList& admins = meshNode->adminList();
+    for (size_t i = 0; i < admins.count(); i++) list.add(admins.at(i));
+    out["max"] = RealMeshAdminList::MAX_ADMINS;
     String result;
     serializeJson(out, result);
     return createResponse(true, result);

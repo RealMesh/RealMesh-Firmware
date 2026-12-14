@@ -248,6 +248,12 @@ void setup() {
     }
   });
 
+  // Answers to admin commands this node sent
+  meshNode->setOnAdminReply([](const String& from, uint16_t tag, const String& json) {
+    Serial.printf("Admin answer #%u from %s: %s\n", tag, from.c_str(), json.c_str());
+    if (mobileAPI) mobileAPI->notifyAdminReply(from, tag, json);
+  });
+
   // Traceroute answers go to the serial console and the phone
   meshNode->setOnTraceResult([](uint32_t id, const NodeAddress& target, bool success,
                                 const std::vector<TraceHop>& forward, const std::vector<TraceHop>& back) {
@@ -518,6 +524,29 @@ void processCommand(const String& command) {
         Serial.printf("  #%s  key %s\n", list.at(i).name.c_str(), RealMeshChannels::keyToText(list.at(i).key).c_str());
       }
     }
+  } else if (cmd == "admin") {
+    if (!meshNode) return;
+    int space = args.indexOf(' ');
+    String action = space < 0 ? args : args.substring(0, space);
+    String rest = space < 0 ? String("") : args.substring(space + 1);
+    rest.trim();
+    if (action == "add") {
+      Serial.println(meshNode->addAdmin(rest) ? "Admin allowed: " + rest
+                                               : String("Not added: use name@subdomain, at most 8 admins"));
+    } else if (action == "remove") {
+      Serial.println(meshNode->removeAdmin(rest) ? "Admin removed" : "Not on the list");
+    } else if (action == "send") {
+      int sp = rest.indexOf(' ');
+      String target = sp < 0 ? rest : rest.substring(0, sp);
+      String command = sp < 0 ? String("status") : rest.substring(sp + 1);
+      uint16_t tag = meshNode->sendAdminCommand(target, command);
+      if (tag) Serial.printf("Admin command #%u sent to %s\n", tag, target.c_str());
+      else Serial.println("Not sent: " + meshNode->getLastSendError());
+    } else {
+      const RealMeshAdminList& list = meshNode->adminList();
+      if (list.count() == 0) Serial.println("Nobody may administer this node remotely. Allow: admin add <name@subdomain>");
+      for (size_t i = 0; i < list.count(); i++) Serial.println("  " + list.at(i));
+    }
   } else if (cmd == "key") {
     Serial.printf("Encryption key %s, %u keys of other nodes, direct messages %s\n",
                   meshNode->keyFingerprint().c_str(), (unsigned)meshNode->knownKeyCount(),
@@ -576,6 +605,9 @@ void showHelp() {
   Serial.println("  channel           - List private channels with their keys");
   Serial.println("  channel add <name> [key] - Join a channel (new random key without one)");
   Serial.println("  channel remove <name>    - Leave a channel");
+  Serial.println("  admin             - Who may send admin commands to this node");
+  Serial.println("  admin add|remove <addr>  - Allow or stop an admin");
+  Serial.println("  admin send <addr> <cmd>  - status, get, set <tx|role|power|region> <value>, reboot");
   Serial.println("");
   Serial.println("Messaging:");
   Serial.println("  send <addr> <msg> - Send message (use 'svet' for public)");

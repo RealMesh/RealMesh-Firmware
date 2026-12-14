@@ -45,6 +45,7 @@ public:
     // "type" field; answers to commands carry "success" instead.
     void notifyMessageReceived(const ReceivedMessage& message);
     void notifyDelivery(uint32_t messageId, const String& to, const char* status);
+    void notifyAdminReply(const String& from, uint16_t tag, const String& json);
     // This node sent an SOS (from its button or from the app)
     void notifySosSent(uint32_t messageId, const String& text);
     // Battery warning level changed (low, critical, or back to ok)
@@ -85,6 +86,7 @@ public:
     String forgetPhonesCommand();
     String securityCommand(const JsonDocument& doc);
     String channelsCommand(const String& command, const JsonDocument& doc);
+    String adminCommand(const String& command, const JsonDocument& doc);
     // {"command":"rangeTest","target":"a@b","count":20,"interval":30} or {"stop":true}
     String rangeTestCommand(const JsonDocument& doc);
     // Same, for the serial console; returns a line to print

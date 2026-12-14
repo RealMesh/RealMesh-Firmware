@@ -6,6 +6,7 @@
 #include <esp_system.h>
 #include <nvs_flash.h>
 #include <nvs.h>
+#include <ArduinoJson.h>
 #include <vector>
 #include <algorithm>
 
@@ -177,6 +178,7 @@ bool RealMeshNode::begin(const String& desiredNodeId, const String& desiredSubdo
     loadKeys();
     router->setKeys(&keys);
     loadChannels();
+    loadAdmins();
     router->setChannels(&channels);
     router->setKeyCallback([this](const NodeAddress& peer, RealMeshRouter::KeyEvent event) {
         const char* name = event == RealMeshRouter::KEY_LEARNED ? "learned"
@@ -222,6 +224,12 @@ void RealMeshNode::loop() {
             break;
             
         case STATE_OPERATIONAL:
+            // A remote "reboot": wait so its answer can get out first
+            if (rebootAtMs && (int32_t)(millis() - rebootAtMs) >= 0) {
+                logEvent("INFO", "Rebooting on an admin command");
+                delay(100);
+                ESP.restart();
+            }
             // Announce rarely: routes are learned from ordinary traffic, so
             // there's no need to spend airtime on heartbeats
             if (autoAnnounce && router && millis() - lastAnnounce > RM_ANNOUNCE_INTERVAL) {
@@ -282,6 +290,10 @@ uint32_t RealMeshNode::sendMessage(const String& targetAddress, const String& me
     
     if (message.isEmpty()) {
         lastSendError = "empty message";
+        return 0;
+    }
+    if (RealMeshAdmin::isAdminText(message)) {
+        lastSendError = "messages can't start with ESC";
         return 0;
     }
     
@@ -834,7 +846,6 @@ void RealMeshNode::onRadioMessageReceived(const MessagePacket& packet, int16_t r
 void RealMeshNode::onRouterMessageForUs(const MessagePacket& packet, int16_t rssi, float snr) {
     if (packet.header.messageType != MSG_DATA) return;
     nodeStats.messagesReceived++;
-    if (!messageReceivedCallback) return;
     
     ReceivedMessage message;
     message.id = packet.header.messageId;
@@ -865,7 +876,11 @@ void RealMeshNode::onRouterMessageForUs(const MessagePacket& packet, int16_t rss
     message.rssi = rssi;
     message.snr = snr;
     message.receivedAtMs = millis();
-    messageReceivedCallback(message);
+    if (RealMeshAdmin::isAdminText(message.text)) {
+        handleAdminText(message);   // never shown as chat
+        return;
+    }
+    if (messageReceivedCallback) messageReceivedCallback(message);
 }
 
 // ----------------------------------------------------------------------------
@@ -1162,4 +1177,183 @@ std::vector<KnownNode> RealMeshNode::getKnownNodes() {
         return {};
     }
     return router->getKnownNodes();
+}
+
+// ----------------------------------------------------------------------------
+// Remote administration ("rmadmin" in NVS)
+// ----------------------------------------------------------------------------
+
+void RealMeshNode::loadAdmins() {
+    Preferences prefs;
+    if (!prefs.begin("rmadmin", true)) return;
+    admins.load(prefs.getString("list", ""));
+    prefs.end();
+}
+
+void RealMeshNode::saveAdmins() {
+    Preferences prefs;
+    if (!prefs.begin("rmadmin", false)) return;
+    prefs.putString("list", admins.save());
+    prefs.end();
+}
+
+bool RealMeshNode::addAdmin(const String& address) {
+    if (!admins.add(address)) return false;
+    saveAdmins();
+    logEvent("INFO", "Admin allowed: " + address);
+    return true;
+}
+
+bool RealMeshNode::removeAdmin(const String& address) {
+    if (!admins.remove(address)) return false;
+    saveAdmins();
+    return true;
+}
+
+uint16_t RealMeshNode::sendAdminCommand(const String& targetAddress, const String& command) {
+    lastSendError = "";
+    if (!router || currentState == STATE_ERROR) {
+        lastSendError = "node not running";
+        return 0;
+    }
+    if (!keys.ready()) {
+        lastSendError = "encryption keys are not ready";
+        return 0;
+    }
+    NodeAddress target = parseAddress(targetAddress);
+    if (!target.isValid() || target.getFullAddress() == ownAddress.getFullAddress()) {
+        lastSendError = "invalid address, use name@subdomain";
+        return 0;
+    }
+    String cmd = command;
+    cmd.trim();
+    if (cmd.isEmpty() || cmd.length() > 120) {
+        lastSendError = "empty or too long command";
+        return 0;
+    }
+    if (++nextAdminTag == 0) nextAdminTag = 1;
+    if (nextAdminTag == 1) nextAdminTag = (uint16_t)(1 + esp_random() % 60000);
+    uint16_t tag = nextAdminTag;
+    // Always encrypted: the key is what proves to the other node who asks
+    if (!router->sendDirectMessage(target, RealMeshAdmin::buildRequest(tag, cmd), true)) {
+        lastSendError = "message refused";
+        return 0;
+    }
+    adminRequests.remember(tag, target.getFullAddress(), millis());
+    return tag;
+}
+
+bool RealMeshNode::handleAdminText(const ReceivedMessage& message) {
+    char kind;
+    uint16_t tag;
+    String body;
+    if (!RealMeshAdmin::parse(message.text, kind, tag, body)) return false;
+    // Only encrypted direct messages count: the pairwise key proves the
+    // sender. Anything else is dropped without an answer.
+    if (!message.isEncrypted || message.isPublic || !message.channel.isEmpty()) {
+        logEvent("WARNING", "Unencrypted admin text from " + message.from + " ignored");
+        return false;
+    }
+    if (kind == RealMeshAdmin::REPLY) {
+        if (!adminRequests.take(tag, message.from, millis())) return false;
+        if (adminReplyCallback) adminReplyCallback(message.from, tag, body);
+        return true;
+    }
+    String answer;
+    if (!admins.contains(message.from)) {
+        logEvent("WARNING", "Admin command from " + message.from + " refused (not an admin)");
+        answer = "{\"err\":\"not allowed\"}";
+    } else {
+        logEvent("INFO", "Admin command from " + message.from + ": " + body);
+        answer = runAdminCommand(message.from, body);
+    }
+    NodeAddress back = parseAddress(message.from);
+    if (back.isValid()) {
+        router->sendDirectMessage(back, RealMeshAdmin::buildReply(tag, answer), true);
+    }
+    return true;
+}
+
+String RealMeshNode::runAdminCommand(const String& from, const String& command) {
+    String cmd = command;
+    cmd.trim();
+    String rest;
+    int space = cmd.indexOf(' ');
+    if (space > 0) {
+        rest = cmd.substring(space + 1);
+        rest.trim();
+        cmd = cmd.substring(0, space);
+    }
+    cmd.toLowerCase();
+    RealMeshSettings& settings = RealMeshSettings::instance();
+    JsonDocument out;
+    out["c"] = cmd;
+
+    if (cmd == "status") {
+        out["v"] = RM_FIRMWARE_VERSION;
+        out["up"] = (millis() - nodeStartTime) / 1000;
+        out["role"] = roleName();
+        out["region"] = regionName(settings.activeRegion());
+        out["tx"] = settings.effectiveTxPower();
+        out["nodes"] = getKnownNodesCount();
+        out["queue"] = getTxQueueSize();
+        out["duty"] = getNetworkStats().networkLoad;   // % of the hourly airtime budget
+        RealMeshBattery& battery = RealMeshBattery::instance();
+        if (battery.present()) {
+            out["mv"] = battery.millivolts();
+            out["bat"] = battery.percent();
+        }
+    } else if (cmd == "get") {
+        out["role"] = roleName();
+        out["tx"] = settings.txPower();
+        out["power"] = settings.powerSave() ? "save" : "full";
+        out["region"] = regionName(settings.region());
+        out["encrypt"] = settings.encryptDirect();
+    } else if (cmd == "set") {
+        int split = rest.indexOf(' ');
+        String key = split > 0 ? rest.substring(0, split) : rest;
+        String value = split > 0 ? rest.substring(split + 1) : String("");
+        key.toLowerCase();
+        value.trim();
+        bool ok = false;
+        bool reboot = false;
+        if (key == "tx") {
+            ok = value.length() > 0 && setTxPower((int8_t)value.toInt());
+        } else if (key == "role") {
+            value.toLowerCase();
+            if (value == "client" || value == "backbone") {
+                setStationary(value == "backbone");
+                ok = true;
+            }
+        } else if (key == "power") {
+            value.toLowerCase();
+            if (value == "save" || value == "full") ok = settings.setPowerSave(value == "save");
+        } else if (key == "region") {
+            int region = regionFromName(value.c_str());
+            if (region >= 0) {
+                ok = settings.setRegion((uint8_t)region);
+                reboot = ok && settings.region() != settings.activeRegion();
+            }
+        } else {
+            out["err"] = "unknown setting";
+            String json;
+            serializeJson(out, json);
+            return json;
+        }
+        if (!ok) out["err"] = "bad value";
+        else {
+            out["ok"] = true;
+            out["key"] = key;
+            if (reboot) out["reboot"] = true;
+        }
+    } else if (cmd == "reboot") {
+        rebootAtMs = millis() + 20000;   // time for the answer to arrive
+        if (rebootAtMs == 0) rebootAtMs = 1;
+        out["ok"] = true;
+    } else {
+        out["err"] = "unknown command";
+    }
+    String json;
+    serializeJson(out, json);
+    return json;
 }

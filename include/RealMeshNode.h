@@ -98,6 +98,16 @@ public:
     // key = nullptr makes a new random key. False: bad name, or no room.
     bool addChannel(const String& name, const uint8_t* key = nullptr);
     bool removeChannel(const String& name);
+    // Remote administration (RealMeshAdmin.h). The admin list says who may
+    // send commands to this node; sendAdminCommand asks another node and
+    // its answer comes back through setOnAdminReply. Returns the tag, or 0
+    // (see getLastSendError).
+    const RealMeshAdminList& adminList() const { return admins; }
+    bool addAdmin(const String& address);
+    bool removeAdmin(const String& address);
+    uint16_t sendAdminCommand(const String& targetAddress, const String& command);
+    typedef std::function<void(const String& from, uint16_t tag, const String& json)> OnAdminReply;
+    void setOnAdminReply(OnAdminReply callback) { adminReplyCallback = callback; }
     typedef std::function<void(const String& peer, const String& event)> OnKeyEvent;
     void setOnKeyEvent(OnKeyEvent callback) { keyEventCallback = callback; }
     // Why the last send was refused (empty if it wasn't)
@@ -142,6 +152,15 @@ private:
     RealMeshChannels channels;
     void loadChannels();
     void saveChannels();
+    RealMeshAdminList admins;
+    RealMeshAdminRequests adminRequests;
+    OnAdminReply adminReplyCallback;
+    uint16_t nextAdminTag = 0;
+    uint32_t rebootAtMs = 0;
+    void loadAdmins();
+    void saveAdmins();
+    bool handleAdminText(const ReceivedMessage& message);
+    String runAdminCommand(const String& from, const String& command);
     OnKeyEvent keyEventCallback;
     void loadKeys();
     void savePeerKeys();
