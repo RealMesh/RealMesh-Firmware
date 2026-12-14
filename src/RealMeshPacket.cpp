@@ -8,6 +8,14 @@
 // Message Packet Implementation
 // ============================================================================
 
+// One sequence counter for every packet type this node creates. Separate
+// counters per type made data, ACK and heartbeat packets created in the same
+// second get identical message IDs, which breaks duplicate detection.
+static uint16_t nextSequenceNumber() {
+    static uint16_t sequenceCounter = 0;
+    return ++sequenceCounter;
+}
+
 std::vector<uint8_t> RealMeshPacket::serialize(const MessagePacket& packet) {
     std::vector<uint8_t> buffer;
     buffer.reserve(RM_MAX_PACKET_SIZE);
@@ -43,6 +51,12 @@ bool RealMeshPacket::deserialize(const std::vector<uint8_t>& data, MessagePacket
     
     // Validate header checksum
     if (!validateChecksum(packet.header)) {
+        return false;
+    }
+    
+    // Reject payloads that don't fit our buffer (payloadLength is untrusted
+    // radio input; without this check memcpy below can overflow packet.payload)
+    if (packet.header.payloadLength > RM_MAX_PAYLOAD_SIZE) {
         return false;
     }
     
@@ -109,7 +123,6 @@ MessagePacket RealMeshPacket::createDataPacket(
     bool encrypted
 ) {
     MessagePacket packet = {};
-    static uint16_t sequenceCounter = 0;
     
     // Fill header
     packet.header.protocolVersion = RM_PROTOCOL_VERSION;
@@ -120,7 +133,7 @@ MessagePacket RealMeshPacket::createDataPacket(
     packet.header.hopCount = 0;
     packet.header.maxHops = RM_MAX_HOP_COUNT;
     packet.header.timestamp = millis() / 1000; // Unix timestamp
-    packet.header.sequenceNumber = ++sequenceCounter;
+    packet.header.sequenceNumber = nextSequenceNumber();
     packet.header.messageId = generateMessageId(source, packet.header.timestamp, packet.header.sequenceNumber);
     
     // Copy message to payload
@@ -143,7 +156,6 @@ MessagePacket RealMeshPacket::createDataPacket(
 
 MessagePacket RealMeshPacket::createHeartbeatPacket(const NodeAddress& source, const HeartbeatData& heartbeat) {
     MessagePacket packet = {};
-    static uint16_t sequenceCounter = 0;
     
     // Fill header
     packet.header.protocolVersion = RM_PROTOCOL_VERSION;
@@ -153,7 +165,7 @@ MessagePacket RealMeshPacket::createHeartbeatPacket(const NodeAddress& source, c
     packet.header.hopCount = 0;
     packet.header.maxHops = 3; // Limited flood for heartbeats
     packet.header.timestamp = millis() / 1000;
-    packet.header.sequenceNumber = ++sequenceCounter;
+    packet.header.sequenceNumber = nextSequenceNumber();
     packet.header.messageId = generateMessageId(source, packet.header.timestamp, packet.header.sequenceNumber);
     
     // Serialize heartbeat data to JSON
@@ -190,7 +202,6 @@ MessagePacket RealMeshPacket::createAckPacket(
     uint32_t originalMessageId
 ) {
     MessagePacket packet = {};
-    static uint16_t sequenceCounter = 0;
     
     // Fill header
     packet.header.protocolVersion = RM_PROTOCOL_VERSION;
@@ -200,7 +211,7 @@ MessagePacket RealMeshPacket::createAckPacket(
     packet.header.hopCount = 0;
     packet.header.maxHops = RM_MAX_HOP_COUNT;
     packet.header.timestamp = millis() / 1000;
-    packet.header.sequenceNumber = ++sequenceCounter;
+    packet.header.sequenceNumber = nextSequenceNumber();
     packet.header.messageId = generateMessageId(source, packet.header.timestamp, packet.header.sequenceNumber);
     
     // Put original message ID in payload
@@ -223,7 +234,6 @@ MessagePacket RealMeshPacket::createNameConflictPacket(
     const String& reason
 ) {
     MessagePacket packet = {};
-    static uint16_t sequenceCounter = 0;
     
     // Fill header
     packet.header.protocolVersion = RM_PROTOCOL_VERSION;
@@ -233,7 +243,7 @@ MessagePacket RealMeshPacket::createNameConflictPacket(
     packet.header.hopCount = 0;
     packet.header.maxHops = 1; // Direct only
     packet.header.timestamp = millis() / 1000;
-    packet.header.sequenceNumber = ++sequenceCounter;
+    packet.header.sequenceNumber = nextSequenceNumber();
     packet.header.messageId = generateMessageId(source, packet.header.timestamp, packet.header.sequenceNumber);
     
     // Put reason in payload

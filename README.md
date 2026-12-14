@@ -211,7 +211,7 @@ name mynodename mydomain
 reboot
 
 # Via BLE API
-{"command": "name", "nodeId": "mynodename", "subdomain": "mydomain"}
+{"command": "changeName", "nodeId": "mynodename", "subdomain": "mydomain"}
 ```
 
 ## Development Status
@@ -228,10 +228,24 @@ reboot
 - [x] Node identity storage
 - [x] Public channel "svet" support
 - [x] Smart display refresh (content-aware)
-- [ ] Mesh routing (multi-hop)
+- [x] Duplicate detection for flooded packets
+- [x] Multi-hop relay of public broadcasts (flood, hop-limited)
+- [ ] Mesh routing (multi-hop route learning)
 - [ ] ACK/NACK for reliable delivery
 - [ ] Encryption
 - [ ] Time synchronization
+
+## Host Tests
+
+Protocol logic (packet format, duplicate detection, flood relaying) can be
+tested on a PC without hardware:
+
+```bash
+./host-tests/run.sh
+```
+
+It needs only `g++` (or set `CXX`). Arduino and ArduinoJson are replaced by
+small stubs in `host-tests/stubs/`.
 
 ## Troubleshooting
 

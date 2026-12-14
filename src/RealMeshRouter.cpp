@@ -12,11 +12,12 @@
 RealMeshRouter::RealMeshRouter(const NodeAddress& ownAddress) :
     ownAddress(ownAddress),
     ownStatus(NODE_MOBILE),
-    lastHeartbeat(0),
-    lastRoutingTableCleanup(0),
+    seenPackets(RM_SEEN_CACHE_MAX_AGE),
     sendCallback(nullptr),
     messageCallback(nullptr),
-    routeCallback(nullptr) {
+    routeCallback(nullptr),
+    lastHeartbeat(0),
+    lastRoutingTableCleanup(0) {
     
     // Initialize network stats
     stats = {};
@@ -48,21 +49,37 @@ bool RealMeshRouter::processIncomingPacket(const MessagePacket& packet, int16_t 
         return false;
     }
     
+    // Ignore our own packets echoed back by neighbours that relayed them
+    if (isOwnPacket(packet)) {
+        return false;
+    }
+    
+    // Each packet is handled once, however many neighbours relay it to us
+    if (seenPackets.checkAndRemember(packet.source.uuid.bytes, RM_UUID_LENGTH,
+                                     packet.header.messageId, millis())) {
+        stats.messagesDropped++;
+        return false;
+    }
+    
     // Update statistics
     stats.messagesReceived++;
     stats.avgRSSI = (stats.avgRSSI * 0.9f) + (rssi * 0.1f);
     
-    // Learn route from this packet if it's not from us
-    if (packet.source.getFullAddress() != ownAddress.getFullAddress()) {
-        updatePathFromPacket(packet, rssi);
-    }
+    // Learn route from this packet
+    updatePathFromPacket(packet, rssi);
     
     // Check if packet is for us
     if (isPacketForUs(packet)) {
         // Handle different message types
         switch (packet.header.messageType) {
             case MSG_DATA:
-                return handleDataMessage(packet, rssi);
+                handleDataMessage(packet, rssi);
+                // Public/emergency broadcasts are for everyone: deliver locally,
+                // then pass them on so nodes beyond our range get them too
+                if (isBroadcast(packet)) {
+                    return shouldForwardPacket(packet);
+                }
+                return false;
             case MSG_CONTROL:
             case MSG_ROUTE_REQUEST:
             case MSG_ROUTE_REPLY:
@@ -307,10 +324,13 @@ bool RealMeshRouter::handleDataMessage(const MessagePacket& packet, int16_t rssi
                  packet.header.payloadLength,
                  (char*)packet.payload);
     
-    // Send ACK back to sender
-    MessagePacket ackPacket = RealMeshPacket::createAckPacket(ownAddress, packet.source, packet.header.messageId);
-    if (sendCallback) {
-        sendCallback(ackPacket);
+    // ACK only messages addressed to us personally. Every node ACKing a
+    // broadcast would flood the channel with replies to the sender.
+    if (!isBroadcast(packet)) {
+        MessagePacket ackPacket = RealMeshPacket::createAckPacket(ownAddress, packet.source, packet.header.messageId);
+        if (sendCallback) {
+            sendCallback(ackPacket);
+        }
     }
     
     // Deliver message to application
@@ -517,6 +537,15 @@ bool RealMeshRouter::isPacketForUs(const MessagePacket& packet) {
     return false;
 }
 
+bool RealMeshRouter::isBroadcast(const MessagePacket& packet) {
+    // Empty node ID = whole network ("svet") or a whole subdomain
+    return packet.destination.nodeId.isEmpty();
+}
+
+bool RealMeshRouter::isOwnPacket(const MessagePacket& packet) {
+    return packet.source.uuid == ownAddress.uuid;
+}
+
 void RealMeshRouter::addToPathHistory(MessagePacket& packet) {
     // Shift path history and add ourselves
     for (int i = RM_PATH_HISTORY_SIZE - 1; i > 0; i--) {
@@ -649,8 +678,11 @@ bool RealMeshRouter::handleAckMessage(const MessagePacket& packet, int16_t rssi)
     // 2. Update reliability statistics
     // 3. Clear retry queues
     
-    // Extract message ID from payload and mark as acknowledged
-    uint32_t ackedMessageId = packet.header.messageId;
+    // The acknowledged message ID is in the payload (header.messageId is the ACK's own ID)
+    uint32_t ackedMessageId = 0;
+    if (packet.header.payloadLength >= sizeof(uint32_t)) {
+        memcpy(&ackedMessageId, packet.payload, sizeof(uint32_t));
+    }
     Serial.printf("[ROUTER] Message %u acknowledged\n", ackedMessageId);
     return true;
 }

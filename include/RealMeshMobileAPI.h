@@ -8,6 +8,7 @@
 #include <BLEServer.h>
 #include <BLEUtils.h>
 #include <BLE2902.h>
+#include <mutex>
 #include "RealMeshNode.h"
 #include "RealMeshDisplay.h"
 
@@ -67,6 +68,9 @@ private:
         BLECharacteristic* characteristic;
     };
     std::vector<PendingCommand> pendingCommands;
+    // onWrite() runs in the Bluetooth task while loop() runs in the Arduino
+    // task, so the queue must be locked on both sides.
+    std::mutex pendingCommandsMutex;
     
     // Helper methods
     String createResponse(bool success, const String& data = "", const String& error = "");

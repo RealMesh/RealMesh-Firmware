@@ -3,6 +3,7 @@
 
 #include "RealMeshTypes.h"
 #include "RealMeshPacket.h"
+#include "RealMeshSeenCache.h"
 #include <map>
 #include <vector>
 #include <functional>
@@ -79,6 +80,9 @@ private:
     std::vector<IntermediaryEntry> intermediaryMemory;
     NetworkStats stats;
     
+    // Duplicate detection for flooded packets (source UUID + message ID)
+    RealMeshSeenCache<RM_SEEN_CACHE_SIZE> seenPackets;
+    
     // Callbacks
     OnSendPacket sendCallback;
     OnMessageForUs messageCallback;
@@ -122,6 +126,8 @@ private:
     String addressToKey(const NodeAddress& address);
     bool isValidPacket(const MessagePacket& packet);
     bool isPacketForUs(const MessagePacket& packet);
+    bool isBroadcast(const MessagePacket& packet);
+    bool isOwnPacket(const MessagePacket& packet);
     void addToPathHistory(MessagePacket& packet);
     bool isInPathHistory(const MessagePacket& packet, const NodeAddress& address);
     uint8_t calculateHopDistance(const NodeAddress& destination);

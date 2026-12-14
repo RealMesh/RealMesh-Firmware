@@ -157,18 +157,32 @@ void RealMeshAPI::queueCommand(const String& command, BLECharacteristic* charact
     PendingCommand cmd;
     cmd.command = command;
     cmd.characteristic = characteristic;
-    pendingCommands.push_back(cmd);
-    Serial.printf("Command queued (total: %d)\n", pendingCommands.size());
+    size_t queued;
+    {
+        std::lock_guard<std::mutex> lock(pendingCommandsMutex);
+        // Don't let a misbehaving client grow the queue without limit
+        if (pendingCommands.size() >= 16) {
+            Serial.println("Command queue full, dropping command");
+            return;
+        }
+        pendingCommands.push_back(cmd);
+        queued = pendingCommands.size();
+    }
+    Serial.printf("Command queued (total: %d)\n", queued);
 }
 
 void RealMeshAPI::processPendingCommands() {
-    if (pendingCommands.empty()) {
-        return;
+    PendingCommand cmd;
+    {
+        std::lock_guard<std::mutex> lock(pendingCommandsMutex);
+        if (pendingCommands.empty()) {
+            return;
+        }
+        
+        // Process one command at a time to avoid blocking
+        cmd = pendingCommands.front();
+        pendingCommands.erase(pendingCommands.begin());
     }
-    
-    // Process one command at a time to avoid blocking
-    PendingCommand cmd = pendingCommands.front();
-    pendingCommands.erase(pendingCommands.begin());
     
     Serial.printf("Processing queued command: %s\n", cmd.command.c_str());
     String response = processJsonCommand(cmd.command);

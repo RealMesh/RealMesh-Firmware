@@ -95,6 +95,10 @@
 #define RM_QUEUE_PUBLIC_SIZE       5
 #define RM_QUEUE_CONTROL_SIZE      15
 
+// Duplicate detection (flooded packets seen from several neighbours)
+#define RM_SEEN_CACHE_SIZE         64
+#define RM_SEEN_CACHE_MAX_AGE      RM_MESSAGE_MAX_AGE
+
 // Routing Table Configuration
 #define RM_MAX_ROUTING_ENTRIES     1000
 #define RM_MAX_SUBDOMAIN_NODES     200

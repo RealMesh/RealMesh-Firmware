@@ -2,12 +2,21 @@
 #include "RealMeshConfig.h"
 #include <vector>
 
+#ifndef IRAM_ATTR
+#define IRAM_ATTR
+#endif
+
 // ============================================================================
 // LoRa Radio Implementation
 // ============================================================================
 
 // Static instance for interrupt callbacks
 RealMeshRadio* RealMeshRadio::instance = nullptr;
+
+// Set from the DIO1 interrupt when the SX1262 reports a finished reception.
+// RadioLib's readData() does not check for a new packet itself, so the main
+// loop must only read the buffer after this flag has been raised.
+static volatile bool rxPacketReady = false;
 
 RealMeshRadio::RealMeshRadio() : 
     radio(new Module(RM_LORA_CS, RM_LORA_DIO1, RM_LORA_RST, RM_LORA_BUSY)),
@@ -148,6 +157,10 @@ bool RealMeshRadio::begin() {
         // Continue anyway - not critical
     }
     
+    // Raise a flag on DIO1 (RX done) so processIncoming() knows a packet is waiting
+    radio.setPacketReceivedAction(onReceiveDone);
+    rxPacketReady = false;
+    
     // Start receiving (Meshtastic calls startReceive() at the end)
     res = radio.startReceive();
     if (res == RADIOLIB_ERR_NONE) {
@@ -216,6 +229,10 @@ bool RealMeshRadio::sendPacket(const MessagePacket& packet) {
         handleTransmitError(state);
     }
     
+    // transmit() also raises DIO1 (TX done), which fires our RX interrupt handler.
+    // Clear the flag so we don't read a stale buffer as a received packet.
+    rxPacketReady = false;
+    
     // Resume receiving
     radio.startReceive();
     receiving = true;
@@ -231,15 +248,24 @@ bool RealMeshRadio::sendPacket(const MessagePacket& packet) {
 void RealMeshRadio::processIncoming() {
     if (!initialized || !receiving) return;
     
-    // Check if data is available (simpler approach)
-    // Read the packet directly - RadioLib handles IRQ internally
-    std::vector<uint8_t> data(RM_MAX_PACKET_SIZE);
-    int state = radio.readData(data.data(), data.size());
+    // Only read when the radio has signalled a finished reception (DIO1).
+    // Calling readData() without this check reads whatever is in the buffer
+    // and clears IRQ flags, which can corrupt a reception in progress.
+    if (!rxPacketReady) return;
+    rxPacketReady = false;
     
-    if (state > 0) {
-        // Successful reception
-        data.resize(state); // Trim to actual size
-        
+    size_t length = radio.getPacketLength();
+    if (length == 0 || length > RM_MAX_PACKET_SIZE) {
+        Serial.printf("[RADIO] Ignoring packet with invalid length %d\n", (int)length);
+        receiveErrors++;
+        return;
+    }
+    
+    std::vector<uint8_t> data(length);
+    // RadioLib returns RADIOLIB_ERR_NONE (0) on success, not the byte count
+    int state = radio.readData(data.data(), length);
+    
+    if (state == RADIOLIB_ERR_NONE) {
         // Get signal quality
         float rssi = radio.getRSSI();
         float snr = radio.getSNR();
@@ -264,8 +290,8 @@ void RealMeshRadio::processIncoming() {
             Serial.printf("[RADIO] Failed to deserialize packet (%d bytes)\n", data.size());
             receiveErrors++;
         }
-    } else if (state != RADIOLIB_ERR_RX_TIMEOUT && state != RADIOLIB_ERR_NONE) {
-        // Handle reception errors (ignore timeouts and "no data" as they're normal)
+    } else {
+        // CRC mismatch and other errors (timeouts can't happen in continuous RX)
         handleReceiveError(state);
     }
 }
@@ -419,8 +445,7 @@ void RealMeshRadio::onTransmitDone() {
     }
 }
 
-void RealMeshRadio::onReceiveDone() {
-    if (instance) {
-        // Handle in main loop via processIncoming()
-    }
+IRAM_ATTR void RealMeshRadio::onReceiveDone() {
+    // Keep the ISR minimal: the packet is read in the main loop via processIncoming()
+    rxPacketReady = true;
 }
