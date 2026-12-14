@@ -2,6 +2,7 @@
 #include "RealMeshConfig.h"
 #include <esp_gap_ble_api.h>
 #include <esp_gatts_api.h>
+#include <esp_random.h>
 #include <vector>
 #include <algorithm>
 
@@ -11,7 +12,8 @@ RealMeshAPI::RealMeshAPI(RealMeshNode* node) :
     bleCharacteristic(nullptr),
     bleEnabled(false),
     tcpServer(nullptr), 
-    wifiEnabled(false) {
+    wifiEnabled(false),
+    inbox(esp_random()) {
 }
 
 // BLE Service and Characteristic UUIDs
@@ -56,6 +58,8 @@ bool RealMeshAPI::beginBLE(const String& deviceName) {
     
     // Initialize BLE
     BLEDevice::init(deviceName.c_str());
+    // Let the phone negotiate a large MTU; long answers are framed anyway
+    BLEDevice::setMTU(517);
     
     // Create BLE Server
     bleServer = BLEDevice::createServer();
@@ -191,8 +195,7 @@ void RealMeshAPI::processPendingCommands() {
     
     // Send response back via BLE
     if (cmd.characteristic && bleEnabled) {
-        cmd.characteristic->setValue(response.c_str());
-        cmd.characteristic->notify();
+        sendFramed(response);
         Serial.println("Response sent via BLE");
     }
 }
@@ -238,7 +241,7 @@ void RealMeshAPI::stopWiFi() {
 }
 
 String RealMeshAPI::processJsonCommand(const String& jsonStr) {
-    DynamicJsonDocument doc(1024);
+    JsonDocument doc;
     DeserializationError error = deserializeJson(doc, jsonStr);
     
     if (error) {
@@ -264,6 +267,8 @@ String RealMeshAPI::processJsonCommand(const String& jsonStr) {
         return controlDisplay(doc);
     } else if (command == "changeName") {
         return changeName(doc);
+    } else if (command == "inbox") {
+        return getInbox(doc);
     } else {
         return createResponse(false, "", "Unknown command: " + command);
     }
@@ -274,7 +279,7 @@ String RealMeshAPI::getStatus() {
         return createResponse(false, "", "Node not initialized");
     }
     
-    DynamicJsonDocument doc(512);
+    JsonDocument doc;
     doc["address"] = meshNode->getOwnAddress().getFullAddress();
     doc["state"] = (int)meshNode->getCurrentState();
     doc["uptime"] = millis() / 1000;
@@ -285,6 +290,8 @@ String RealMeshAPI::getStatus() {
     doc["maxPublicLength"] = meshNode->maxMessageLength("svet");
     doc["knownNodes"] = meshNode->getKnownNodesCount();
     doc["txQueue"] = meshNode->getTxQueueSize();
+    doc["boot"] = inbox.boot();
+    doc["inboxLast"] = inbox.lastSeq();
     
     String result;
     serializeJson(doc, result);
@@ -361,7 +368,7 @@ String RealMeshAPI::getNetworkStats() {
     
     auto stats = meshNode->getNetworkStats();
     
-    DynamicJsonDocument doc(512);
+    JsonDocument doc;
     doc["messagesSent"] = stats.messagesSent;
     doc["messagesReceived"] = stats.messagesReceived;
     doc["messagesForwarded"] = stats.messagesForwarded;
@@ -434,7 +441,7 @@ String RealMeshAPI::controlLED(const JsonDocument& doc) {
             return createResponse(false, "", "Invalid interval (100-10000ms)");
         }
     } else if (action == "status") {
-        DynamicJsonDocument statusDoc(256);
+        JsonDocument statusDoc;
         statusDoc["state"] = ledManager->getLEDState() ? "on" : "off";
         statusDoc["heartbeat"] = ledManager->isHeartbeatEnabled();
         statusDoc["interval"] = ledManager->getHeartbeatInterval();
@@ -499,7 +506,7 @@ String RealMeshAPI::controlDisplay(const JsonDocument& doc) {
         displayManager->showTemporaryMessage(title, message, msgType, duration);
         return createResponse(true, "{\"message\":\"shown\"}");
     } else if (action == "status") {
-        DynamicJsonDocument statusDoc(256);
+        JsonDocument statusDoc;
         statusDoc["currentScreen"] = displayManager->getCurrentScreen();
         statusDoc["batteryPercent"] = displayManager->getBatteryPercentage();
         statusDoc["unreadMessages"] = displayManager->getUnreadCount();
@@ -537,7 +544,7 @@ String RealMeshAPI::changeName(const JsonDocument& doc) {
             "New: " + newAddress + "\nReboot required", DISPLAY_MSG_INFO, 8000);
     }
     
-    DynamicJsonDocument responseDoc(256);
+    JsonDocument responseDoc;
     responseDoc["oldAddress"] = currentAddress;
     responseDoc["newAddress"] = newAddress;
     responseDoc["rebootRequired"] = true;
@@ -547,12 +554,76 @@ String RealMeshAPI::changeName(const JsonDocument& doc) {
     return createResponse(true, responseStr, "Name change scheduled. Reboot required to apply.");
 }
 
-void RealMeshAPI::sendNotification(const String& json) {
+void RealMeshAPI::sendFramed(const String& json) {
     if (!bleEnabled || !bleCharacteristic) {
         return;
     }
-    bleCharacteristic->setValue(json.c_str());
-    bleCharacteristic->notify();
+    // A notification carries at most MTU-3 bytes
+    uint16_t mtu = 23;
+    if (bleServer && bleServer->getConnectedCount() > 0) {
+        mtu = bleServer->getPeerMTU(bleServer->getConnId());
+        if (mtu < 23) mtu = 23;
+    }
+    std::vector<String> frames = realMeshFrames(json, mtu - 3);
+    for (size_t i = 0; i < frames.size(); i++) {
+        bleCharacteristic->setValue((uint8_t*)frames[i].c_str(), frames[i].length());
+        bleCharacteristic->notify();
+        if (frames.size() > 1) {
+            delay(8);   // let the stack send the frame before the next one
+        }
+    }
+}
+
+void RealMeshAPI::sendNotification(const String& json) {
+    sendFramed(json);
+}
+
+void RealMeshAPI::recordEvent(JsonDocument& doc) {
+    uint32_t seq = inbox.reserveSeq();
+    doc["seq"] = seq;
+    doc["boot"] = inbox.boot();
+    String json;
+    serializeJson(doc, json);
+    inbox.push(seq, json);
+    sendNotification(json);
+}
+
+String RealMeshAPI::getInbox(const JsonDocument& doc) {
+    // {"command":"inbox","since":N,"boot":B} answers with the first event
+    // after N. The app asks again with the new number while "remaining" > 0.
+    // A different boot id means the node restarted and the app's number
+    // belongs to the old mailbox, so it starts from the beginning.
+    uint32_t since = doc["since"] | 0;
+    uint32_t boot = doc["boot"] | 0;
+    bool restarted = boot != 0 && boot != inbox.boot();
+    if (restarted) {
+        since = 0;
+    }
+    
+    JsonDocument out;
+    out["boot"] = inbox.boot();
+    out["last"] = inbox.lastSeq();
+    out["restarted"] = restarted;
+    out["uptime"] = millis() / 1000;   // events carry "timestamp" in node uptime
+    uint32_t seq;
+    String json;
+    size_t remaining;
+    bool missed;
+    if (inbox.next(since, seq, json, remaining, missed)) {
+        JsonDocument item;
+        deserializeJson(item, json);
+        out["item"] = item;
+        out["remaining"] = remaining;
+    } else {
+        out["remaining"] = 0;
+    }
+    if (missed) {
+        out["missed"] = true;   // older events no longer fit in the mailbox
+    }
+    
+    String result;
+    serializeJson(out, result);
+    return createResponse(true, result);
 }
 
 void RealMeshAPI::notifyMessageReceived(const ReceivedMessage& message) {
@@ -566,11 +637,9 @@ void RealMeshAPI::notifyMessageReceived(const ReceivedMessage& message) {
     doc["hops"] = message.hops;
     doc["rssi"] = message.rssi;
     doc["snr"] = message.snr;
-    doc["timestamp"] = message.receivedAtMs / 1000;
+    doc["timestamp"] = message.receivedAtMs / 1000;   // node uptime, seconds
     
-    String notification;
-    serializeJson(doc, notification);
-    sendNotification(notification);
+    recordEvent(doc);
     Serial.printf("[API] Notified app: message from %s\n", message.from.c_str());
 }
 
@@ -580,8 +649,5 @@ void RealMeshAPI::notifyDelivery(uint32_t messageId, const String& to, bool deli
     doc["id"] = messageId;
     doc["to"] = to;
     doc["status"] = delivered ? "delivered" : "failed";
-    
-    String notification;
-    serializeJson(doc, notification);
-    sendNotification(notification);
+    recordEvent(doc);
 }

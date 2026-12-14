@@ -1,6 +1,7 @@
 // Host-side tests for RealMesh protocol logic (packet format, duplicate
 // detection, flood routing). Runs on a PC with no radio:  ./run.sh
 #include "Arduino.h"
+#include "RealMeshInbox.h"
 #include "RealMeshPacket.h"
 #include "RealMeshRouter.h"
 #include "RealMeshSeenCache.h"
@@ -494,6 +495,58 @@ static void testKnownNodesList() {
     CHECK(sim[a].router->isStationaryHub(sim[b].address));
 }
 
+static void testInbox() {
+    RealMeshInbox box(0xBEEF, 3);
+    CHECK(box.lastSeq() == 0);
+    uint32_t seq; String json; size_t remaining; bool missed;
+    CHECK(!box.next(0, seq, json, remaining, missed));
+    for (int i = 0; i < 2; i++) {
+        uint32_t s = box.reserveSeq();
+        box.push(s, String("{\"n\":") + String(i) + "}");
+    }
+    CHECK(box.lastSeq() == 2);
+    CHECK(box.next(0, seq, json, remaining, missed));
+    CHECK(seq == 1 && remaining == 1 && !missed && json == "{\"n\":0}");
+    CHECK(box.next(1, seq, json, remaining, missed));
+    CHECK(seq == 2 && remaining == 0);
+    CHECK(!box.next(2, seq, json, remaining, missed));
+    // Two more push the oldest out (capacity 3)
+    for (int i = 2; i < 4; i++) {
+        uint32_t s = box.reserveSeq();
+        box.push(s, String("{\"n\":") + String(i) + "}");
+    }
+    CHECK(box.size() == 3 && box.oldestSeq() == 2);
+    CHECK(box.next(0, seq, json, remaining, missed));
+    CHECK(seq == 2 && remaining == 2 && !missed);   // app that never asked: nothing "missed"
+    CHECK(box.next(1, seq, json, remaining, missed));
+    CHECK(seq == 2 && !missed);
+    RealMeshInbox small(1, 2);
+    for (int i = 0; i < 5; i++) small.push(small.reserveSeq(), "{}");
+    CHECK(small.next(1, seq, json, remaining, missed));
+    CHECK(seq == 4 && missed);                     // 2 and 3 were lost
+}
+
+static void testFrames() {
+    std::vector<String> one = realMeshFrames("{\"a\":1}", 20);
+    CHECK(one.size() == 1 && one[0] == "{\"a\":1}");
+    std::string longJson = "{\"message\":\"";
+    for (int i = 0; i < 300; i++) longJson += (char)('a' + i % 26);
+    longJson += "\"}";
+    std::vector<String> frames = realMeshFrames(String(longJson), 100);
+    CHECK(frames.size() > 1);
+    std::string joined;
+    bool fits = true;
+    for (size_t i = 0; i < frames.size(); i++) {
+        std::string f = frames[i].c_str();
+        if (f.size() > 100) fits = false;
+        std::string expectHead = "~" + std::to_string(i + 1) + "/" + std::to_string(frames.size()) + "|";
+        CHECK(f.compare(0, expectHead.size(), expectHead) == 0);
+        joined += f.substr(expectHead.size());
+    }
+    CHECK(fits);
+    CHECK(joined == longJson);
+}
+
 int main() {
     testRoundTrip();
     testRejectsOversizedPayloadLength();
@@ -517,6 +570,8 @@ int main() {
     testDutyCycleHoldsQueue();
     testRefusesBadMessages();
     testKnownNodesList();
+    testInbox();
+    testFrames();
 
     printf("%d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;

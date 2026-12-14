@@ -11,6 +11,7 @@
 #include <mutex>
 #include "RealMeshNode.h"
 #include "RealMeshDisplay.h"
+#include "RealMeshInbox.h"
 
 // Forward declaration for friend class
 class RealMeshBLECharacteristicCallbacks;
@@ -50,6 +51,7 @@ public:
     String controlLED(const JsonDocument& doc);
     String controlDisplay(const JsonDocument& doc);
     String changeName(const JsonDocument& doc);
+    String getInbox(const JsonDocument& doc);
     
 private:
     RealMeshNode* meshNode;
@@ -74,9 +76,17 @@ private:
     // task, so the queue must be locked on both sides.
     std::mutex pendingCommandsMutex;
     
+    // Events kept for an app that was away (see RealMeshInbox.h)
+    RealMeshInbox inbox;
+    
     // Helper methods
     String createResponse(bool success, const String& data = "", const String& error = "");
     void sendNotification(const String& json);
+    // Numbers the event, keeps it in the mailbox and pushes it to the app
+    void recordEvent(JsonDocument& doc);
+    // Sends one JSON document, split into frames when it is longer than
+    // one notification can carry
+    void sendFramed(const String& json);
     String currentRequestId;   // echoed back as "rid" so the app can match answers
     void handleTcpClient();
     void handleBLEClient();
