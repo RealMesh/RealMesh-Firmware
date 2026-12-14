@@ -1376,8 +1376,8 @@ String RealMeshNode::runAdminCommand(const String& from, const String& command) 
         out["rx"] = air.received;
         out["rxErr"] = air.receiveErrors;
         out["busy"] = air.channelBusy;
-        out["tx"] = air.transmitted;
-        out["txErr"] = air.transmitErrors;
+        out["sent"] = air.transmitted;
+        out["sendErr"] = air.transmitErrors;
         out["airS"] = stats.airtimeUsedMs / 1000;   // our airtime in the last hour
         out["duty"] = stats.networkLoad;
         out["fwd"] = stats.messagesForwarded;
