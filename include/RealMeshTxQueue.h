@@ -26,6 +26,7 @@ struct TxEntry {
     bool isRelay;              // we are passing someone else's packet on
     bool cancelOnDuplicate;    // drop it if someone else relays first
     uint8_t hopResends = 0;    // >0: sent again because the next hop stayed silent
+    uint8_t duplicatesHeard = 0; // flood relay: copies heard from others while we wait
 };
 
 class RealMeshTxQueue {
@@ -98,10 +99,12 @@ public:
         return false;
     }
 
-    // A neighbour already relayed this packet: drop our own pending relay
-    bool cancelRelay(uint32_t key) {
+    // Neighbours already relayed this packet: once we have heard it from
+    // enough of them, drop our own pending relay
+    bool cancelRelay(uint32_t key, uint8_t afterCopies = 1) {
         for (size_t i = 0; i < entries.size(); i++) {
             if (entries[i].key == key && entries[i].cancelOnDuplicate) {
+                if (++entries[i].duplicatesHeard < afterCopies) return false;
                 entries.erase(entries.begin() + i);
                 cancelled++;
                 return true;

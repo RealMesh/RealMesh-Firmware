@@ -105,13 +105,14 @@
 // moment, so relays wait in slots one packet airtime long (plus a guard).
 // Two relays in different slots never overlap, even when they can't hear
 // each other. Nodes that heard the sender weakly (likely farther away) get
-// earlier slots; if we hear a neighbour relay the same packet while we
-// wait, we skip ours.
+// earlier slots; if we hear two neighbours relay the same packet while we
+// wait (or one backbone node), we skip ours.
 #define RM_RELAY_DELAY_MIN_MS      200
 #define RM_RELAY_SNR_SLOTS         2        // weak..strong signal moves us this many slots later
-#define RM_RELAY_RANDOM_SLOTS      4        // then a random slot out of this many
+#define RM_RELAY_RANDOM_SLOTS      6        // then a random slot out of this many
 #define RM_RELAY_SLOT_GUARD_MS     300      // added to the airtime of each slot
 #define RM_RELAY_SLOT_JITTER_MS    200      // random start inside a slot (< guard)
+#define RM_RELAY_CANCEL_COPIES     2        // skip our flood relay once this many neighbours relayed it (a backbone counts for all)
 #define RM_RELAY_JITTER_MS         500      // direct relays and ACKs: just a little jitter
 // Hop by hop: after sending a packet along a route, listen for the next node
 // passing it on (or, at the last hop, for its ACK); send it again if that
@@ -144,6 +145,21 @@
 #define RM_BACKBONE_NEAR_MS        7200000  // 2 hours
 #define RM_CLIENT_PUBLIC_DELAY_SLOTS 2      // public messages: clients wait this many slots longer than backbones
 #define RM_SEGMENT_TIMEOUT_MS      180000   // receiver forgets an unfinished message after this
+
+// Public history (backbone nodes keep the last public and channel messages;
+// a client node that comes back into range of one asks what it missed)
+#define RM_HISTORY_SIZE            20
+#define RM_HISTORY_MAX_AGE_MS      (6UL * 3600UL * 1000UL)
+#define RM_HISTORY_REPLAY_MAX      6        // per request
+#define RM_HISTORY_KNOWN_IDS       4        // newest public message IDs the asker already has
+#define RM_HISTORY_ASK_GAP_MS      (30UL * 60UL * 1000UL)  // no backbone heard this long: ask when one is
+#define RM_HISTORY_ASK_DELAY_MS    3000     // ...a few seconds after hearing it
+#define RM_HISTORY_ANSWER_GAP_MS   120000   // a backbone answers each node at most this often
+#define RM_HISTORY_MANUAL_GAP_MS   30000    // asking by hand: at most this often
+#define RM_HISTORY_BOOT_ASK_MS     45000    // after start, no backbone heard yet: ask any that is near
+#define RM_HISTORY_BOOT_JITTER_MS  60000    // ...plus up to this (nodes that start together don't all ask at once)
+#define RM_HISTORY_ANSWER_SLOTS    3        // a question to any backbone: answer in a random slot;
+                                            // the others hear that answer and stay quiet
 
 // Queue Configuration
 #define RM_QUEUE_EMERGENCY_SIZE    20
@@ -188,6 +204,6 @@
 
 // Version Information
 #define RM_PROTOCOL_VERSION        3        // 3: 18-byte header, CRC over whole packet, long messages in parts
-#define RM_FIRMWARE_VERSION        "0.5.0"
+#define RM_FIRMWARE_VERSION        "0.6.0"
 
 #endif // REALMESH_CONFIG_H

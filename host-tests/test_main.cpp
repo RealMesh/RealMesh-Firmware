@@ -269,6 +269,7 @@ struct SimNode {
     std::vector<int> inboxChannel;   // channel slot of each inbox entry (0 = none)
     std::vector<bool> inboxEncrypted;
     std::vector<uint32_t> inboxIds;
+    std::vector<int> inboxAgeMin;    // -1 = live, else replayed this many minutes late
     std::vector<std::pair<String, RealMeshRouter::KeyEvent>> keyEvents;
     bool online = true;
 };
@@ -354,6 +355,8 @@ struct Sim {
                 raw->inboxChannel.push_back(p.channelSlot);
                 raw->inboxEncrypted.push_back((p.header.routingFlags & ROUTE_ENCRYPTED) != 0);
                 raw->inboxIds.push_back(p.header.messageId);
+                raw->inboxAgeMin.push_back((p.header.routingFlags & ROUTE_HISTORY)
+                    ? (int)(p.header.pathHistory[0] | (p.header.pathHistory[1] << 8)) : -1);
             },
             nullptr);
         n->router->setDeliveryCallback([raw](uint32_t id, const NodeAddress&, DeliveryState s) {
@@ -477,20 +480,37 @@ static void testBroadcastAcrossChain() {
 }
 
 static void testRedundantRelayCancelled() {
-    // A reaches C through B or D; B and D hear each other. Only one of
-    // them needs to relay; the other hears it and skips its own.
+    // A reaches C through B, D or E, which all hear each other. Two of them
+    // relay; the third has heard both by its turn and skips its own.
+    Sim sim;
+    int a = sim.add("ana", "beograd", 1), b = sim.add("bora", "beograd", 2);
+    int c = sim.add("ceca", "beograd", 3), d = sim.add("deki", "beograd", 4);
+    int e = sim.add("eva", "beograd", 5);
+    for (int r : {b, d, e}) { sim.link(a, r); sim.link(r, c); }
+    sim.link(b, d); sim.link(b, e); sim.link(d, e);
+
+    sim[a].router->sendPublicMessage("jednom je dosta");
+    sim.run(20000);
+
+    CHECK(sim[c].inbox.size() == 1);
+    CHECK(sim.countTx(b, MSG_DATA) + sim.countTx(d, MSG_DATA) + sim.countTx(e, MSG_DATA) == 2);
+    uint32_t cancelled = 0;
+    for (int r : {b, d, e}) cancelled += sim[r].router->getNetworkStats().relaysCancelled;
+    CHECK(cancelled == 1);
+}
+
+static void testOneRelayIsNotEnoughOnItsOwn() {
+    // A diamond: A reaches C through B or D, and B and D hear each other.
+    // Hearing one neighbour's copy is not enough to skip ours (that one
+    // copy may not reach everyone we reach), so both relay.
     Sim sim;
     int a = sim.add("ana", "beograd", 1), b = sim.add("bora", "beograd", 2);
     int c = sim.add("ceca", "beograd", 3), d = sim.add("deki", "beograd", 4);
     sim.link(a, b); sim.link(a, d); sim.link(b, d); sim.link(b, c); sim.link(d, c);
-
-    sim[a].router->sendPublicMessage("jednom je dosta");
-    sim.run(10000);
-
+    sim[a].router->sendPublicMessage("dve kopije");
+    sim.run(20000);
     CHECK(sim[c].inbox.size() == 1);
-    CHECK(sim.countTx(b, MSG_DATA) + sim.countTx(d, MSG_DATA) == 1);
-    NetworkStats sb = sim[b].router->getNetworkStats(), sd = sim[d].router->getNetworkStats();
-    CHECK(sb.relaysCancelled + sd.relaysCancelled == 1);
+    CHECK(sim.countTx(b, MSG_DATA) == 1 && sim.countTx(d, MSG_DATA) == 1);
 }
 
 static void testDirectMessageDeliveredAndRouteLearned() {
@@ -1180,6 +1200,150 @@ static void testBackboneAnswersForNode() {
     CHECK(sim[a].router->getBackboneNeighbours().size() == 1);
 }
 
+// ---------------------------------------------------------------------------
+// Public channel history on backbone nodes
+// ---------------------------------------------------------------------------
+
+static size_t countText(SimNode& n, const String& text) {
+    size_t k = 0;
+    for (auto& m : n.inbox) if (m.text == text) k++;
+    return k;
+}
+
+static void testHistoryReplayForReturningClient() {
+    // C is away for 35 minutes and misses three public messages. When it
+    // hears the backbone node K again, it asks, and K sends it the three it
+    // missed (marked as late), and nothing it already had. B, who heard
+    // everything live, gets nothing twice.
+    Sim sim;
+    int a = sim.add("ana", "beograd", 1), k = sim.add("kula", "beograd", 2);
+    int b = sim.add("bora", "beograd", 3), c = sim.add("ceca", "beograd", 4);
+    sim.link(a, k); sim.link(k, b); sim.link(k, c); sim.link(b, c);
+    sim[k].router->setOwnStatus(NODE_STATIONARY);
+    sim.run(5000);
+    CHECK(sim[c].router->backboneNearby());
+    sim.run(120000);                      // the start-up asks are over
+
+    uint32_t asked = sim[c].router->getNetworkStats().historyRequests;
+    sim[c].online = false;
+    for (int i = 0; i < 3; i++) {
+        sim[a].router->sendPublicMessage(String("dok te nije bilo ") + String(i));
+        sim.run(5 * 60 * 1000);
+    }
+    sim.run(25 * 60 * 1000);
+    CHECK(sim[c].inbox.empty());
+    sim[c].online = true;
+    sim[a].router->sendPublicMessage("evo me opet");
+    sim.run(60000);
+
+    CHECK(countText(sim[c], "evo me opet") == 1);
+    for (int i = 0; i < 3; i++) CHECK(countText(sim[c], String("dok te nije bilo ") + String(i)) == 1);
+    CHECK(sim[c].inbox.size() == 4);
+    // The replayed ones say how late they are, in the order they were sent
+    int late = 0, lastAge = 1 << 30;
+    for (size_t i = 0; i < sim[c].inbox.size(); i++) {
+        int age = sim[c].inboxAgeMin[i];
+        if (age < 0) continue;
+        late++;
+        CHECK(age >= 25 && age <= 40);
+        CHECK(age <= lastAge);
+        lastAge = age;
+    }
+    CHECK(late == 3);
+    CHECK(sim[c].router->getNetworkStats().historyRequests == asked + 1);
+    CHECK(sim[c].router->getNetworkStats().historyReceived == 3);
+    CHECK(sim[k].router->getNetworkStats().historyReplayed == 3);
+    // B heard it all live: four messages, once each, nothing replayed to it
+    CHECK(sim[b].inbox.size() == 4);
+    CHECK(sim[b].router->getNetworkStats().historyReceived == 0);
+    for (int age : sim[b].inboxAgeMin) CHECK(age == -1);
+}
+
+static void testHistoryByHandOnlyWhatWasMissed() {
+    // C misses the first two of four messages, then asks by hand: it gets
+    // just those two. Asking again right away is refused (no spam).
+    Sim sim;
+    int a = sim.add("ana", "beograd", 1), k = sim.add("kula", "beograd", 2);
+    int c = sim.add("ceca", "beograd", 3);
+    sim.link(a, k); sim.link(k, c);
+    sim[k].router->setOwnStatus(NODE_STATIONARY);
+    sim.run(120000);
+    sim[c].online = false;
+    sim[a].router->sendPublicMessage("prva");
+    sim.run(20000);
+    sim[a].router->sendPublicMessage("druga");
+    sim.run(20000);
+    sim[c].online = true;
+    sim[a].router->sendPublicMessage("treca");
+    sim.run(20000);
+    sim[a].router->sendPublicMessage("cetvrta");
+    sim.run(20000);
+    CHECK(sim[c].inbox.size() == 2);
+
+    CHECK(sim[c].router->requestHistory(true));
+    CHECK(!sim[c].router->requestHistory(true));   // too soon: no spam
+    sim.run(30000);
+    CHECK(sim[c].inbox.size() == 4);
+    CHECK(countText(sim[c], "prva") == 1 && countText(sim[c], "druga") == 1);
+    CHECK(sim[k].router->getNetworkStats().historyReplayed == 2);
+    // A backbone node never asks
+    CHECK(!sim[k].router->requestHistory(true));
+}
+
+static void testHistoryOldMessagesNotReplayed() {
+    // Messages older than the history limit stay away
+    Sim sim;
+    int a = sim.add("ana", "beograd", 1), k = sim.add("kula", "beograd", 2);
+    int c = sim.add("ceca", "beograd", 3);
+    sim.link(a, k); sim.link(k, c);
+    sim[k].router->setOwnStatus(NODE_STATIONARY);
+    sim.run(120000);
+    sim[c].online = false;
+    sim[a].router->sendPublicMessage("staro");
+    sim.run(RM_HISTORY_MAX_AGE_MS + 60000);
+    sim[a].router->sendPublicMessage("novo");
+    sim.run(20000);
+    sim[c].online = true;
+    sim[a].router->sendPublicMessage("sad");
+    sim.run(60000);
+    CHECK(countText(sim[c], "staro") == 0);
+    CHECK(countText(sim[c], "novo") == 1);
+    CHECK(countText(sim[c], "sad") == 1);
+}
+
+static void testHistoryBroadcastAskAnsweredOnce() {
+    // A node that has just started and knows no backbone node asks any in
+    // range. Two backbone nodes hear it; one answers, the other hears that
+    // and keeps quiet.
+    for (int seed = 0; seed < 4; seed++) {
+        Sim sim;
+        sim.rngState = 3 + seed * 6007;
+        int a = sim.add("ana", "beograd", 1), k1 = sim.add("kula", "beograd", 2);
+        int k2 = sim.add("toranj", "beograd", 3), n = sim.add("nova", "beograd", 4);
+        sim.link(a, k1); sim.link(a, k2); sim.link(k1, k2);
+        sim[k1].router->setOwnStatus(NODE_STATIONARY);
+        sim[k2].router->setOwnStatus(NODE_STATIONARY);
+        sim.run(3000);
+        sim[a].router->sendPublicMessage("jutro");
+        sim.run(10000);
+        sim[a].router->sendPublicMessage("podne");
+        sim.run(10000);
+        // N comes into range now, before its first question
+        sim.link(n, k1); sim.link(n, k2);
+        sim.run(150000);
+        CHECK(sim[n].inbox.size() == 2);
+        CHECK(sim[n].router->getNetworkStats().historyRequests == 1);
+        uint32_t replayed = sim[k1].router->getNetworkStats().historyReplayed +
+                            sim[k2].router->getNetworkStats().historyReplayed;
+        size_t replayTx = 0;
+        for (int kk : {k1, k2})
+            for (auto& p : sim[kk].transmitted)
+                if (p.header.routingFlags & ROUTE_HISTORY) replayTx++;
+        CHECK(replayed >= 2);
+        CHECK(replayTx <= 3);    // at most one extra, before the second heard the first
+    }
+}
+
 static void testClientLeavesFloodsToBackbone() {
     // A reaches C through K (backbone) or D (client). D leaves the first
     // try to K. When K is switched off, the retries still go through D.
@@ -1504,6 +1668,7 @@ int main() {
     testTxQueueLimitsAndCancel();
     testBroadcastAcrossChain();
     testRedundantRelayCancelled();
+    testOneRelayIsNotEnoughOnItsOwn();
     testDirectMessageDeliveredAndRouteLearned();
     testRelayedStatusReportedOnce();
     testRegions();
@@ -1532,6 +1697,10 @@ int main() {
     testRouteFoundOnDemand();
     testBackboneAnswersForNode();
     testClientLeavesFloodsToBackbone();
+    testHistoryReplayForReturningClient();
+    testHistoryByHandOnlyWhatWasMissed();
+    testHistoryOldMessagesNotReplayed();
+    testHistoryBroadcastAskAnsweredOnce();
     testRemoteAdmin();
     testStoreAndForward();
     testMqttTopics();

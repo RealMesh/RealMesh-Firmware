@@ -316,6 +316,8 @@ Incoming message:
 }
 ```
 `channel` is `svet` for public messages. Emergency messages add `"emergency": true`.
+A public message that was missed and replayed by a backbone node adds
+`"history": true` and `"ageMin"` (roughly how many minutes ago it was sent).
 
 Delivery of a personal message you sent:
 ```json
@@ -393,6 +395,31 @@ page (`offset`). `announce` sends now (at most every 5 minutes).
 
 All of this keeps protocol 3, but channel and admin messages look like
 garbage to 0.4.0 nodes, so update every node to 0.5.0.
+
+## New in 0.6.0
+
+**Public channel history.** A backbone node keeps the last 20 public
+messages (up to 6 hours). A client asks for what it missed when it starts,
+when it hears a backbone node for the first time, and when it hears one
+again after 30 minutes or more; the `history` command (CLI and BLE) asks by
+hand. The request lists the newest public message IDs the client already
+has, so only the missed ones come back (at most 6 per request), addressed to
+that client alone. When two backbone nodes hear the same "anyone?" request,
+the one whose random slot comes first answers and the other drops its copy.
+
+**Hop by hop.** After passing a direct message along a route, a node
+listens for the next node passing it on (or for the ACK at the last hop) and
+sends it again, at most twice, if nothing comes. On a chain with 30% packet
+loss, 4 of 6 messages now arrive instead of 1 of 6.
+
+**Flood relays in slots.** Relays of public messages and route requests
+wait in time slots one packet long: weak links go first (they reach
+farthest), then a random slot. A node skips its own relay once it has heard
+two neighbours relay the packet, or one backbone node. In the 4x4 grid test
+a public message reaches 89 of 90 nodes over six runs; among ten nodes that
+all hear each other it takes at most two relays.
+
+`stats` adds `hopResends` and `unsentTries`.
 
 ## Installing from the browser
 

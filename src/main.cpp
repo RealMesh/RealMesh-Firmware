@@ -217,7 +217,7 @@ void setup() {
     if (mobileAPI) {
       mobileAPI->notifyMessageReceived(message);
     }
-    {
+    if (!message.fromHistory) {   // a replayed old message was published when it was new
       String to = !message.channel.isEmpty() ? "#" + message.channel
                 : message.isPublic ? String("svet") : meshNode->getOwnAddress().getFullAddress();
       RealMeshMqtt::instance().publishMessage(message.from, message.text, to, message.hops,
@@ -228,7 +228,7 @@ void setup() {
       // Public messages show as "svet: sender" so they can't be mistaken for personal ones
       String displayFrom = message.isPublic ? "svet: " + message.from : message.from;
       displayManager->addMessage(displayFrom, message.text, true);
-      displayManager->showTemporaryMessage(message.isEmergency ? "EMERGENCY" : "New Message",
+      if (!message.fromHistory) displayManager->showTemporaryMessage(message.isEmergency ? "EMERGENCY" : "New Message",
         "From: " + displayFrom, message.isEmergency ? DISPLAY_MSG_ERROR : DISPLAY_MSG_INFO, 5000);
     }
     
@@ -592,6 +592,10 @@ void processCommand(const String& command) {
       if (list.count() == 0) Serial.println("Nobody may administer this node remotely. Allow: admin add <name@subdomain>");
       for (size_t i = 0; i < list.count(); i++) Serial.println("  " + list.at(i));
     }
+  } else if (cmd == "history") {
+    // Missed public messages arrive as ordinary messages, marked as old
+    Serial.println(meshNode->requestHistory() ? "Asked a backbone node nearby for missed public messages"
+                                              : "No backbone node nearby (or asked less than 30 s ago)");
   } else if (cmd == "mqtt") {
     controlMqtt(args);
   } else if (cmd == "map") {
@@ -676,6 +680,7 @@ void showHelp() {
   Serial.println("  mqtt              - MQTT bridge for Home Assistant (state and settings)");
   Serial.println("  mqtt wifi <ssid> [password] / mqtt server <host> [port] [user] [password]");
   Serial.println("  mqtt prefix <p> / mqtt on / mqtt off");
+  Serial.println("  history           - Ask a backbone node for public messages missed");
   Serial.println("  map               - Battery and positions heard from nodes nearby");
   Serial.println("  map share on|off  - Put this node's position in its announces");
   Serial.println("  map announce      - Send battery and position now (at most every 5 min)");

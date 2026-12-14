@@ -140,6 +140,10 @@ public:
     size_t getHeldCount() const { return held.size(); }
 
     // Backbone nodes (fixed, powered) carry traffic for client nodes.
+    // Ask a backbone neighbour for public messages we missed (done by
+    // itself when one is heard again after a while). False: none near.
+    bool requestHistory(bool byHand = false);
+    size_t getHistoryCount() const { return history.size(); }
     bool isBackbone() const { return ownStatus == NODE_STATIONARY; }
     bool backboneNearby() const;              // heard a backbone neighbour recently
     std::vector<NodeAddress> getBackboneNeighbours() const;
@@ -341,6 +345,27 @@ private:
         bool isRelay;
     };
     std::vector<HopWatch> hopWatches;
+    // Public history (RM_HISTORY_SIZE)
+    struct HistoryItem {
+        MessagePacket packet;
+        uint32_t heardAt;
+    };
+    std::vector<HistoryItem> history;            // backbone: oldest first
+    std::vector<uint32_t> recentPublicIds;       // newest last
+    std::map<uint8_t, uint32_t> historyAnswered; // backbone: asker short ID -> millis()
+    bool heardAnyBackbone = false;
+    uint32_t lastBackboneMs = 0;
+    uint32_t historyAskAt = 0;                   // 0 = no question planned
+    uint32_t lastHistoryAskMs = 0;
+    bool askedHistory = false;
+    uint32_t startedAt = 0;
+    uint32_t bootAskDelay = RM_HISTORY_BOOT_ASK_MS;
+    void replayHistory(const NodeAddress& to, const uint8_t* knownIds, size_t knownCount, size_t wanted,
+                       uint32_t notBefore);
+    void cancelHistoryReplays(uint8_t asker);
+    void rememberPublic(const MessagePacket& packet, uint32_t now);
+    void handleHistoryRequest(const MessagePacket& packet);
+    void handleHistoryItem(const MessagePacket& packet, int16_t rssi, float snr);
     void watchHop(const TxEntry& entry, uint32_t now);
     void noteHopProgress(const MessagePacket& packet);
     void processHopWatches(uint32_t now);

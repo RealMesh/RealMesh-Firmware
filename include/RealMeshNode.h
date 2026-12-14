@@ -26,6 +26,8 @@ struct ReceivedMessage {
     int16_t rssi;
     float snr;
     uint32_t receivedAtMs; // millis()
+    bool fromHistory = false;  // missed earlier, replayed by a backbone node
+    uint16_t ageMinutes = 0;   // ...this long ago it was sent (roughly)
 };
 
 class RealMeshNode {
@@ -139,6 +141,8 @@ public:
     // Announce now (after the owner shares a position). False if one went
     // out in the last RM_ANNOUNCE_MIN_GAP_MS.
     bool announceNow();
+    // Ask a backbone node nearby for public messages we missed
+    bool requestHistory();
     NetworkStats getNetworkStats();
     size_t getTxQueueSize() const { return router ? router->getTxQueueSize() : 0; }
     

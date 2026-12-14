@@ -67,6 +67,9 @@ static void testHopResendsOnlyWhenNeeded() {
     int a = sim.add("ana", "beograd", 1), b = sim.add("bora", "beograd", 2);
     int c = sim.add("ceca", "zemun", 3), d = sim.add("deki", "zemun", 4);
     sim.link(a, b); sim.link(b, c); sim.link(c, d);
+    // Let the start-up history asks go by first: in a chain they can hit a
+    // hidden terminal like any other packet, and this test is about data
+    sim.run(RM_HISTORY_BOOT_ASK_MS + RM_HISTORY_BOOT_JITTER_MS + 15000);
     std::vector<uint32_t> ids;
     for (int i = 0; i < 5; i++) {
         ids.push_back(sim[a].router->sendDirectMessage(sim[d].address, String("cisto ") + String(i)));
@@ -86,49 +89,60 @@ static void testHopResendsOnlyWhenNeeded() {
 
 static void testGridBroadcastOnRealAir() {
     // 4 x 4 grid, each node hears its neighbours left, right, up and down.
-    // One broadcast must reach everyone, with far fewer relays than a naive
-    // flood, despite collisions.
-    Sim sim;
-    sim.airtimeModel = true;
-    int id[4][4];
-    char name[8];
-    for (int r = 0; r < 4; r++) {
-        for (int c = 0; c < 4; c++) {
-            snprintf(name, sizeof(name), "n%d%d", r, c);
-            id[r][c] = sim.add(name, "mreza", (uint8_t)(10 + r * 4 + c));
+    // One broadcast must reach (nearly) everyone, with fewer relays than a
+    // naive flood, despite hidden-terminal collisions. Several seeds.
+    size_t totalReached = 0, totalTx = 0, worst = 15;
+    const int SEEDS = 6;
+    for (int seed = 0; seed < SEEDS; seed++) {
+        Sim sim;
+        sim.airtimeModel = true;
+        sim.rngState = 7 + seed * 7919;
+        int id[4][4];
+        char name[8];
+        for (int r = 0; r < 4; r++) {
+            for (int c = 0; c < 4; c++) {
+                snprintf(name, sizeof(name), "n%d%d", r, c);
+                id[r][c] = sim.add(name, "mreza", (uint8_t)(10 + r * 4 + c));
+            }
         }
-    }
-    for (int r = 0; r < 4; r++) {
-        for (int c = 0; c < 4; c++) {
-            if (c + 1 < 4) sim.link(id[r][c], id[r][c + 1]);
-            if (r + 1 < 4) sim.link(id[r][c], id[r + 1][c]);
+        for (int r = 0; r < 4; r++) {
+            for (int c = 0; c < 4; c++) {
+                if (c + 1 < 4) sim.link(id[r][c], id[r][c + 1]);
+                if (r + 1 < 4) sim.link(id[r][c], id[r + 1][c]);
+            }
         }
-    }
-    CHECK(sim[id[0][0]].router->sendPublicMessage("svima u mrezi") != 0);
-    sim.run(120000);
-    size_t reached = 0;
-    for (int r = 0; r < 4; r++) {
-        for (int c = 0; c < 4; c++) {
-            SimNode& n = sim[id[r][c]];
-            if (r == 0 && c == 0) { CHECK(n.inbox.empty()); continue; }
-            CHECK(n.inbox.size() <= 1);
-            if (n.inbox.size() == 1) reached++;
-        }
-    }
-    if (getenv("RM_DEBUG_GRID")) {
+        sim.run((uint32_t)(seed * 3700));   // a different moment each time
+        CHECK(sim[id[0][0]].router->sendPublicMessage("svima u mrezi") != 0);
+        sim.run(120000);
+        size_t reached = 0;
         for (int r = 0; r < 4; r++) {
             for (int c = 0; c < 4; c++) {
                 SimNode& n = sim[id[r][c]];
-                printf("   [%d%d] got=%zu tx=%zu cancel=%u", r, c, n.inbox.size(), sim.countTx(id[r][c], MSG_DATA),
-                       (unsigned)n.router->getNetworkStats().relaysCancelled);
+                if (r == 0 && c == 0) { CHECK(n.inbox.empty()); continue; }
+                CHECK(n.inbox.size() <= 1);
+                if (n.inbox.size() == 1) reached++;
             }
-            printf("\n");
         }
+        if (getenv("RM_DEBUG_GRID")) {
+            for (int r = 0; r < 4; r++) {
+                for (int c = 0; c < 4; c++) {
+                    SimNode& n = sim[id[r][c]];
+                    printf("   [%d%d] got=%zu tx=%zu cancel=%u", r, c, n.inbox.size(), sim.countTx(id[r][c], MSG_DATA),
+                           (unsigned)n.router->getNetworkStats().relaysCancelled);
+                }
+                printf("\n");
+            }
+        }
+        size_t tx = sim.totalTx(MSG_DATA);
+        CHECK(tx <= 16);                     // every node at most once
+        totalReached += reached;
+        totalTx += tx;
+        worst = std::min(worst, reached);
     }
-    printf("  grid: %zu of 15 reached, %zu data packets sent, %zu collisions\n",
-           reached, sim.totalTx(MSG_DATA), sim.collisions);
-    CHECK(reached >= 14);                    // hop limit may stop the far corner
-    CHECK(sim.totalTx(MSG_DATA) <= 16);      // every node at most once
+    printf("  grid: %zu of %d reached over %d runs (worst %zu), %.1f data packets per broadcast\n",
+           totalReached, 15 * SEEDS, SEEDS, worst, (double)totalTx / SEEDS);
+    CHECK(totalReached * 100 >= 15 * SEEDS * 95);   // 95% on average
+    CHECK(worst >= 12);
 }
 
 static void testDutyCycleHoldsUnderFlood() {
@@ -285,11 +299,42 @@ static void testPacketFuzz() {
     CHECK(accepted > 1000);
 }
 
+static void testDenseFloodSuppressed() {
+    // 10 nodes that all hear each other (a hill top, a city block). One
+    // broadcast reaches all of them with a few relays, not ten.
+    size_t worstTx = 0;
+    for (int seed = 0; seed < 4; seed++) {
+        Sim sim;
+        sim.airtimeModel = true;
+        sim.rngState = 11 + seed * 104729;
+        int id[10];
+        char name[8];
+        for (int i = 0; i < 10; i++) {
+            snprintf(name, sizeof(name), "g%d", i);
+            id[i] = sim.add(name, "brdo", (uint8_t)(40 + i));
+        }
+        for (int i = 0; i < 10; i++)
+            for (int j = i + 1; j < 10; j++) sim.link(id[i], id[j]);
+        sim.run((uint32_t)(seed * 5100));
+        CHECK(sim[id[0]].router->sendPublicMessage("svi na brdu") != 0);
+        sim.run(60000);
+        size_t tx = 0;
+        for (int i = 1; i < 10; i++) {
+            CHECK(sim[id[i]].inbox.size() == 1);
+            tx += sim.countTx(id[i], MSG_DATA);
+        }
+        if (tx > worstTx) worstTx = tx;
+    }
+    printf("  dense mesh: at most %zu relays per broadcast among 9 listeners\n", worstTx);
+    CHECK(worstTx <= 4);
+}
+
 static void runStressTests() {
     if (getenv("RM_ONLY_HOPCLEAN")) { testHopResendsOnlyWhenNeeded(); return; }
     testLossyChainRetries();
     testHopResendsOnlyWhenNeeded();
     testGridBroadcastOnRealAir();
+    testDenseFloodSuppressed();
     testDutyCycleHoldsUnderFlood();
     testRandomMeshInvariants();
     testPacketFuzz();

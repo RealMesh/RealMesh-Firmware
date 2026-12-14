@@ -24,7 +24,8 @@ enum MessageType : uint8_t {
     MSG_TRACE = 0x09,          // traceroute request: each relay adds itself and its link quality
     MSG_TRACE_REPLY = 0x0A,    // traceroute answer: the path there, then the path back
     MSG_KEY_REQUEST = 0x0B,    // "here is my public key, send me yours" (RealMeshKeys.h)
-    MSG_KEY_REPLY = 0x0C       // the answer: the other node's public key
+    MSG_KEY_REPLY = 0x0C,      // the answer: the other node's public key
+    MSG_HISTORY_REQUEST = 0x0D // "what did svet say while I was away?", to a backbone neighbour
 };
 
 // Message Priority
@@ -43,7 +44,9 @@ enum RoutingFlags : uint8_t {
     ROUTE_INTERMEDIARY_ASSIST = 0x08,
     ROUTE_ENCRYPTED = 0x10,
     ROUTE_SEGMENT = 0x20,         // payload starts with a segment header (RealMeshSegments.h)
-    ROUTE_CHANNEL = 0x40          // broadcast sealed with a private channel's key (RealMeshChannels.h)
+    ROUTE_CHANNEL = 0x40,         // broadcast sealed with a private channel's key (RealMeshChannels.h)
+    ROUTE_HISTORY = 0x80          // an old public message replayed by a backbone node to one node
+                                  // (nextHop); its path history carries the age in minutes
 };
 
 // Node Status
@@ -174,6 +177,9 @@ struct NetworkStats {
     uint32_t relaysLeftToBackbone; // client: first attempts left to a nearby backbone node
     uint32_t unsentTries;        // own messages that left the queue without going on air
     uint32_t hopResends;         // packets sent again because the next hop stayed silent
+    uint32_t historyRequests;    // we asked a backbone node for missed public messages
+    uint32_t historyReplayed;    // backbone: old public messages sent to nodes that missed them
+    uint32_t historyReceived;    // missed public messages we got that way
     uint32_t routeRequests;      // routes we asked for
     uint32_t routeAnswers;       // route requests we answered (for ourselves or for others)
     uint32_t messagesDelivered;  // our direct messages confirmed by ACK

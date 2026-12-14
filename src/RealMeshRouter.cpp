@@ -43,6 +43,8 @@ bool RealMeshRouter::begin() {
     }
 
     lastRoutingTableCleanup = millis();
+    startedAt = millis();
+    bootAskDelay = RM_HISTORY_BOOT_ASK_MS + randomBelow(RM_HISTORY_BOOT_JITTER_MS);
     return true;
 }
 
@@ -51,6 +53,13 @@ void RealMeshRouter::loop() {
 
     processDeliveries(now);
     processHopWatches(now);
+    if (historyAskAt != 0 && (int32_t)(now - historyAskAt) >= 0) {
+        historyAskAt = 0;
+        requestHistory();
+    } else if (!askedHistory && !isBackbone() && historyAskAt == 0 && now - startedAt >= bootAskDelay) {
+        // Just started and no backbone node heard yet: ask whichever is near
+        requestHistory();
+    }
     processRepeats(now);
     processTraces(now);
     processKeyWaits(now);
@@ -74,6 +83,12 @@ bool RealMeshRouter::processIncomingPacket(const MessagePacket& packet, int16_t 
         return false;
     }
 
+    // An old public message a backbone node replays for us (or for a neighbour)
+    if (packet.header.routingFlags & ROUTE_HISTORY) {
+        handleHistoryItem(packet, rssi, snr);
+        return false;
+    }
+
     // Did the next hop pass on what we sent it?
     noteHopProgress(packet);
 
@@ -89,7 +104,13 @@ bool RealMeshRouter::processIncomingPacket(const MessagePacket& packet, int16_t 
     uint32_t key = packetKey(packet);
     if (seenPackets.checkAndRemember(packet.source.uuid.bytes, RM_UUID_LENGTH, key, millis())) {
         stats.messagesDropped++;
-        if (txQueue.cancelRelay(key)) {
+        // One copy from a backbone node is enough: that is what backbones
+        // are for. Otherwise wait for a second neighbour's copy, since one
+        // relay alone often leaves a gap behind us.
+        uint8_t relayer = packet.header.hopCount == 0 ? shortId(packet.source) : packet.header.pathHistory[0];
+        auto bb = backboneHeard.find(relayer);
+        bool fromBackbone = bb != backboneHeard.end() && millis() - bb->second < RM_BACKBONE_NEAR_MS;
+        if (txQueue.cancelRelay(key, fromBackbone ? 1 : RM_RELAY_CANCEL_COPIES)) {
             stats.relaysCancelled++;
         }
         // The previous hop sent our message again: it didn't hear our ACK.
@@ -128,6 +149,7 @@ bool RealMeshRouter::processIncomingPacket(const MessagePacket& packet, int16_t 
                     handleEncryptedData(packet, rssi, snr);
                     return false;
                 }
+                if (isBroadcast(packet)) rememberPublic(packet, millis());
                 if ((packet.header.routingFlags & ROUTE_CHANNEL) && isBroadcast(packet)) {
                     // Read it if it is one of our channels; relay it either way
                     handleChannelData(packet, rssi, snr);
@@ -162,6 +184,9 @@ bool RealMeshRouter::processIncomingPacket(const MessagePacket& packet, int16_t 
                 return false;
             case MSG_ROUTE_REPLY:
                 return false;   // learned above
+            case MSG_HISTORY_REQUEST:
+                handleHistoryRequest(packet);
+                return false;
             default:
                 // Control, route and name-conflict messages: phase 2 (ROADMAP.md)
                 Serial.printf("[ROUTER] Ignoring message type %d from %s\n",
@@ -1003,6 +1028,7 @@ size_t RealMeshRouter::maxMessageLength(const NodeAddress& destination, bool enc
 }
 
 uint32_t RealMeshRouter::originate(MessagePacket& packet, bool trackDelivery) {
+    if (packet.header.messageType == MSG_DATA && isBroadcast(packet)) rememberPublic(packet, millis());
     bool usedRoute = prepareRouting(packet);
 
     // Remember our own packet so relayed echoes are ignored
@@ -1208,6 +1234,164 @@ void RealMeshRouter::processDeliveries(uint32_t now) {
 }
 
 // ----------------------------------------------------------------------------
+// Public history: backbone nodes replay what a node missed
+// ----------------------------------------------------------------------------
+
+void RealMeshRouter::rememberPublic(const MessagePacket& packet, uint32_t now) {
+    if (packet.header.messageType != MSG_DATA || (packet.header.routingFlags & ROUTE_HISTORY)) return;
+    recentPublicIds.push_back(packet.header.messageId);
+    if (recentPublicIds.size() > RM_HISTORY_KNOWN_IDS) recentPublicIds.erase(recentPublicIds.begin());
+    if (!isBackbone()) return;
+    if (history.size() >= RM_HISTORY_SIZE) history.erase(history.begin());
+    history.push_back({packet, now});
+}
+
+bool RealMeshRouter::requestHistory(bool byHand) {
+    uint32_t now = millis();
+    if (isBackbone()) return false;
+    if (byHand && askedHistory && now - lastHistoryAskMs < RM_HISTORY_MANUAL_GAP_MS) return false;
+    // The backbone neighbour heard most recently
+    const Neighbour* best = nullptr;
+    uint32_t bestAt = 0;
+    for (const auto& kv : backboneHeard) {
+        if (now - kv.second >= RM_BACKBONE_NEAR_MS) continue;
+        auto it = neighbours.find(kv.first);
+        if (it == neighbours.end()) continue;
+        if (!best || (int32_t)(kv.second - bestAt) > 0) { best = &it->second; bestAt = kv.second; }
+    }
+    // None known (just started): ask any backbone node in range. Only the
+    // automatic first question does that; asking by hand needs one known.
+    if (!best && (byHand || askedHistory)) return false;
+    NodeAddress to = best ? best->address : NodeAddress{};
+
+    // Payload: [most wanted][count][count x message ID we already have]
+    MessagePacket packet = RealMeshPacket::createDataPacket(ownAddress, to, "", PRIORITY_PUBLIC);
+    packet.header.messageType = MSG_HISTORY_REQUEST;
+    packet.header.maxHops = 1;   // neighbours only
+    uint8_t* p = packet.payload;
+    size_t count = recentPublicIds.size();
+    p[0] = RM_HISTORY_REPLAY_MAX;
+    p[1] = (uint8_t)count;
+    for (size_t i = 0; i < count; i++) memcpy(p + 2 + 4 * i, &recentPublicIds[count - 1 - i], 4);   // newest first
+    packet.header.payloadLength = (uint8_t)(2 + 4 * count);
+    originate(packet, false);
+    askedHistory = true;
+    lastHistoryAskMs = now;
+    stats.historyRequests++;
+    Serial.printf("[ROUTER] Asking %s for missed public messages\n",
+                  best ? best->address.getFullAddress().c_str() : "any backbone node");
+    return true;
+}
+
+void RealMeshRouter::handleHistoryRequest(const MessagePacket& packet) {
+    if (!isBackbone() || packet.header.hopCount != 0 || packet.header.payloadLength < 2) return;
+    const uint8_t* p = packet.payload;
+    size_t wanted = std::min<size_t>(p[0], RM_HISTORY_REPLAY_MAX);
+    size_t count = std::min<size_t>(p[1], (packet.header.payloadLength - 2) / 4);
+    uint32_t now = millis();
+    uint32_t notBefore = now + RM_RELAY_JITTER_MS + randomBelow(RM_RELAY_JITTER_MS);
+    if (isBroadcast(packet)) {
+        // Asked of any backbone node: answer in a random slot; another
+        // backbone node that answers first makes us drop ours
+        MessagePacket sample = packet;
+        sample.header.payloadLength = 120;   // a typical replayed message
+        notBefore += randomBelow(RM_HISTORY_ANSWER_SLOTS) * relaySlotMs(sample);
+    }
+    replayHistory(packet.source, p + 2, count, wanted, notBefore);
+}
+
+void RealMeshRouter::replayHistory(const NodeAddress& to, const uint8_t* knownIds, size_t knownCount,
+                                   size_t wanted, uint32_t notBefore) {
+    uint32_t now = millis();
+    uint8_t asker = shortId(to);
+    if (asker == 0 || history.empty()) return;
+    auto answered = historyAnswered.find(asker);
+    if (answered != historyAnswered.end() && now - answered->second < RM_HISTORY_ANSWER_GAP_MS) return;
+
+    // Which ones did it miss? Those it doesn't list as heard. When its list
+    // is full, it heard everything up to the oldest one listed (as far as
+    // we can tell), so only what came after that counts.
+    auto isKnown = [&](uint32_t id) {
+        for (size_t i = 0; i < knownCount; i++) {
+            uint32_t k;
+            memcpy(&k, knownIds + 4 * i, 4);
+            if (k == id) return true;
+        }
+        return false;
+    };
+    size_t from = 0;
+    if (knownCount >= RM_HISTORY_KNOWN_IDS) {
+        for (size_t h = 0; h < history.size(); h++) {
+            if (isKnown(history[h].packet.header.messageId)) { from = h + 1; break; }
+        }
+    }
+    std::vector<size_t> missed;
+    for (size_t h = from; h < history.size(); h++) {
+        const HistoryItem& item = history[h];
+        if (isKnown(item.packet.header.messageId)) continue;
+        if (now - item.heardAt > RM_HISTORY_MAX_AGE_MS) continue;
+        if (item.packet.source.getFullAddress() == to.getFullAddress()) continue;   // its own
+        missed.push_back(h);
+    }
+    if (missed.size() > wanted) missed.erase(missed.begin(), missed.end() - wanted);   // the newest ones
+    if (missed.empty()) return;
+    historyAnswered[asker] = now;
+    if (historyAnswered.size() > 32) historyAnswered.erase(historyAnswered.begin());
+
+    size_t sent = 0;
+    for (size_t h : missed) {
+        const HistoryItem& item = history[h];
+        MessagePacket replay = item.packet;
+        replay.header.routingFlags = (replay.header.routingFlags & (ROUTE_SEGMENT | ROUTE_CHANNEL)) |
+                                     ROUTE_DIRECT | ROUTE_HISTORY;
+        replay.header.nextHop = asker;
+        replay.header.maxHops = replay.header.hopCount + 1;   // nobody relays it
+        uint32_t minutes = std::min<uint32_t>((now - item.heardAt) / 60000, 0xFFFF);
+        replay.header.pathHistory[0] = (uint8_t)(minutes & 0xFF);
+        replay.header.pathHistory[1] = (uint8_t)(minutes >> 8);
+        replay.header.pathHistory[2] = 0;
+        enqueue(replay, notBefore, true, false);
+        sent++;
+    }
+    stats.historyReplayed += sent;
+    Serial.printf("[ROUTER] %u missed public messages for %s\n", (unsigned)sent, to.getFullAddress().c_str());
+}
+
+void RealMeshRouter::cancelHistoryReplays(uint8_t asker) {
+    for (size_t i = 0; i < txQueue.size();) {
+        const MessagePacket& p = txQueue.at((int)i).packet;
+        if ((p.header.routingFlags & ROUTE_HISTORY) && p.header.nextHop == asker) {
+            txQueue.removeAt((int)i);
+        } else {
+            i++;
+        }
+    }
+}
+
+void RealMeshRouter::handleHistoryItem(const MessagePacket& packet, int16_t rssi, float snr) {
+    // For one node only; nobody else reads, learns from or relays it. A
+    // backbone node that was about to answer the same node leaves it.
+    if (packet.header.nextHop != shortId(ownAddress)) {
+        if (isBackbone()) {
+            cancelHistoryReplays(packet.header.nextHop);
+            historyAnswered[packet.header.nextHop] = millis();
+        }
+        return;
+    }
+    if (packet.header.messageType != MSG_DATA) return;
+    if (!isBroadcast(packet) || isOwnPacket(packet)) return;
+    // Already heard it the normal way (or from another backbone node)
+    if (seenPackets.checkAndRemember(packet.source.uuid.bytes, RM_UUID_LENGTH, packetKey(packet), millis())) return;
+    stats.historyReceived++;
+    rememberPublic(packet, millis());
+    if (packet.header.routingFlags & ROUTE_CHANNEL) {
+        handleChannelData(packet, rssi, snr);
+    } else {
+        handleDataMessage(packet, rssi, snr);
+    }
+}
+
+// ----------------------------------------------------------------------------
 // Hop by hop: a lost hop is sent again at once
 // ----------------------------------------------------------------------------
 
@@ -1296,6 +1480,15 @@ void RealMeshRouter::removeQueuedCopies(uint32_t messageId) {
 void RealMeshRouter::noteBackbone(uint8_t id, uint32_t now) {
     if (id == 0 || id == shortId(ownAddress)) return;
     backboneHeard[id] = now;
+    // Back in range of a backbone node after a while (or for the first
+    // time): ask it what svet said meanwhile
+    if (!isBackbone() && (!heardAnyBackbone || now - lastBackboneMs >= RM_HISTORY_ASK_GAP_MS) &&
+        historyAskAt == 0) {
+        historyAskAt = now + RM_HISTORY_ASK_DELAY_MS + randomBelow(RM_HISTORY_ASK_DELAY_MS);
+        if (historyAskAt == 0) historyAskAt = 1;
+    }
+    heardAnyBackbone = true;
+    lastBackboneMs = now;
 }
 
 bool RealMeshRouter::backboneNearby() const {

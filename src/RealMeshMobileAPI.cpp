@@ -383,6 +383,13 @@ String RealMeshAPI::processJsonCommand(const String& jsonStr) {
         if (!meshNode) return createResponse(false, "", "Node not initialized");
         if (!meshNode->announceNow()) return createResponse(false, "", "Sent a few minutes ago; try again later");
         return createResponse(true, "{\"announced\":true}");
+    } else if (command == "history") {
+        // Ask a backbone node nearby for the public messages we missed
+        if (!meshNode) return createResponse(false, "", "Node not initialized");
+        if (!meshNode->requestHistory()) {
+            return createResponse(false, "", "No backbone node nearby, or asked less than 30 s ago");
+        }
+        return createResponse(true, "{\"asked\":true}");
     } else if (command == "map") {
         return getMap(doc["offset"] | 0);
     } else if (command == "mqtt" || command == "setMqtt") {
@@ -793,6 +800,10 @@ void RealMeshAPI::notifyMessageReceived(const ReceivedMessage& message) {
     doc["channel"] = !message.channel.isEmpty() ? "#" + message.channel : message.isPublic ? "svet" : "direct";
     if (message.isEmergency) doc["emergency"] = true;
     if (message.isEncrypted) doc["encrypted"] = true;
+    if (message.fromHistory) {
+        doc["history"] = true;              // missed earlier, replayed by a backbone node
+        doc["ageMin"] = message.ageMinutes;
+    }
     doc["hops"] = message.hops;
     doc["rssi"] = message.rssi;
     doc["snr"] = message.snr;

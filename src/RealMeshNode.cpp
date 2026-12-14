@@ -878,6 +878,12 @@ void RealMeshNode::onRouterMessageForUs(const MessagePacket& packet, int16_t rss
     message.rssi = rssi;
     message.snr = snr;
     message.receivedAtMs = millis();
+    if (packet.header.routingFlags & ROUTE_HISTORY) {
+        // A replay: its path history holds the age in minutes, not a path
+        message.fromHistory = true;
+        message.ageMinutes = (uint16_t)(packet.header.pathHistory[0] | (packet.header.pathHistory[1] << 8));
+        message.hops = 0;
+    }
     if (RealMeshAdmin::isAdminText(message.text)) {
         handleAdminText(message);   // never shown as chat
         return;
@@ -1378,6 +1384,11 @@ NodeTelemetry RealMeshNode::ownTelemetry() {
         t.setPosition(settings.latitude(), settings.longitude());
     }
     return t;
+}
+
+bool RealMeshNode::requestHistory() {
+    if (!router || currentState != STATE_OPERATIONAL) return false;
+    return router->requestHistory(true);
 }
 
 bool RealMeshNode::announceNow() {
