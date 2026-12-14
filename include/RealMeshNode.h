@@ -6,6 +6,7 @@
 #include "RealMeshRouter.h"
 #include "RealMeshPacket.h"
 #include "RealMeshSegments.h"
+#include "RealMeshAdmin.h"
 #include <Preferences.h>
 
 // ============================================================================
