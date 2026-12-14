@@ -87,6 +87,7 @@ public:
     String securityCommand(const JsonDocument& doc);
     String channelsCommand(const String& command, const JsonDocument& doc);
     String adminCommand(const String& command, const JsonDocument& doc);
+    String mqttCommand(const String& command, const JsonDocument& doc);
     // {"command":"rangeTest","target":"a@b","count":20,"interval":30} or {"stop":true}
     String rangeTestCommand(const JsonDocument& doc);
     // Same, for the serial console; returns a line to print

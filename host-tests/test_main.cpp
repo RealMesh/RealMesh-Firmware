@@ -10,6 +10,7 @@
 #include "RealMeshKeys.h"
 #include "RealMeshChannels.h"
 #include "RealMeshAdmin.h"
+#include "RealMeshMqttTopics.h"
 #include "RealMeshRouter.h"
 #include "RealMeshRegion.h"
 #include "RealMeshSeenCache.h"
@@ -1309,6 +1310,23 @@ static void testRemoteAdmin() {
     CHECK(!airContains(sim[b], "set tx"));
 }
 
+static void testMqttTopics() {
+    using namespace RealMeshMqttTopics;
+    CHECK(nodeKey("Ana@Beograd") == "ana_beograd");
+    CHECK(nodeKey("kuca-1@novi.sad") == "kuca-1_novi_sad");
+    CHECK(topic("realmesh", "ana@beograd", "send") == "realmesh/ana_beograd/send");
+    CHECK(isValidPrefix("realmesh"));
+    CHECK(isValidPrefix("home-mesh_2"));
+    CHECK(!isValidPrefix(""));
+    CHECK(!isValidPrefix("a/b"));
+    CHECK(!isValidPrefix("mesh#"));
+    CHECK(!isValidPrefix("me sh"));
+    CHECK(!isValidPrefix("+"));
+    CHECK(!isValidPrefix("123456789012345678901234567890123"));
+    CHECK(jsonEscape("a\"b\\c\nd") == "a\\\"b\\\\c\\nd");
+    CHECK(jsonEscape(String("x\ty")) == "x y");
+}
+
 int main() {
     testRoundTrip();
     testRejectsOversizedPayloadLength();
@@ -1354,6 +1372,7 @@ int main() {
     testClientLeavesFloodsToBackbone();
     testRemoteAdmin();
     testStoreAndForward();
+    testMqttTopics();
 
     printf("%d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;

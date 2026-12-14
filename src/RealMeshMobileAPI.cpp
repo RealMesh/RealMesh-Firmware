@@ -1,4 +1,5 @@
 #include "RealMeshMobileAPI.h"
+#include "RealMeshMqtt.h"
 #include "RealMeshConfig.h"
 #include "RealMeshSettings.h"
 #include "RealMeshBattery.h"
@@ -377,6 +378,8 @@ String RealMeshAPI::processJsonCommand(const String& jsonStr) {
         return channelsCommand(command, doc);
     } else if (command == "admins" || command == "addAdmin" || command == "removeAdmin" || command == "admin") {
         return adminCommand(command, doc);
+    } else if (command == "mqtt" || command == "setMqtt") {
+        return mqttCommand(command, doc);
     } else if (command == "otaAbort") {
         RealMeshOta::instance().abort("Cancelled from the app");
         return otaStatus();
@@ -1345,6 +1348,48 @@ String RealMeshAPI::adminCommand(const String& command, const JsonDocument& doc)
     const RealMeshAdminList& admins = meshNode->adminList();
     for (size_t i = 0; i < admins.count(); i++) list.add(admins.at(i));
     out["max"] = RealMeshAdminList::MAX_ADMINS;
+    String result;
+    serializeJson(out, result);
+    return createResponse(true, result);
+}
+
+String RealMeshAPI::mqttCommand(const String& command, const JsonDocument& doc) {
+    // {"command":"mqtt"}: settings (passwords only as "set") and state
+    // {"command":"setMqtt","enabled":true,"ssid":"...","wifiPass":"...",
+    //   "host":"192.168.1.10","port":1883,"user":"...","pass":"...","prefix":"realmesh"}
+    //   A password left out stays as it was.
+    RealMeshMqtt& bridge = RealMeshMqtt::instance();
+    if (command == "setMqtt") {
+        MqttConfig cfg = bridge.config();
+        if (doc["enabled"].is<bool>()) cfg.enabled = doc["enabled"].as<bool>();
+        if (doc["ssid"].is<const char*>()) cfg.ssid = doc["ssid"].as<const char*>();
+        if (doc["wifiPass"].is<const char*>()) cfg.wifiPass = doc["wifiPass"].as<const char*>();
+        if (doc["host"].is<const char*>()) cfg.host = doc["host"].as<const char*>();
+        if (doc["port"].is<int>()) cfg.port = (uint16_t)doc["port"].as<int>();
+        if (doc["user"].is<const char*>()) cfg.user = doc["user"].as<const char*>();
+        if (doc["pass"].is<const char*>()) cfg.pass = doc["pass"].as<const char*>();
+        if (doc["prefix"].is<const char*>()) cfg.prefix = doc["prefix"].as<const char*>();
+        cfg.ssid.trim();
+        cfg.host.trim();
+        cfg.prefix.trim();
+        if (!bridge.save(cfg)) {
+            return createResponse(false, "", "Needs a Wi-Fi name and a server to turn on; the prefix can't hold # + / or spaces");
+        }
+    }
+    const MqttConfig& cfg = bridge.config();
+    JsonDocument out;
+    out["enabled"] = cfg.enabled;
+    out["ssid"] = cfg.ssid;
+    out["wifiPassSet"] = !cfg.wifiPass.isEmpty();
+    out["host"] = cfg.host;
+    out["port"] = cfg.port;
+    out["user"] = cfg.user;
+    out["passSet"] = !cfg.pass.isEmpty();
+    out["prefix"] = cfg.prefix;
+    out["state"] = bridge.stateName();
+    if (meshNode) {
+        out["topic"] = RealMeshMqttTopics::base(cfg.prefix, meshNode->getOwnAddress().getFullAddress());
+    }
     String result;
     serializeJson(out, result);
     return createResponse(true, result);

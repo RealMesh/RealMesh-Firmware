@@ -9,6 +9,9 @@
 #include "RealMeshMobileAPI.h"
 #include "RealMeshSettings.h"
 #include "RealMeshBattery.h"
+#include "RealMeshMqtt.h"
+#include "RealMeshConfig.h"
+#include <ArduinoJson.h>
 #include <esp_random.h>
 #include <esp_gap_ble_api.h>
 
@@ -49,6 +52,7 @@ void broadcastMessage(const String& message);
 void scanNetwork();
 void controlPin(const String& args);
 void rebootDevice();
+void controlMqtt(const String& args);
 void showPrompt();
 String formatUptime(uint32_t seconds);
 
@@ -213,6 +217,12 @@ void setup() {
     if (mobileAPI) {
       mobileAPI->notifyMessageReceived(message);
     }
+    {
+      String to = !message.channel.isEmpty() ? "#" + message.channel
+                : message.isPublic ? String("svet") : meshNode->getOwnAddress().getFullAddress();
+      RealMeshMqtt::instance().publishMessage(message.from, message.text, to, message.hops,
+                                              message.rssi, message.snr, message.isEmergency);
+    }
     
     if (displayManager) {
       // Public messages show as "svet: sender" so they can't be mistaken for personal ones
@@ -246,6 +256,32 @@ void setup() {
     if (displayManager && event == "changed") {
       displayManager->showTemporaryMessage("Kljuc promenjen!", peer, DISPLAY_MSG_WARNING, 8000);
     }
+  });
+
+  // MQTT bridge (Home Assistant): messages from MQTT go out on the mesh
+  RealMeshMqtt::instance().load();
+  RealMeshMqtt::instance().setSendHandler([](const String& to, const String& text) -> String {
+    if (!meshNode) return "node not running";
+    return meshNode->sendMessage(to, text) ? String("") : meshNode->getLastSendError();
+  });
+  RealMeshMqtt::instance().setTelemetrySource([]() -> String {
+    if (!meshNode) return String("");
+    JsonDocument doc;
+    RealMeshBattery& battery = RealMeshBattery::instance();
+    if (battery.present()) {
+      doc["bat"] = battery.percent();
+      doc["mv"] = battery.millivolts();
+    }
+    NetworkStats stats = meshNode->getNetworkStats();
+    doc["nodes"] = meshNode->getKnownNodesCount();
+    doc["duty"] = stats.networkLoad;
+    doc["held"] = stats.heldMessages;
+    doc["role"] = meshNode->roleName();
+    doc["up"] = millis() / 1000;
+    doc["v"] = RM_FIRMWARE_VERSION;
+    String json;
+    serializeJson(doc, json);
+    return json;
   });
 
   // Answers to admin commands this node sent
@@ -368,6 +404,13 @@ void loop() {
   }
 
   updatePowerMode();
+
+  // MQTT bridge, once the node has its name
+  if (meshNode && meshNode->getCurrentState() == RealMeshNode::STATE_OPERATIONAL) {
+    RealMeshMqtt::instance().loop(meshNode->getOwnAddress().getFullAddress());
+  } else {
+    RealMeshMqtt::instance().loop("");
+  }
   
   // Display refreshes automatically when content changes
   // No need for periodic polling - saves power and reduces e-ink wear
@@ -547,6 +590,8 @@ void processCommand(const String& command) {
       if (list.count() == 0) Serial.println("Nobody may administer this node remotely. Allow: admin add <name@subdomain>");
       for (size_t i = 0; i < list.count(); i++) Serial.println("  " + list.at(i));
     }
+  } else if (cmd == "mqtt") {
+    controlMqtt(args);
   } else if (cmd == "key") {
     Serial.printf("Encryption key %s, %u keys of other nodes, direct messages %s\n",
                   meshNode->keyFingerprint().c_str(), (unsigned)meshNode->knownKeyCount(),
@@ -605,6 +650,9 @@ void showHelp() {
   Serial.println("  channel           - List private channels with their keys");
   Serial.println("  channel add <name> [key] - Join a channel (new random key without one)");
   Serial.println("  channel remove <name>    - Leave a channel");
+  Serial.println("  mqtt              - MQTT bridge for Home Assistant (state and settings)");
+  Serial.println("  mqtt wifi <ssid> [password] / mqtt server <host> [port] [user] [password]");
+  Serial.println("  mqtt prefix <p> / mqtt on / mqtt off");
   Serial.println("  admin             - Who may send admin commands to this node");
   Serial.println("  admin add|remove <addr>  - Allow or stop an admin");
   Serial.println("  admin send <addr> <cmd>  - status, get, set <tx|role|power|region> <value>, reboot");
@@ -1144,4 +1192,47 @@ void controlPin(const String& args) {
   }
   Serial.printf("Pairing PIN: %06u (%d phone(s) paired)\n", (unsigned)settings.blePin(),
                 mobileAPI ? mobileAPI->pairedPhoneCount() : 0);
+}
+
+void controlMqtt(const String& args) {
+  RealMeshMqtt& bridge = RealMeshMqtt::instance();
+  MqttConfig cfg = bridge.config();
+  String rest = args;
+  rest.trim();
+  int space = rest.indexOf(' ');
+  String action = space < 0 ? rest : rest.substring(0, space);
+  rest = space < 0 ? String("") : rest.substring(space + 1);
+  rest.trim();
+  // Splits the rest into words (passwords with spaces can be set from the app)
+  auto word = [&rest](int n) -> String {
+    String r = rest;
+    for (int i = 0; i < n; i++) {
+      int sp = r.indexOf(' ');
+      if (sp < 0) return String("");
+      r = r.substring(sp + 1);
+      r.trim();
+    }
+    int sp = r.indexOf(' ');
+    return sp < 0 ? r : r.substring(0, sp);
+  };
+  bool change = true;
+  if (action == "on") cfg.enabled = true;
+  else if (action == "off") cfg.enabled = false;
+  else if (action == "wifi") { cfg.ssid = word(0); cfg.wifiPass = word(1); }
+  else if (action == "server") {
+    cfg.host = word(0);
+    if (!word(1).isEmpty()) cfg.port = (uint16_t)word(1).toInt();
+    cfg.user = word(2);
+    cfg.pass = word(3);
+  } else if (action == "prefix") cfg.prefix = word(0);
+  else change = false;
+  if (change && !bridge.save(cfg)) {
+    Serial.println("Not saved: turning it on needs Wi-Fi (mqtt wifi) and a server (mqtt server); the prefix can't hold # + / or spaces");
+    return;
+  }
+  const MqttConfig& now = bridge.config();
+  Serial.printf("MQTT %s, state: %s\n", now.enabled ? "on" : "off", bridge.stateName());
+  Serial.printf("  Wi-Fi %s, server %s:%u%s, topics %s/...\n", now.ssid.isEmpty() ? "(not set)" : now.ssid.c_str(),
+                now.host.isEmpty() ? "(not set)" : now.host.c_str(), now.port,
+                now.user.isEmpty() ? "" : (" as " + now.user).c_str(), now.prefix.c_str());
 }
