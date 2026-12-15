@@ -16,7 +16,7 @@ ALL = set(hw_test.ORDER)
 
 
 def run_fake(names=ALL, **faults):
-    firmware = faults.pop("firmware", "0.15.0")
+    firmware = faults.pop("firmware", "0.16.0")
     mesh = FakeMesh(firmware=firmware, **faults)
     pa, pb = mesh.port("ana", "test"), mesh.port("mika", "test")
     log = os.path.join(tempfile.mkdtemp(), "console.log")
@@ -139,6 +139,39 @@ class Faults(unittest.TestCase):
 
     def test_waypoint_lost_on_restart(self):
         self.assertIn("waypoint was not kept", self.check_fails("restart", wp_not_kept=True))
+
+    def test_packet_log_misses_received_message(self):
+        self.assertIn("B's log lacks the received message", self.check_fails("packetlog", log_missing_rx=True))
+
+    def test_packet_log_keeps_entries_while_off(self):
+        self.assertIn("kept entries while off", self.check_fails("packetlog", log_off_ignored=True))
+
+    def test_packet_log_clear_ignored(self):
+        self.assertIn("nothing lost", self.check_fails("packetlog", log_not_cleared=True))
+
+    def test_packet_log_skips_on_older_firmware(self):
+        results = run_fake({"packetlog"}, firmware="0.15.0")
+        self.assertEqual(results["packetlog"]["state"], "SKIP")
+
+    def test_packet_log_pages_through_a_full_ring(self):
+        mesh = FakeMesh()
+        pa, pb = mesh.port("ana", "test"), mesh.port("mika", "test")
+        a = hw_test.Node("A", pa, speed=0.02)
+        try:
+            a.start(patience=1)
+            node = mesh.order[0]
+            for i in range(30):
+                node.log_packet("T", "DATA", 500 + i, node.address, "svet")
+            entries, lost = hw_test.log_since(a, 0)
+            self.assertEqual([e["seq"] for e in entries], list(range(1, 31)))
+            self.assertEqual(lost, 0)
+            for i in range(40):
+                node.log_packet("T", "DATA", 600 + i, node.address, "svet")
+            entries, lost = hw_test.log_since(a, 5)
+            self.assertEqual(lost, 70 - 48 - 5)
+            self.assertEqual(len(entries), 48)
+        finally:
+            a.close()
 
     def test_no_mesh_time(self):
         results = run_fake({"restart", "mesh_time"}, no_mesh_time=True)

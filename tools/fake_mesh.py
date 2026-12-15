@@ -2,7 +2,7 @@
 
 Used by tools/test_hw_test.py (and `hw_test.py --fake`) to check the hardware
 test script itself without hardware. The answers copy the shapes that
-src/RealMeshMobileAPI.cpp and src/main.cpp print (firmware 0.15.0); the radio
+src/RealMeshMobileAPI.cpp and src/main.cpp print (firmware 0.16.0); the radio
 is perfect and instant. Faults can be switched on to check that the script
 notices them.
 """
@@ -73,6 +73,7 @@ class FakeNode:
         self.nb_asked = {}    # asker -> time
         self.nb_answered = 0
         self.nb_refused = 0
+        self.plog = dict(on=True, ring=[], last=0, rx=0, tx=0, drop=0)
 
     # -- output --------------------------------------------------------------
 
@@ -197,6 +198,8 @@ class FakeNode:
                                           directMin=64, capMin=64, capMax=254, capped=0))
         if command in ("waypoints", "sendWaypoint", "deleteWaypoint"):
             return self.waypoint_command(command, d)
+        if command == "packetLog":
+            return self.packet_log_command(d)
         if command in ("neighbourInfo", "askNeighbours"):
             return self.neighbour_command(command, d)
         if command in ("quickMessages", "setQuickMessages", "sendQuick"):
@@ -414,6 +417,14 @@ class FakeNode:
         mid = self.new_id()
         public, channel = to in ("svet", "@"), to.startswith("#")
         self.answer(True, dict(id=mid, to=to, channel="svet" if public else to if channel else "direct", status="queued"))
+        self.log_packet("T", "DATA", mid, self.address, to)
+        if public or channel:
+            other.log_packet("R", "DATA", mid, self.address, to)
+        else:
+            if not self.mesh.log_missing_rx:
+                other.log_packet("R", "DATA", mid, self.address, to)
+            other.log_packet("T", "ACK", other.new_id(), other.address, self.address)
+            self.log_packet("R", "ACK", other.next_id, other.address, self.address)
         if public:
             other.receive(self.address, text, "svet")
         elif channel:
@@ -425,6 +436,48 @@ class FakeNode:
             status = "failed" if self.mesh.drop_delivery else "delivered"
             self.event(dict(type="delivery", id=mid, to=to, status="relayed"))
             self.event(dict(type="delivery", id=mid, to=to, status=status))
+
+    def log_packet(self, direction, kind, mid, frm, to, reason=None):
+        p = self.plog
+        if direction == "R":
+            p["rx"] += 1
+        elif direction == "T":
+            p["tx"] += 1
+        else:
+            p["drop"] += 1
+        if not p["on"] and not self.mesh.log_off_ignored:
+            return
+        p["last"] += 1
+        e = dict(seq=p["last"], ageMs=0, dir=direction, type=kind, typeCode=dict(DATA=1, ACK=4).get(kind, 0), id=mid,
+                 part=0, hops=1 if direction == "R" else 0, maxHops=7, len=40, prio=128, to=to)
+        e["from"] = frm
+        if direction == "R":
+            e.update(rssi=-80, snr=7.5)
+        if reason:
+            e["reason"] = reason
+        p["ring"] = (p["ring"] + [e])[-48:]
+
+    def packet_log_command(self, d):
+        p = self.plog
+        if isinstance(d.get("on"), bool):
+            p["on"] = d["on"]
+        if d.get("clear") and not self.mesh.log_not_cleared:
+            p["ring"] = []
+        limit = max(1, min(20, int(d.get("limit", 10))))
+        ring = p["ring"]
+        oldest = ring[0]["seq"] if ring else p["last"] + 1
+        out = dict(lastSeq=p["last"], oldestSeq=oldest, on=p["on"], capacity=48, received=p["rx"], sent=p["tx"],
+                   dropped=p["drop"], drops={"duplicate": 0, "own echo": 0, "invalid": 0, "blocked": 0,
+                                             "filtered": 0, "queue full": 0, "send failed": 0})
+        if "since" in d:
+            since = max(0, int(d["since"]))
+            entries = [e for e in ring if e["seq"] > since][:limit]
+            out["lost"] = 0 if since >= p["last"] else max(0, oldest - since - 1)
+            out["more"] = bool(entries) and entries[-1]["seq"] < p["last"]
+        else:
+            entries = ring[-limit:]
+        out["entries"] = [dict(e) for e in entries]
+        return self.answer(True, out)
 
     def receive(self, sender, text, channel, important=False, encrypted=False, emergency=False):
         if self.mesh.corrupt:
@@ -472,7 +525,7 @@ class FakeNode:
 
 
 class FakeMesh:
-    def __init__(self, firmware="0.15.0", speed=0.02, **faults):
+    def __init__(self, firmware="0.16.0", speed=0.02, **faults):
         self.firmware = firmware
         self.speed = speed
         self.nodes = {}
@@ -497,6 +550,9 @@ class FakeMesh:
         self.wp_no_delete = faults.get("wp_no_delete", False)
         self.nb_silent = faults.get("nb_silent", False)
         self.nb_no_guard = faults.get("nb_no_guard", False)
+        self.log_missing_rx = faults.get("log_missing_rx", False)
+        self.log_not_cleared = faults.get("log_not_cleared", False)
+        self.log_off_ignored = faults.get("log_off_ignored", False)
 
     def port(self, name, sub):
         n = FakeNode(self, name, sub)

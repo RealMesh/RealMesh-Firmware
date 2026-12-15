@@ -504,6 +504,22 @@ destination, or a neighbour heard lately (a lossy link), gets no notice.
 
 `stats` adds `prioritiesCapped`, `routesLostSent` and `routesLostHeard`.
 
+## New in 0.16.0
+
+**Packet log.** Still protocol 4; nothing changes on air.
+
+- Every node keeps the last 48 packets it heard, sent or dropped (in RAM):
+  direction, type, message id and part, hops, length, priority, from, to,
+  signal for received packets, and why a packet was dropped (duplicate, own
+  echo, invalid, blocked, filtered, queue full, send failed). Counters keep
+  counting even with the log switched off
+- CLI `log` (last 10), `log <N>`, `log on|off|clear`, `log live` prints each
+  new entry as `PKT ...`, `log quiet` stops that
+- BLE `packetLog` with `since` (entries after a sequence number, oldest first,
+  at most 20, with `lost` and `more`), `limit`, `on`, `clear`; the answer
+  also carries the counters and drops by reason
+- App: a packet log screen under node settings
+
 ## New in 0.15.0
 
 **Waypoints and neighbour info.** Still protocol 4; older nodes ignore both.

@@ -587,6 +587,71 @@ def t_nbinfo(a, b, notes):
         b.api("neighbourInfo", on=bool(own.get("on", True)))
 
 
+def log_since(node, seq):
+    """All of node's packet log entries after seq (pages through 20 at a time). Returns (entries, lost)."""
+    entries, lost = [], 0
+    for _ in range(10):
+        r = node.ok("packetLog", since=seq, limit=20)
+        lost += r.get("lost", 0)
+        page = r.get("entries", [])
+        entries += page
+        if not r.get("more") or not page:
+            break
+        seq = page[-1].get("seq", seq)
+    return entries, lost
+
+
+def find_entry(entries, **want):
+    return [e for e in entries if all(e.get(k) == v for k, v in want.items())]
+
+
+@test("packetlog", "packet log shows the message both ways, off and clear work")
+def t_packetlog(a, b, notes):
+    needs(a, (0, 16, 0), "packet log")
+    needs(b, (0, 16, 0), "packet log")
+    was_a, was_b = a.ok("packetLog", limit=1), b.ok("packetLog", limit=1)
+    a.ok("packetLog", on=True)
+    b.ok("packetLog", on=True)
+    try:
+        seq_a, seq_b = was_a.get("lastSeq", 0), was_b.get("lastSeq", 0)
+        text = f"log test {random.randint(1000, 9999)}"
+        since_b = b.mark()
+        sent_id = a.ok("send", address=b.address, message=text).get("id")
+        b.wait_event("the log test message", is_message(a.address, text, "direct"), 120, since_b)
+        b.sleep(5)  # B's ACK goes out and reaches A
+        deadline = time.time() + 60
+        while True:
+            got_a, lost_a = log_since(a, seq_a)
+            got_b, lost_b = log_since(b, seq_b)
+            done = find_entry(got_a, dir="R", type="ACK", **{"from": b.address}) and find_entry(got_b, dir="T", type="ACK")
+            if done or time.time() > deadline:
+                break
+            a.sleep(3)
+        expect(lost_a == 0 and lost_b == 0, f"log lost entries during the test (A {lost_a}, B {lost_b}); too much traffic?")
+        expect(find_entry(got_a, dir="T", type="DATA", id=sent_id, to=b.address),
+               f"A's log lacks the sent message {sent_id}: {[(e.get('dir'), e.get('type'), e.get('id')) for e in got_a]}")
+        rx = find_entry(got_b, dir="R", type="DATA", id=sent_id, **{"from": a.address})
+        expect(rx, f"B's log lacks the received message {sent_id}: {[(e.get('dir'), e.get('type'), e.get('id')) for e in got_b]}")
+        expect("rssi" in rx[0] and "snr" in rx[0], f"B's received entry has no signal: {rx[0]}")
+        expect(find_entry(got_b, dir="T", type="ACK", to=a.address), "B's log lacks the ACK it sent")
+        expect(find_entry(got_a, dir="R", type="ACK", **{"from": b.address}), "A's log lacks B's ACK")
+        notes.append(f"B logged the message at {rx[0].get('rssi')} dBm, {rx[0].get('snr')} dB")
+        # Switched off: nothing new is kept, the counters still count
+        off = b.ok("packetLog", on=False, limit=1)
+        expect(off.get("on") is False, "B did not switch its log off")
+        send_direct(a, b, f"log off {random.randint(1000, 9999)}")
+        now = b.ok("packetLog", limit=1)
+        expect(now.get("lastSeq") == off.get("lastSeq"), f"B kept entries while off ({off.get('lastSeq')} -> {now.get('lastSeq')})")
+        expect(now.get("received", 0) > off.get("received", 0), "B's received counter stopped while the log was off")
+        # Cleared: a reader from before learns it missed entries
+        b.ok("packetLog", on=True, clear=True)
+        after = b.ok("packetLog", since=seq_b)
+        expect(after.get("lost", 0) > 0, f"after clear, reading from {seq_b} reports nothing lost: {after}")
+    finally:
+        a.api("packetLog", on=bool(was_a.get("on", True)))
+        b.api("packetLog", on=bool(was_b.get("on", True)))
+
+
 @test("probe", "'who hears me?' finds the other node")
 def t_probe(a, b, notes):
     since = a.mark()
@@ -787,7 +852,7 @@ def t_sos(a, b, notes):
 
 
 ORDER = ["status", "neighbours", "direct", "long", "unicode", "important", "public", "channel", "encryption",
-         "priorities", "quick", "waypoint", "nbinfo", "probe", "trace", "range", "admin", "block", "board", "archive", "time",
+         "priorities", "quick", "waypoint", "nbinfo", "packetlog", "probe", "trace", "range", "admin", "block", "board", "archive", "time",
          "restart", "mesh_time", "sos"]
 
 
