@@ -250,7 +250,7 @@ public:
                 }
             }
         }
-        return String(s);
+        return String(s.c_str());
     }
 
     // At most maxBytes, never cutting a UTF-8 character in half
