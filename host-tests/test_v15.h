@@ -184,6 +184,10 @@ static void testWaypointStoreSaved() {
     RealMeshWaypoint a = makePoint(0x10, "ana@ns", "Код моста");
     a.note = "tab\tnot allowed";
     CHECK(RealMeshWaypointText::problem(a).length() > 0);
+    a.note = "unit\x1f" "separator";
+    CHECK(RealMeshWaypointText::problem(a).length() > 0);
+    a.note = "delete\x7f" "char";
+    CHECK(RealMeshWaypointText::problem(a).length() > 0);
     a.note = "Bunar; dubok 10 m";
     a.to = "#planina";
     a.expires = 1797336000UL;
@@ -208,6 +212,16 @@ static void testWaypointStoreSaved() {
     CHECK(r.all().size() == 2);
     r.deserialize("", 1);
     CHECK(r.all().empty());
+    // A saved file never gives one author more than MAX_PER_AUTHOR points
+    String crowded;
+    for (int i = 1; i <= 12; i++) {
+        RealMeshWaypointStore one;
+        one.owner = "me@ns";
+        one.put(makePoint((uint16_t)i, "ana@ns", "T"), 0);
+        crowded += one.serialize();
+    }
+    r.deserialize(crowded, 1);
+    CHECK(r.countBy("ana@ns") == RealMeshWaypointStore::MAX_PER_AUTHOR);
 }
 
 static void testNeighbourInfoText() {
@@ -251,6 +265,7 @@ static void testNeighbourInfoFits() {
     }
     String a = answer(false, many);
     CHECK(a.length() <= MAX_BYTES);
+    CHECK(a.length() <= 300);   // what the docs promise; it must fit in one message
     Answer r;
     CHECK(parseAnswer(a, r));
     CHECK(r.entries.size() >= 5 && r.entries.size() < 16);
