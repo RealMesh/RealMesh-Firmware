@@ -90,6 +90,11 @@ n-byte packet at the current profile.
 - Duty cycle: the node keeps 60 one-minute buckets of its own airtime. A
   packet whose airtime would take the last hour over the limit stays in the
   queue until it fits. Received airtime is not counted.
+  Planned for 1.0.1: a node setting `dutyOverride`, on by default, turns
+  this rule off. It is a local transmit rule, not part of the wire format,
+  so protocol 4 does not change. The EU 869.4-869.65 MHz band allows at most
+  10% transmit time; with the override on, the node's owner is responsible
+  for staying within local rules.
 - Listen before talk: before each transmission the node runs channel
   activity detection (CAD). If the channel is busy it waits
   700 ms × attempt + random 0..499 ms and tries again. After 5 attempts the

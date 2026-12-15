@@ -104,13 +104,43 @@ tag.
   the problem), and, if it can be checked on a device, a test in
   `tools/hw_test.py` with a matching fake in `tools/fake_mesh.py`, a case in
   `tools/test_hw_test.py` and a row in HARDWARE_TEST.md.
-- Respect the air: in EU_868 a node uses at most 9% of any hour (duty-cycle
-  budget; other regions set their own).
-  Nothing periodic and chatty; no heartbeats.
+- Respect the air: nothing periodic and chatty, no heartbeats. Today a node
+  holds packets back once it has used 9% of the last hour in EU_868 (25% in
+  other regions); 1.0.1 adds an override of that budget, on by default (see
+  below).
 - On real hardware: never change the region, power or radio profile unless
   the owner asks (both nodes must match, and the region sets the legal
   frequency), and don't send `sos` unless asked.
 - Don't run the RealMesh-Mobile **Release APK** workflow unless the owner asks.
+
+## Next: 1.0.1, duty-cycle override on by default
+
+The owner wants the next release to let a node ignore the hourly airtime
+budget, and to have that override **on by default**. Plan (details in
+ROADMAP.md, "После 1.0.0"):
+
+- New setting `dutyOverride` (bool), saved in NVS. A missing key means
+  **on**, so new installs and nodes updated from 1.0.0 both get it on.
+- On: the router does not compute the hourly budget and never holds a packet
+  for it. The priority queue, CAD and per-packet airtime used by timers
+  (relay slots, ACK timeouts) stay as they are.
+- Off: today's behaviour (9% in EU_868, 25% elsewhere).
+- All regions. `status`, `settings` and `stats` report `dutyOverride`;
+  `duty` and `dutyCycleUsed` read 0 while it is on.
+- Console `duty override on|off`; BLE `setSettings` field `dutyOverride`;
+  a switch in the app's node settings and in the web flasher's first setup,
+  each with the warning below.
+- Tests: host tests that check the budget set the override off explicitly;
+  new checks that nothing is held with it on and that the default is on;
+  a `hw_test.py` test with its fake, a `test_hw_test.py` case and a row in
+  HARDWARE_TEST.md. Document the field in API.md ("Since 1.0.1") and the
+  rule in PROTOCOL.md 2.5 (a local transmit rule, not the wire format, so
+  protocol 4 is unchanged).
+
+Warning to show in the docs, the app and the web flasher: in the EU the
+869.4-869.65 MHz band (ERC/REC 70-03) allows at most 10% transmit time.
+With the override on by default, the owner of each node is responsible for
+staying within local rules.
 
 ## Making a release
 

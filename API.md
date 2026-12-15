@@ -2369,6 +2369,11 @@ Any other code is shown as `T` and two hex digits, for example `T00`.
 | `ANZ_915` | 919.875 | 22 | 25 |
 | `IN_865` | 866.375 | 22 | 25 |
 
+Planned for 1.0.1: a `dutyOverride` setting (bool, on by default) that turns
+the duty limit off in every region. While it is on, `duty` and
+`dutyCycleUsed` read 0. The EU band allows at most 10% transmit time, so
+with the override on the node's owner is responsible for local rules.
+
 | Profile | Spreading factor | Bandwidth |
 |---|---|---|
 | `long` | 12 | 125 kHz |
