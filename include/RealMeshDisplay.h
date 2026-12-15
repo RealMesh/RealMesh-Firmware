@@ -9,6 +9,8 @@
 #include <Fonts/FreeMonoBold12pt7b.h>
 #include <Fonts/FreeMono12pt7b.h>
 #include <Fonts/FreeMonoBold9pt7b.h>
+#include <vector>
+#include "RealMeshScreens.h"
 
 // ============================================================================
 // Hardware Pin Definitions for Heltec Wireless Paper
@@ -40,13 +42,7 @@
 
 #define DISPLAY_UPDATE_INTERVAL 5000  // Minimum 5 seconds between e-ink updates
 
-// Screen definitions
-enum DisplayScreen {
-    SCREEN_HOME = 0,
-    SCREEN_MESSAGES,
-    SCREEN_NODE_INFO,
-    SCREEN_COUNT
-};
+// Screens (DisplayScreen) and what each one says: RealMeshScreens.h
 
 // Display message type definitions
 enum DisplayMessageType {
@@ -89,8 +85,16 @@ public:
     void showTemporaryMessage(const String& title, const String& message, DisplayMessageType type = DISPLAY_MSG_INFO, uint32_t durationMs = 5000);
     void clearTemporaryMessage();
     
-    // Message management
-    void addMessage(const String& from, const String& content, bool isNew = false);
+    // Message management; replyTo is the sender of a direct message
+    // (a long press on the messages screen answers it), "" otherwise
+    void addMessage(const String& from, const String& content, bool isNew = false, const String& replyTo = String());
+    String newestDirectSender() const;
+    // The quick message screen: which text is shown and where it goes
+    void setQuickView(size_t index, size_t count, const String& text, const String& target);
+    // Neighbours heard directly, best signal first
+    void setNeighbours(const std::vector<RealMeshScreens::ScreenNeighbour>& list);
+    // Everything the screens show, as RealMeshScreens.h reads it
+    RealMeshScreens::ScreenState screenState() const;
     void markAllMessagesAsRead();
     bool hasUnreadMessages() const { return unreadMessageCount > 0; }
     uint8_t getUnreadCount() const { return unreadMessageCount; }
@@ -164,6 +168,7 @@ private:
     struct StoredMessage {
         String from;
         String content;
+        String replyTo;
         uint32_t timestamp;
         bool isRead;
     };
@@ -194,28 +199,16 @@ private:
     bool batteryPresent;
     bool batteryLow;
     String batteryText() const;
-    
-    // Drawing methods
-    void drawHeader();
-    void drawFooter();
-    void drawScreenIndicators();
-    void drawContent();
-    
-    // Screen-specific drawing
-    void drawHomeScreen();
-    void drawMessagesScreen();
-    void drawNewMessageScreen();
-    void drawNodeInfoScreen();
-    void drawBluetoothInfoScreen();
-    
-    // Utility methods
-    String formatTime(uint32_t timestamp);
-    void addMessageInternal(const String& from, const String& content, bool isNew);
+
+    // Quick message screen and neighbours
+    size_t quickIndex = 0;
+    size_t quickCount = 0;
+    String quickText;
+    String quickTarget;
+    std::vector<RealMeshScreens::ScreenNeighbour> neighbours;
+    std::vector<uint32_t> neighbourHeardAt;
+
     void removeOldestMessage();
-    uint16_t getTextWidth(const String& text, const GFXfont* font = nullptr);
-    void drawCenteredText(const String& text, int16_t y, const GFXfont* font = nullptr);
-    void drawRightAlignedText(const String& text, int16_t x, int16_t y, const GFXfont* font = nullptr);
-    void drawWrappedText(const String& text, int16_t x, int16_t y, uint16_t maxWidth, const GFXfont* font = nullptr);
 };
 
 // ============================================================================

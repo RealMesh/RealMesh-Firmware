@@ -242,6 +242,6 @@
 
 // Version Information
 #define RM_PROTOCOL_VERSION        4        // 4: priority byte is a number 0-255 (3: 18-byte header, CRC over whole packet, long messages in parts)
-#define RM_FIRMWARE_VERSION        "0.13.1"
+#define RM_FIRMWARE_VERSION        "0.14.0"
 
 #endif // REALMESH_CONFIG_H

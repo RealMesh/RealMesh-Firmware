@@ -11,6 +11,7 @@
 #include "RealMeshSegments.h"
 #include "RealMeshAdmin.h"
 #include "RealMeshNoiseFloor.h"
+#include "RealMeshQuickMessages.h"
 #include <Preferences.h>
 
 // ============================================================================
@@ -160,6 +161,11 @@ public:
     // it only acts while this node is a backbone node
     const RealMeshBackboneFilter& backboneFilter() const;
     void setBackboneFilter(const RealMeshBackboneFilter& f);
+    // Quick messages for the button (RealMeshQuickMessages.h), kept across restarts
+    const RealMeshQuickMessages& quickMessages() const { return quick; }
+    void setQuickMessages(const RealMeshQuickMessages& q);
+    // Sends a quick message: to = "" for the public channel, else a direct message
+    uint32_t sendQuick(const String& text, const String& to);
     // Bulletin board this node hosts (RealMeshBbs.h); kept in flash.
     // Change it through these so it is saved and announced.
     const RealMeshBbs& board() const { return bbs; }
@@ -279,6 +285,8 @@ private:
     void saveStaticRoutes();
     void loadPriorities();
     void loadBackboneFilter();
+    void loadQuickMessages();
+    RealMeshQuickMessages quick;
     RealMeshBbs bbs;
     uint32_t boardSavedAtMs = 0;
     uint32_t heldSavedChanges = 0;

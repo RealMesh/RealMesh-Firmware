@@ -401,6 +401,8 @@ String RealMeshAPI::processJsonCommand(const String& jsonStr) {
         return routesCommand(command, doc);
     } else if (command == "priorities" || command == "setPriorities") {
         return prioritiesCommand(command, doc);
+    } else if (command == "quickMessages" || command == "setQuickMessages" || command == "sendQuick") {
+        return quickCommand(command, doc);
     } else if (command == "filter" || command == "setFilter") {
         return filterCommand(command, doc);
     } else if (command == "board" || command == "setBoard") {
@@ -1590,6 +1592,71 @@ String RealMeshAPI::prioritiesCommand(const String& command, const JsonDocument&
     String result;
     serializeJson(out, result);
     return createResponse(true, result);
+}
+
+String RealMeshAPI::quickCommand(const String& command, const JsonDocument& doc) {
+    // {"command":"quickMessages"}: the texts the node's button sends
+    // {"command":"setQuickMessages","texts":["OK","Stizem"]} (1-8 texts, 60 bytes each),
+    //   or {"command":"setQuickMessages","reset":true} for the defaults
+    // {"command":"sendQuick","index":0,"to":"ana@beograd"}: sends one as the button
+    //   would; leave out "to" for the public channel
+    if (!meshNode) return createResponse(false, "", "Node not initialized");
+    if (command == "setQuickMessages") {
+        RealMeshQuickMessages q;
+        if (!(doc["reset"] | false)) {
+            if (!doc["texts"].is<JsonArrayConst>()) return createResponse(false, "", "texts must be a list");
+            std::vector<String> list;
+            for (JsonVariantConst v : doc["texts"].as<JsonArrayConst>()) {
+                if (!v.is<const char*>()) return createResponse(false, "", "Every text must be a string");
+                list.push_back(String(v.as<const char*>()));
+            }
+            String error;
+            if (!q.setAll(list, error)) return createResponse(false, "", error);
+        }
+        meshNode->setQuickMessages(q);
+    } else if (command == "sendQuick") {
+        const RealMeshQuickMessages& q = meshNode->quickMessages();
+        if (!doc["index"].is<int>() || doc["index"].as<int>() < 0 || doc["index"].as<int>() >= (int)q.size()) {
+            return createResponse(false, "", "index must be 0-" + String((int)q.size() - 1));
+        }
+        int index = doc["index"].as<int>();
+        String text = q.texts[index];
+        String to = doc["to"] | "";
+        uint32_t id = meshNode->sendQuick(text, to);
+        if (!id) return createResponse(false, "", meshNode->getLastSendError());
+        notifyQuickSent(id, index, text, to, false);
+        JsonDocument out;
+        out["id"] = id;
+        out["index"] = index;
+        out["text"] = text;
+        out["to"] = to;
+        String result;
+        serializeJson(out, result);
+        return createResponse(true, result);
+    }
+    const RealMeshQuickMessages& q = meshNode->quickMessages();
+    JsonDocument out;
+    JsonArray texts = out["texts"].to<JsonArray>();
+    for (const String& t : q.texts) texts.add(t);
+    out["default"] = q.isDefault();
+    out["max"] = (int)RealMeshQuickMessages::MAX_TEXTS;
+    out["maxBytes"] = (int)RealMeshQuickMessages::MAX_BYTES;
+    String result;
+    serializeJson(out, result);
+    return createResponse(true, result);
+}
+
+void RealMeshAPI::notifyQuickSent(uint32_t messageId, int index, const String& text, const String& to, bool fromButton) {
+    // A quick message left this node: the app shows it in the conversation
+    JsonDocument doc;
+    doc["type"] = "quickSent";
+    doc["id"] = messageId;
+    doc["index"] = index;
+    doc["text"] = text;
+    doc["to"] = to;            // "" = public channel
+    doc["button"] = fromButton;
+    doc["timestamp"] = millis() / 1000;
+    recordEvent(doc);
 }
 
 String RealMeshAPI::filterCommand(const String& command, const JsonDocument& doc) {

@@ -54,6 +54,8 @@ public:
     void notifyProbe(const std::vector<ProbeResult>& results);
     void notifyNameTaken(const RealMeshNode::NameTakenInfo& info);
     void notifyRouteBack(const String& address, uint8_t hops);
+    // A quick message was sent from the node's button or with sendQuick
+    void notifyQuickSent(uint32_t messageId, int index, const String& text, const String& to, bool fromButton);
     void setSlowAdvertising(bool slow);
     // Copies every notification to the serial console as one line "EVT {json}",
     // so a test script on a computer sees what the app would see
@@ -99,6 +101,7 @@ public:
     String probeCommand();
     String routesCommand(const String& command, const JsonDocument& doc);
     String prioritiesCommand(const String& command, const JsonDocument& doc);
+    String quickCommand(const String& command, const JsonDocument& doc);
     String filterCommand(const String& command, const JsonDocument& doc);
     String boardCommand(const String& command, const JsonDocument& doc);
     String archiveCommand(const String& command, const JsonDocument& doc);

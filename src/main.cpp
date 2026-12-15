@@ -12,6 +12,7 @@
 #include "RealMeshMqtt.h"
 #include "RealMeshConfig.h"
 #include <ArduinoJson.h>
+#include <algorithm>
 #include <esp_random.h>
 #include <esp_gap_ble_api.h>
 
@@ -53,6 +54,13 @@ void controlFilter(const String& args);
 void controlBoard(const String& args);
 void controlArchive(const String& args);
 void controlTime(const String& args);
+void controlQuick(const String& args);
+void showQuickView();
+void quickLongPress();
+void updateDisplayNeighbours();
+
+// The quick message screen's button logic (RealMeshQuickMessages.h)
+RealMeshQuickMenu quickMenu;
 void broadcastMessage(const String& message);
 void scanNetwork();
 void controlPin(const String& args);
@@ -93,11 +101,24 @@ void setup() {
   
   // Initialize button system with callbacks
   buttonManager->begin();
+  // Short press: next screen; on the quick message screen, the next text first
   buttonManager->setUSRPressCallback([]() {
-    Serial.println("USR button pressed - next screen");
-    if (displayManager) {
-      displayManager->nextScreen();
+    if (!displayManager) return;
+    if (displayManager->getCurrentScreen() == SCREEN_QUICK && meshNode) {
+      if (quickMenu.shortPress(meshNode->quickMessages().size()) == RealMeshQuickMenu::SHOW) {
+        showQuickView();
+        displayManager->updateContent();
+        return;
+      }
     }
+    DisplayScreen next = (DisplayScreen)((displayManager->getCurrentScreen() + 1) % SCREEN_COUNT);
+    if (next == SCREEN_QUICK) {
+      quickMenu.enter();
+      showQuickView();
+    } else if (next == SCREEN_NODES) {
+      updateDisplayNeighbours();
+    }
+    displayManager->nextScreen();
   });
   
   // Holding USR for 3 seconds sends an SOS to everyone
@@ -134,7 +155,26 @@ void setup() {
   RealMeshBattery::instance().begin();
   displayManager->updateBatteryLevel();
 
+  // Long press (1-3 s): send the quick message shown, or on the messages
+  // screen answer the newest direct message; elsewhere the LED heartbeat
   buttonManager->setUSRLongPressCallback([]() {
+    DisplayScreen screen = displayManager ? displayManager->getCurrentScreen() : SCREEN_HOME;
+    if (screen == SCREEN_QUICK && meshNode) {
+      quickLongPress();
+      return;
+    }
+    if (screen == SCREEN_MESSAGES && meshNode) {
+      String who = displayManager->newestDirectSender();
+      if (who.isEmpty()) {
+        displayManager->showTemporaryMessage("Nema kome", "Nema direktnih poruka za odgovor", DISPLAY_MSG_INFO, 4000);
+        return;
+      }
+      quickMenu.setReplyTarget(who, millis());
+      quickMenu.enter();
+      showQuickView();
+      displayManager->setCurrentScreen(SCREEN_QUICK);
+      return;
+    }
     Serial.println("USR button long press - toggle LED heartbeat");
     if (ledManager) {
       ledManager->setHeartbeatEnabled(!ledManager->isHeartbeatEnabled());
@@ -233,8 +273,10 @@ void setup() {
     
     if (displayManager) {
       // Public messages show as "svet: sender" so they can't be mistaken for personal ones
-      String displayFrom = message.isPublic ? "svet: " + message.from : message.from;
-      displayManager->addMessage(displayFrom, message.text, true);
+      String displayFrom = !message.channel.isEmpty() ? "#" + message.channel + ": " + message.from
+                         : message.isPublic ? "svet: " + message.from : message.from;
+      bool direct = message.channel.isEmpty() && !message.isPublic;
+      displayManager->addMessage(displayFrom, message.text, true, direct ? message.from : String());
       if (!message.fromHistory) displayManager->showTemporaryMessage(message.isEmergency ? "EMERGENCY" : "New Message",
         "From: " + displayFrom, message.isEmergency ? DISPLAY_MSG_ERROR : DISPLAY_MSG_INFO, 5000);
     }
@@ -393,6 +435,7 @@ void setup() {
   Serial.println("  board [on|off|sr|en|days N|del N|clear] - Bulletin board others reach by direct message");
   Serial.println("  archive [on|off|sub|all|sr|en|clear|ask TEXT] - Archive of the public channel");
   Serial.println("  time [set UNIX|tz MINUTES]  - Real time (from the phone, the mesh or here)");
+  Serial.println("  quick [add|set N|del N|reset|send N [addr]] - Quick messages the button sends");
   Serial.println("  api <json>        - Run an app (BLE) command, answer on one line: API {...}");
   Serial.println("  events on|off     - Also print app notifications as EVT {...} lines");
   Serial.println("  echo on|off       - Echo typing and show the prompt (off for scripts)");
@@ -460,8 +503,17 @@ void loop() {
     RealMeshMqtt::instance().loop("");
   }
   
-  // Display refreshes automatically when content changes
-  // No need for periodic polling - saves power and reduces e-ink wear
+  // The screen is redrawn when what it shows has changed (at most every
+  // few seconds; button presses redraw at once)
+  if (displayManager) {
+    static uint32_t lastScreenData = 0;
+    if (meshNode && millis() - lastScreenData > 5000) {
+      lastScreenData = millis();
+      showQuickView();
+      updateDisplayNeighbours();
+    }
+    displayManager->refresh();
+  }
   
   delay(10);
 }
@@ -567,6 +619,8 @@ void processCommand(const String& command) {
     controlArchive(args);
   } else if (cmd == "time") {
     controlTime(args);
+  } else if (cmd == "quick") {
+    controlQuick(args);
   } else if (cmd == "api") {
     // The phone's JSON API over the console, for test scripts:
     // api {"command":"status"}  ->  API {"success":true,...}
@@ -829,6 +883,7 @@ void showHelp() {
   Serial.println("  board [on|off|sr|en|days N|del N|clear] - Bulletin board others reach by direct message");
   Serial.println("  archive [on|off|sub|all|sr|en|clear|ask TEXT] - Archive of the public channel");
   Serial.println("  time [set UNIX|tz MINUTES]  - Real time (from the phone, the mesh or here)");
+  Serial.println("  quick [add|set N|del N|reset|send N [addr]] - Quick messages the button sends");
   Serial.println("  api <json>        - Run an app (BLE) command, answer on one line: API {...}");
   Serial.println("  events on|off     - Also print app notifications as EVT {...} lines");
   Serial.println("  echo on|off       - Echo typing and show the prompt (off for scripts)");
@@ -1562,4 +1617,102 @@ void controlTime(const String& args) {
     Serial.printf("Archive and board ages moved on by %lu min for the time the node was off\n",
                   (unsigned long)meshNode->caughtUpMinutes());
   }
+}
+
+// ============================================================================
+// Quick messages from the button
+// ============================================================================
+
+// Tells the display which quick message is shown and where it would go
+void showQuickView() {
+  if (!displayManager || !meshNode) return;
+  const RealMeshQuickMessages& q = meshNode->quickMessages();
+  size_t i = quickMenu.index(q.size());
+  displayManager->setQuickView(i, q.size(), q.size() ? q.texts[i] : String(), quickMenu.target(millis()));
+}
+
+// Long press on the quick message screen: send the text shown
+void quickLongPress() {
+  if (!meshNode) return;
+  const RealMeshQuickMessages& q = meshNode->quickMessages();
+  String text, to;
+  if (quickMenu.longPress(millis(), q, text, to) != RealMeshQuickMenu::SEND) {
+    if (displayManager) displayManager->showTemporaryMessage("Vec poslato", "Ista poruka je otisla pre par sekundi", DISPLAY_MSG_INFO, 3000);
+    return;
+  }
+  int index = (int)quickMenu.index(q.size());
+  uint32_t id = meshNode->sendQuick(text, to);
+  if (id) {
+    quickMenu.sent(millis(), text, to);
+    Serial.printf("Quick message %08x to %s: %s\n", id, to.isEmpty() ? "svet" : to.c_str(), text.c_str());
+    if (displayManager) displayManager->showTemporaryMessage("Poslato", (to.isEmpty() ? String("svet") : to) + ": " + text, DISPLAY_MSG_SUCCESS, 4000);
+    if (ledManager) ledManager->flashSuccess(1);
+    if (mobileAPI) mobileAPI->notifyQuickSent(id, index, text, to, true);
+  } else {
+    if (displayManager) displayManager->showTemporaryMessage("Nije poslato", meshNode->getLastSendError(), DISPLAY_MSG_ERROR, 6000);
+    if (ledManager) ledManager->flashError(2);
+  }
+}
+
+// Neighbours heard directly, best signal first, for the neighbours screen
+void updateDisplayNeighbours() {
+  if (!displayManager || !meshNode) return;
+  std::vector<RealMeshScreens::ScreenNeighbour> list;
+  uint32_t now = millis();
+  for (const KnownNode& n : meshNode->getKnownNodes()) {
+    if (n.hops != 1) continue;
+    list.push_back({n.address.getFullAddress(), n.snr, (now - n.lastHeardMs) / 1000});
+  }
+  std::sort(list.begin(), list.end(), [](const RealMeshScreens::ScreenNeighbour& a, const RealMeshScreens::ScreenNeighbour& b) {
+    return a.snr > b.snr;
+  });
+  if (list.size() > 8) list.resize(8);
+  displayManager->setNeighbours(list);
+}
+
+// "quick": list; "quick set 2 Stizem", "quick add Hvala", "quick del 3",
+// "quick reset", "quick send 2 [ana@beograd]" (numbers from 1)
+void controlQuick(const String& args) {
+  if (!meshNode) return;
+  String a = args;
+  a.trim();
+  RealMeshQuickMessages q = meshNode->quickMessages();
+  String error;
+  String verb = a.indexOf(' ') > 0 ? a.substring(0, a.indexOf(' ')) : a;
+  String rest = a.indexOf(' ') > 0 ? a.substring(a.indexOf(' ') + 1) : String();
+  rest.trim();
+  int number = rest.toInt();
+  String after = rest.indexOf(' ') > 0 ? rest.substring(rest.indexOf(' ') + 1) : String();
+  after.trim();
+  if (verb == "reset") {
+    meshNode->setQuickMessages(RealMeshQuickMessages());
+  } else if (verb == "add") {
+    if (!q.setAt(q.size(), rest, error)) { Serial.println("Not added: " + error); return; }
+    meshNode->setQuickMessages(q);
+  } else if (verb == "set") {
+    if (number < 1 || !q.setAt((size_t)number - 1, after, error)) {
+      Serial.println("Not changed: " + (error.isEmpty() ? String("quick set <1-8> <text>") : error));
+      return;
+    }
+    meshNode->setQuickMessages(q);
+  } else if (verb == "del") {
+    if (number < 1 || !q.remove((size_t)number - 1, error)) {
+      Serial.println("Not removed: " + (error.isEmpty() ? String("quick del <number>") : error));
+      return;
+    }
+    meshNode->setQuickMessages(q);
+  } else if (verb == "send") {
+    if (number < 1 || (size_t)number > q.size()) { Serial.println("Usage: quick send <number> [address]"); return; }
+    uint32_t id = meshNode->sendQuick(q.texts[number - 1], after);
+    if (!id) { Serial.println("Not sent: " + meshNode->getLastSendError()); return; }
+    if (mobileAPI) mobileAPI->notifyQuickSent(id, number - 1, q.texts[number - 1], after, false);
+    Serial.printf("Sent %08x to %s\n", id, after.isEmpty() ? "svet" : after.c_str());
+    return;
+  } else if (a.length()) {
+    Serial.println("Usage: quick | quick add <text> | quick set <n> <text> | quick del <n> | quick reset | quick send <n> [address]");
+    return;
+  }
+  const RealMeshQuickMessages& now = meshNode->quickMessages();
+  Serial.printf("Quick messages%s (button: short press = next, long press = send):\n", now.isDefault() ? " (defaults)" : "");
+  for (size_t i = 0; i < now.size(); i++) Serial.printf("  %u. %s\n", (unsigned)(i + 1), now.texts[i].c_str());
 }

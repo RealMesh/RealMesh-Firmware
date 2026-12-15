@@ -184,6 +184,7 @@ bool RealMeshNode::begin(const String& desiredNodeId, const String& desiredSubdo
     router->setStaticRoutes(&staticRoutes);
     loadNameRegistry();
     loadPriorities();
+    loadQuickMessages();
     loadBackboneFilter();
     filesReady = LittleFS.begin(true);   // the "spiffs" partition; formatted once if empty
     if (!filesReady) logEvent("WARN", "No file system: held messages, the board and the archive stay in RAM");
@@ -1965,6 +1966,28 @@ void RealMeshNode::setPriorities(const RealMeshPriorities& p) {
     prefs.putString("p", router->getPriorities().serialize());
     prefs.end();
     logEvent("INFO", "Priorities: " + router->getPriorities().serialize());
+}
+
+void RealMeshNode::loadQuickMessages() {
+    Preferences prefs;
+    if (!prefs.begin("rmquick", true)) return;
+    String text = prefs.getString("q", "");
+    prefs.end();
+    quick = RealMeshQuickMessages::deserialize(text);
+}
+
+void RealMeshNode::setQuickMessages(const RealMeshQuickMessages& q) {
+    quick = q;
+    Preferences prefs;
+    if (!prefs.begin("rmquick", false)) return;
+    if (quick.isDefault()) prefs.remove("q");
+    else prefs.putString("q", quick.serialize());
+    prefs.end();
+    logEvent("INFO", "Quick messages: " + String((unsigned)quick.size()));
+}
+
+uint32_t RealMeshNode::sendQuick(const String& text, const String& to) {
+    return to.isEmpty() ? sendPublicMessage(text) : sendMessage(to, text);
 }
 
 void RealMeshNode::loadBackboneFilter() {
