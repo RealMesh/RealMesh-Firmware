@@ -2,7 +2,7 @@
 
 Used by tools/test_hw_test.py (and `hw_test.py --fake`) to check the hardware
 test script itself without hardware. The answers copy the shapes that
-src/RealMeshMobileAPI.cpp and src/main.cpp print (firmware 0.16.0); the radio
+src/RealMeshMobileAPI.cpp and src/main.cpp print (firmware 1.0.0); the radio
 is perfect and instant. Faults can be switched on to check that the script
 notices them.
 """
@@ -525,7 +525,7 @@ class FakeNode:
 
 
 class FakeMesh:
-    def __init__(self, firmware="0.16.0", speed=0.02, **faults):
+    def __init__(self, firmware="1.0.0", speed=0.02, **faults):
         self.firmware = firmware
         self.speed = speed
         self.nodes = {}

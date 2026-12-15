@@ -391,7 +391,7 @@ String RealMeshAPI::processJsonCommand(const String& jsonStr) {
     } else if (command == "announce") {
         // Send battery and (if shared) position to the nodes nearby now
         if (!meshNode) return createResponse(false, "", "Node not initialized");
-        if (!meshNode->announceNow()) return createResponse(false, "", "Sent a few minutes ago; try again later");
+        if (!meshNode->announceNow()) return createResponse(false, "", "Not sent: the node is still starting, or it announced a few minutes ago; try again later");
         return createResponse(true, "{\"announced\":true}");
     } else if (command == "blocked" || command == "block" || command == "unblock") {
         return blockCommand(command, doc);
@@ -705,11 +705,11 @@ String RealMeshAPI::controlDisplay(const JsonDocument& doc) {
         return createResponse(true, "{\"screen\":" + String(displayManager->getCurrentScreen()) + "}");
     } else if (action == "set") {
         int screen = doc["screen"];
-        if (screen >= 0 && screen < 4) {
+        if (screen >= 0 && screen < SCREEN_COUNT) {
             displayManager->setCurrentScreen((DisplayScreen)screen);
             return createResponse(true, "{\"screen\":" + String(screen) + "}");
         } else {
-            return createResponse(false, "", "Invalid screen number (0-3)");
+            return createResponse(false, "", "Invalid screen number (0-" + String(SCREEN_COUNT - 1) + ")");
         }
     } else if (action == "message") {
         String title = doc["title"];
@@ -1203,7 +1203,8 @@ String RealMeshAPI::applySettings(const JsonDocument& doc) {
     
     if (doc["txPower"].is<int>()) {
         int power = doc["txPower"].as<int>();
-        if (!meshNode->setTxPower((int8_t)power)) {
+        // Range-check before narrowing, so 300 can't wrap into the allowed range
+        if (power < -128 || power > 127 || !meshNode->setTxPower((int8_t)power)) {
             return createResponse(false, "", "txPower must be " + String(RealMeshSettings::MIN_TX_POWER) +
                                   "-" + String(RealMeshSettings::MAX_TX_POWER) + " dBm");
         }
@@ -2032,7 +2033,11 @@ String RealMeshAPI::mqttCommand(const String& command, const JsonDocument& doc) 
         if (doc["ssid"].is<const char*>()) cfg.ssid = doc["ssid"].as<const char*>();
         if (doc["wifiPass"].is<const char*>()) cfg.wifiPass = doc["wifiPass"].as<const char*>();
         if (doc["host"].is<const char*>()) cfg.host = doc["host"].as<const char*>();
-        if (doc["port"].is<int>()) cfg.port = (uint16_t)doc["port"].as<int>();
+        if (doc["port"].is<int>()) {
+            int port = doc["port"].as<int>();
+            if (port < 1 || port > 65535) return createResponse(false, "", "port must be 1-65535");
+            cfg.port = (uint16_t)port;
+        }
         if (doc["user"].is<const char*>()) cfg.user = doc["user"].as<const char*>();
         if (doc["pass"].is<const char*>()) cfg.pass = doc["pass"].as<const char*>();
         if (doc["prefix"].is<const char*>()) cfg.prefix = doc["prefix"].as<const char*>();

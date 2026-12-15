@@ -1,6 +1,11 @@
 # RealMesh Firmware - ESP32 Implementation
 
-Firmware 0.13.1. Buttons: USR press = next screen, hold 3 s = SOS to everyone.
+Firmware 1.0.0, radio protocol 4. Buttons: USR press = next screen, hold 3 s = SOS to everyone.
+
+Reference documents: [PROTOCOL.md](PROTOCOL.md) (the radio protocol, byte by
+byte), [API.md](API.md) (BLE commands and events, serial console, OTA, MQTT),
+[HARDWARE_TEST.md](HARDWARE_TEST.md) (testing two nodes over USB, in Serbian),
+[DESIGN.md](DESIGN.md) (the idea, in Serbian), [ROADMAP.md](ROADMAP.md).
 
 ESP32-S3 firmware for RealMesh mesh networking nodes with LoRa radio and e-ink display.
 
@@ -504,6 +509,27 @@ destination, or a neighbour heard lately (a lossy link), gets no notice.
 
 `stats` adds `prioritiesCapped`, `routesLostSent` and `routesLostHeard`.
 
+## New in 1.0.0
+
+**First stable release.** Protocol 4, unchanged on air: 0.8.0 and later
+nodes work with it.
+
+- PROTOCOL.md: the radio protocol byte by byte (header, every message type,
+  routing, long messages, encryption, ESC texts, announces, names), with test
+  vectors. Protocol 4 is frozen: later versions only add new ESC kinds or
+  new message types, never change existing layouts
+- API.md: every BLE command and event, the serial console, OTA and MQTT.
+  Existing commands, fields and events stay; clients ignore unknown ones
+- Forward compatibility: a broadcast of a message type this firmware does
+  not know is relayed (it used to be dropped), so newer nodes behind a 1.0.0
+  node still hear each other. NACK (never sent) is ignored instead of being
+  read as an ACK. A new node never gets a UUID whose short ID is 0
+- Fixes found while writing the docs: `display set` and the console `screen`
+  command reach all five screens; `txPower` and the MQTT port are range
+  checked before they are stored; clearer `announce` error
+- Host tests pin the wire bytes, the CRC and the encryption to the vectors
+  in PROTOCOL.md
+
 ## New in 0.16.0
 
 **Packet log.** Still protocol 4; nothing changes on air.
@@ -513,7 +539,7 @@ destination, or a neighbour heard lately (a lossy link), gets no notice.
   signal for received packets, and why a packet was dropped (duplicate, own
   echo, invalid, blocked, filtered, queue full, send failed). Counters keep
   counting even with the log switched off
-- CLI `log` (last 10), `log <N>`, `log on|off|clear`, `log live` prints each
+- CLI `log` (last 20), `log <N>`, `log on|off|clear`, `log live` prints each
   new entry as `PKT ...`, `log quiet` stops that
 - BLE `packetLog` with `since` (entries after a sequence number, oldest first,
   at most 20, with `lost` and `more`), `limit`, `on`, `clear`; the answer

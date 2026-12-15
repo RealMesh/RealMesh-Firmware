@@ -793,6 +793,8 @@ bool RealMeshNode::storeIdentity() {
 NodeUUID RealMeshNode::generateUUID() {
     NodeUUID uuid;
     esp_fill_random(uuid.bytes, RM_UUID_LENGTH);
+    // The first byte is the short ID in DIRECT next hops; 0 means "none" there
+    while (uuid.bytes[0] == 0) uuid.bytes[0] = (uint8_t)esp_random();
     return uuid;
 }
 

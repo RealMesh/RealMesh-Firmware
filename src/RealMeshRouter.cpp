@@ -212,8 +212,10 @@ bool RealMeshRouter::processIncomingPacket(const MessagePacket& packet, int16_t 
                 handleAnnounce(packet);
                 return queueRelay(packet, rssi, snr);
             case MSG_ACK:
-            case MSG_NACK:
                 handleAckMessage(packet);
+                return false;
+            case MSG_NACK:
+                // Reserved (PROTOCOL.md): no firmware sends it, and it must not count as delivered
                 return false;
             case MSG_TRACE:
                 handleTrace(packet, rssi, snr);
@@ -256,10 +258,12 @@ bool RealMeshRouter::processIncomingPacket(const MessagePacket& packet, int16_t 
                 if (handleNameConflict(packet)) return false;
                 return queueRelay(packet, rssi, snr);
             default:
-                // Control, route and name-conflict messages: phase 2 (ROADMAP.md)
-                Serial.printf("[ROUTER] Ignoring message type %d from %s\n",
+                // A type this firmware doesn't know (a later version's): not for us to
+                // act on, but a broadcast still travels on so newer nodes behind us get it
+                // (PROTOCOL.md, Freeze). Hop limits and duplicate checks apply as usual.
+                Serial.printf("[ROUTER] Unknown message type %d from %s\n",
                               packet.header.messageType, packet.source.getFullAddress().c_str());
-                return false;
+                return isBroadcast(packet) ? queueRelay(packet, rssi, snr) : false;
         }
     }
 

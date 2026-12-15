@@ -46,7 +46,7 @@ public:
     void notifyMessageReceived(const ReceivedMessage& message);
     void notifyDelivery(uint32_t messageId, const String& to, const char* status);
     void notifyAdminReply(const String& from, uint16_t tag, const String& json);
-    // This node sent an SOS (from its button or from the app)
+    // This node sent an SOS from its button (the app learns of its own SOS from the command's answer)
     void notifySosSent(uint32_t messageId, const String& text);
     // Battery warning level changed (low, critical, or back to ok)
     void notifyBattery();

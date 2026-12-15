@@ -16,7 +16,7 @@ ALL = set(hw_test.ORDER)
 
 
 def run_fake(names=ALL, **faults):
-    firmware = faults.pop("firmware", "0.16.0")
+    firmware = faults.pop("firmware", "1.0.0")
     mesh = FakeMesh(firmware=firmware, **faults)
     pa, pb = mesh.port("ana", "test"), mesh.port("mika", "test")
     log = os.path.join(tempfile.mkdtemp(), "console.log")

@@ -873,7 +873,7 @@ void showHelp() {
   Serial.println("  led heartbeat on|off - Enable/disable heartbeat");
   Serial.println("  led interval <ms> - Set heartbeat interval");
   Serial.println("  screen next|prev  - Change display screen");
-  Serial.println("  screen <0-3>      - Go to specific screen");
+  Serial.println("  screen <0-4>      - Home, messages, quick, neighbours, node info");
   Serial.println("");
   Serial.println("Connectivity:");
   Serial.println("  wifi on           - Enable WiFi AP");
@@ -1398,11 +1398,11 @@ void controlScreen(const String& args) {
   } else if (action == "prev") {
     displayManager->previousScreen();
     Serial.println("Switched to previous screen");
-  } else if (action.length() == 1 && action[0] >= '0' && action[0] <= '2') {
+  } else if (action.length() == 1 && action[0] >= '0' && action[0] < '0' + SCREEN_COUNT) {
     int screenNum = action[0] - '0';
     displayManager->setCurrentScreen((DisplayScreen)screenNum);
     
-    String screenNames[] = {"Home", "Messages", "Node Info"};
+    String screenNames[] = {"Home", "Messages", "Quick message", "Neighbours", "Node info"};
     Serial.println("Switched to " + screenNames[screenNum] + " screen");
   } else {
     Serial.println("Invalid screen command. Use 'help' for available options");
