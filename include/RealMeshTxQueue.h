@@ -9,10 +9,13 @@
 // Transmit queue with priorities (DESIGN.md: "Управљање редовима")
 // ============================================================================
 //
-// - Emergency first, then direct messages, then system traffic (ACKs,
-//   announces), then public chat and relays of public chat.
-// - Each class has its own size limit; when full, the oldest entry of that
-//   class is dropped (emergency drops its oldest only when it is full too).
+// - Emergency (priority 255) first, then direct messages, then system
+//   traffic (ACKs, route questions, announces), then public chat, then
+//   relays of other nodes' chat.
+// - Inside a lane the higher priority number goes first, then the older.
+// - Each lane has its own size limit; when full, the lowest priority goes
+//   (the oldest of those). A newcomer below everything already waiting is
+//   the one dropped (DESIGN.md: "Одбаци нижи приоритет када су редови пуни").
 // - Entries can wait until a given time (relay jitter, retry backoff).
 // - A pending relay is cancelled when a neighbour is heard relaying the same
 //   packet first.
@@ -34,12 +37,19 @@ public:
     enum Lane : uint8_t { LANE_EMERGENCY = 0, LANE_DIRECT, LANE_CONTROL, LANE_PUBLIC, LANE_RELAY, LANE_COUNT };
 
     static Lane laneFor(const TxEntry& entry) {
-        switch (entry.packet.header.priority) {
-            case PRIORITY_EMERGENCY: return LANE_EMERGENCY;
-            case PRIORITY_DIRECT:    return entry.isRelay ? LANE_RELAY : LANE_DIRECT;
-            case PRIORITY_CONTROL:   return LANE_CONTROL;
-            default:                 return entry.isRelay ? LANE_RELAY : LANE_PUBLIC;
+        const MessageHeader& h = entry.packet.header;
+        if (h.priority == PRIORITY_EMERGENCY) return LANE_EMERGENCY;
+        if (h.messageType != MSG_DATA) return LANE_CONTROL;
+        if (entry.isRelay) return LANE_RELAY;
+        return h.priority >= PRIORITY_DIRECT ? LANE_DIRECT : LANE_PUBLIC;
+    }
+
+    // a goes before b inside one lane
+    static bool before(const TxEntry& a, const TxEntry& b) {
+        if (a.packet.header.priority != b.packet.header.priority) {
+            return a.packet.header.priority > b.packet.header.priority;
         }
+        return (int32_t)(a.queuedAt - b.queuedAt) < 0;
     }
 
     static size_t laneCapacity(Lane lane) {
@@ -52,17 +62,22 @@ public:
         }
     }
 
-    // Returns false if something had to be dropped to make room
+    // Returns false if something had to be dropped to make room (or the
+    // new entry itself, when everything waiting matters more)
     bool push(const TxEntry& entry) {
         Lane lane = laneFor(entry);
-        bool droppedOld = false;
         if (countInLane(lane) >= laneCapacity(lane)) {
-            removeOldestInLane(lane);
-            droppedOld = true;
             dropped++;
+            int victim = weakestInLane(lane);
+            if (victim >= 0 && entry.packet.header.priority < entries[victim].packet.header.priority) {
+                return false;   // the newcomer is the weakest
+            }
+            if (victim >= 0) entries.erase(entries.begin() + victim);
+            entries.push_back(entry);
+            return false;
         }
         entries.push_back(entry);
-        return !droppedOld;
+        return true;
     }
 
     // Index of the entry to send next, or -1 if nothing is ready
@@ -74,7 +89,7 @@ public:
             if (best < 0) { best = (int)i; continue; }
             const TxEntry& b = entries[best];
             Lane le = laneFor(e), lb = laneFor(b);
-            if (le < lb || (le == lb && (int32_t)(e.queuedAt - b.queuedAt) < 0)) {
+            if (le < lb || (le == lb && before(e, b))) {
                 best = (int)i;
             }
         }
@@ -152,15 +167,18 @@ private:
         return n;
     }
 
-    void removeOldestInLane(Lane lane) {
-        int oldest = -1;
+    // Lowest priority in the lane, the oldest of those
+    int weakestInLane(Lane lane) const {
+        int weakest = -1;
         for (size_t i = 0; i < entries.size(); i++) {
             if (laneFor(entries[i]) != lane) continue;
-            if (oldest < 0 || (int32_t)(entries[i].queuedAt - entries[oldest].queuedAt) < 0) {
-                oldest = (int)i;
+            if (weakest < 0) { weakest = (int)i; continue; }
+            uint8_t pi = entries[i].packet.header.priority, pw = entries[weakest].packet.header.priority;
+            if (pi < pw || (pi == pw && (int32_t)(entries[i].queuedAt - entries[weakest].queuedAt) < 0)) {
+                weakest = (int)i;
             }
         }
-        if (oldest >= 0) entries.erase(entries.begin() + oldest);
+        return weakest;
     }
 };
 

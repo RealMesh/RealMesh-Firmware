@@ -181,6 +181,7 @@ bool RealMeshNode::begin(const String& desiredNodeId, const String& desiredSubdo
     loadBlocked();
     loadStaticRoutes();
     router->setStaticRoutes(&staticRoutes);
+    loadNameRegistry();
     router->setChannels(&channels);
     router->setProbeCallback([this](const std::vector<ProbeResult>& results) {
         logEvent("INFO", "Who hears me: " + String(results.size()) + " neighbours answered");
@@ -233,6 +234,7 @@ void RealMeshNode::loop() {
     }
     if (router) {
         router->loop();
+        if (isBackbone() && router->nameRegistryDue(millis())) saveNameRegistry();
     }
     
     // Handle state-specific processing
@@ -245,6 +247,7 @@ void RealMeshNode::loop() {
             // A remote "reboot": wait so its answer can get out first
             if (rebootAtMs && (int32_t)(millis() - rebootAtMs) >= 0) {
                 logEvent("INFO", "Rebooting on an admin command");
+                prepareRestart();
                 delay(100);
                 ESP.restart();
             }
@@ -297,7 +300,7 @@ static bool isPublicTarget(const String& target) {
     return target == "svet" || target == "@" || target.isEmpty();
 }
 
-uint32_t RealMeshNode::sendMessage(const String& targetAddress, const String& message) {
+uint32_t RealMeshNode::sendMessage(const String& targetAddress, const String& message, uint8_t priority) {
     lastSendError = "";
     if (!router || currentState == STATE_ERROR) {
         lastSendError = "node not running";
@@ -354,7 +357,7 @@ uint32_t RealMeshNode::sendMessage(const String& targetAddress, const String& me
         return 0;
     }
     
-    uint32_t id = router->sendDirectMessage(target, message, encrypt);
+    uint32_t id = router->sendDirectMessage(target, message, encrypt, priority);
     if (!id) lastSendError = "message refused";
     return id;
 }
@@ -885,6 +888,7 @@ void RealMeshNode::onRouterMessageForUs(const MessagePacket& packet, int16_t rss
     }
     message.isPublic = packet.destination.nodeId.isEmpty();
     message.isEmergency = packet.header.priority == PRIORITY_EMERGENCY;
+    message.priority = packet.header.priority;
     message.isEncrypted = (packet.header.routingFlags & ROUTE_ENCRYPTED) != 0;
     if (packet.channelSlot > 0 && packet.channelSlot <= channels.count()) {
         message.channel = channels.at(packet.channelSlot - 1).name;
@@ -1500,6 +1504,27 @@ bool RealMeshNode::probeNeighbours() {
 const std::vector<ProbeResult>& RealMeshNode::lastProbeResults() const {
     static const std::vector<ProbeResult> none;
     return router ? router->getProbeResults() : none;
+}
+
+void RealMeshNode::prepareRestart() {
+    if (router && isBackbone() && router->nameRegistryDue(millis() + RM_NAME_REFRESH_SAVE_MS)) saveNameRegistry();
+}
+
+void RealMeshNode::loadNameRegistry() {
+    Preferences prefs;
+    if (!prefs.begin("rmnames", true)) return;
+    size_t kept = router->loadNameRegistry(prefs.getString("list", ""));
+    prefs.end();
+    if (kept) logEvent("INFO", "Name registry: " + String(kept) + " names kept from before the restart");
+}
+
+void RealMeshNode::saveNameRegistry() {
+    Preferences prefs;
+    if (prefs.begin("rmnames", false)) {
+        prefs.putString("list", router->saveNameRegistry());
+        prefs.end();
+    }
+    router->nameRegistrySaved(millis());   // even on failure: don't retry every loop
 }
 
 void RealMeshNode::loadStaticRoutes() {

@@ -38,7 +38,7 @@ public:
         const NodeAddress& source,
         const NodeAddress& destination,
         const String& message,
-        MessagePriority priority = PRIORITY_DIRECT,
+        uint8_t priority = PRIORITY_DIRECT,
         bool encrypted = false
     );
     

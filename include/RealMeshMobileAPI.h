@@ -70,7 +70,7 @@ public:
     String processJsonCommand(const String& jsonStr);
     String getStatus();
     String getNodes(size_t offset = 0);   // one page of nodes, closest first
-    String sendMessage(const String& address, const String& message);
+    String sendMessage(const String& address, const String& message, uint8_t priority = PRIORITY_DIRECT);
     String getNetworkStats();
     String controlLED(const JsonDocument& doc);
     String controlDisplay(const JsonDocument& doc);

@@ -47,7 +47,7 @@ void controlWiFi(const String& args);
 void controlBluetooth(const String& args);
 void controlLED(const String& args);
 void controlScreen(const String& args);
-void sendMessage(const String& args);
+void sendMessage(const String& args, uint8_t priority = PRIORITY_DIRECT);
 void broadcastMessage(const String& message);
 void scanNetwork();
 void controlPin(const String& args);
@@ -374,6 +374,7 @@ void setup() {
   Serial.println("  help      - Show available commands");
   Serial.println("  status    - Show node status");
   Serial.println("  send <addr> <msg> - Send message (use 'svet' for public)");
+  Serial.println("  important <addr> <msg> - Direct message that goes ahead of others");
   Serial.println("  trace <addr>     - Show the path to a node and the signal on each hop");
   Serial.println("  broadcast <msg>   - Send to public channel");
   Serial.println("  scan      - Scan for nodes");
@@ -529,6 +530,8 @@ void processCommand(const String& command) {
     controlScreen(args);
   } else if (cmd == "send") {
     sendMessage(args);
+  } else if (cmd == "important") {
+    sendMessage(args, PRIORITY_IMPORTANT);
   } else if (cmd == "broadcast") {
     broadcastMessage(args);
   } else if (cmd == "trace") {
@@ -769,6 +772,7 @@ void showHelp() {
   Serial.println("");
   Serial.println("Messaging:");
   Serial.println("  send <addr> <msg> - Send message (use 'svet' for public)");
+  Serial.println("  important <addr> <msg> - Direct message that goes ahead of others");
   Serial.println("  broadcast <msg>   - Send to public channel");
   Serial.println("");
   Serial.println("Network:");
@@ -808,7 +812,7 @@ void showStatus() {
   }
 }
 
-void sendMessage(const String& args) {
+void sendMessage(const String& args, uint8_t priority) {
   int spaceIndex = args.indexOf(' ');
   if (spaceIndex <= 0) {
     Serial.println("Usage: send <address> <message>");
@@ -820,7 +824,7 @@ void sendMessage(const String& args) {
   String message = args.substring(spaceIndex + 1);
   
   if (meshNode) {
-    uint32_t id = meshNode->sendMessage(address, message);
+    uint32_t id = meshNode->sendMessage(address, message, priority);
     if (id) {
       if (address == "svet" || address == "@") {
         Serial.printf("📢 Public message %08x queued (svet)\n", id);
@@ -1264,6 +1268,7 @@ void rebootDevice() {
     ledManager->flashWarning(5);
   }
   delay(3000);
+  if (meshNode) meshNode->prepareRestart();
   ESP.restart();
 }
 

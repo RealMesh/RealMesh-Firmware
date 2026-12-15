@@ -237,6 +237,7 @@ void RealMeshAPI::loop() {
     // Restart asked for by the app, once its answer has gone out
     if (rebootAtMs && (int32_t)(millis() - rebootAtMs) >= 0) {
         Serial.println("Restarting as requested by the app");
+        if (meshNode) meshNode->prepareRestart();
         ESP.restart();
     }
 }
@@ -340,7 +341,14 @@ String RealMeshAPI::processJsonCommand(const String& jsonStr) {
     } else if (command == "send") {
         String address = doc["address"];
         String message = doc["message"];
-        return sendMessage(address, message);
+        // "important": true, or "priority": 64-254 (direct messages only)
+        uint8_t priority = PRIORITY_DIRECT;
+        if (doc["important"] | false) priority = PRIORITY_IMPORTANT;
+        if (doc["priority"].is<int>()) {
+            int p = doc["priority"].as<int>();
+            priority = (uint8_t)std::max<int>(PRIORITY_PUBLIC, std::min<int>(PRIORITY_USER_MAX, p));
+        }
+        return sendMessage(address, message, priority);
     } else if (command == "stats") {
         return getNetworkStats();
     } else if (command == "led") {
@@ -502,7 +510,7 @@ String RealMeshAPI::getNodes(size_t offset) {
     return createResponse(true, result);
 }
 
-String RealMeshAPI::sendMessage(const String& address, const String& message) {
+String RealMeshAPI::sendMessage(const String& address, const String& message, uint8_t priority) {
     // Supports direct messages (node@domain) or public broadcast (use "svet" or "@")
     if (!meshNode) {
         return createResponse(false, "", "Node not initialized");
@@ -512,7 +520,7 @@ String RealMeshAPI::sendMessage(const String& address, const String& message) {
         return createResponse(false, "", "Address and message required");
     }
     
-    uint32_t id = meshNode->sendMessage(address, message);
+    uint32_t id = meshNode->sendMessage(address, message, priority);
     if (!id) {
         return createResponse(false, "", "Not sent: " + meshNode->getLastSendError());
     }
@@ -526,6 +534,7 @@ String RealMeshAPI::sendMessage(const String& address, const String& message) {
     doc["to"] = isPublic ? "svet" : address;
     doc["channel"] = isPublic ? "svet" : isChannel ? address : "direct";
     doc["status"] = "queued";
+    if (!isPublic && !isChannel && priority >= PRIORITY_IMPORTANT) doc["important"] = true;
     if (!isPublic && !isChannel && RealMeshSettings::instance().encryptDirect()) {
         doc["encrypted"] = true;
         // No key yet: the node asks for it first, so delivery takes longer
@@ -562,6 +571,7 @@ String RealMeshAPI::getNetworkStats() {
     doc["heldReleased"] = stats.heldReleased;
     doc["staticRouted"] = stats.staticRouted;        // sent along a static route
     doc["nameConflicts"] = stats.nameConflicts;      // nodes told their name is taken
+    doc["prioritiesCapped"] = stats.prioritiesCapped; // backbone: other subdomains' messages lowered
     RealMeshNode::AirStats air = meshNode->getAirStats();
     if (air.noiseKnown) doc["noiseFloor"] = (int)lroundf(air.noiseFloor);   // dBm
     doc["receiveErrors"] = air.receiveErrors;
@@ -820,6 +830,8 @@ void RealMeshAPI::notifyMessageReceived(const ReceivedMessage& message) {
     // "svet", "direct" or "#name" for a private channel
     doc["channel"] = !message.channel.isEmpty() ? "#" + message.channel : message.isPublic ? "svet" : "direct";
     if (message.isEmergency) doc["emergency"] = true;
+    else if (message.priority >= PRIORITY_IMPORTANT) doc["important"] = true;
+    if (!message.isEmergency) doc["priority"] = message.priority;
     if (message.isEncrypted) doc["encrypted"] = true;
     if (message.fromHistory) {
         doc["history"] = true;              // missed earlier, replayed by a backbone node

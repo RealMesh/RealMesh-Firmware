@@ -30,12 +30,18 @@ enum MessageType : uint8_t {
     MSG_PROBE_REPLY = 0x0F     // "I do, this well": to the asker, one hop
 };
 
-// Message Priority
+// Message priority (DESIGN.md "Конфигурабилни приоритети"): a number
+// 0-255, higher goes first. Protocol 4 carries the number itself; 255 is
+// reserved for SOS. Any value in between is allowed (an "important" direct
+// message, a local telemetry type); backbone nodes cap what they carry out
+// of the sender's own subdomain (RM_PRIORITY_GLOBAL_CAP).
 enum MessagePriority : uint8_t {
-    PRIORITY_EMERGENCY = 0x00,
-    PRIORITY_DIRECT = 0x01,
-    PRIORITY_PUBLIC = 0x02,
-    PRIORITY_CONTROL = 0x03
+    PRIORITY_CONTROL = 32,
+    PRIORITY_PUBLIC = 64,
+    PRIORITY_DIRECT = 128,
+    PRIORITY_IMPORTANT = 200,
+    PRIORITY_USER_MAX = 254,
+    PRIORITY_EMERGENCY = 255
 };
 
 // Routing Flags
@@ -103,7 +109,7 @@ struct __attribute__((packed)) MessageHeader {
     uint16_t sequenceNumber;     // Message sequence
     uint8_t protocolVersion;     // Protocol version
     uint8_t messageType;         // MessageType enum
-    uint8_t priority;            // MessagePriority enum
+    uint8_t priority;            // 0-255, higher first (MessagePriority)
     uint8_t routingFlags;        // RoutingFlags enum
     uint8_t hopCount;            // Current hop count
     uint8_t maxHops;             // Maximum allowed hops
@@ -186,6 +192,7 @@ struct NetworkStats {
     uint32_t routeAnswers;       // route requests we answered (for ourselves or for others)
     uint32_t staticRouted;       // first tries sent along a static route
     uint32_t nameConflicts;      // nodes told that the name they use is taken
+    uint32_t prioritiesCapped;   // backbone: other subdomains' messages lowered to RM_PRIORITY_GLOBAL_CAP
     uint32_t messagesDelivered;  // our direct messages confirmed by ACK
     uint32_t messagesFailed;     // our direct messages that got no ACK after all retries
     uint32_t heldMessages;       // backbone: messages kept for nodes out of reach

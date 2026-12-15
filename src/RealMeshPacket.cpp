@@ -172,7 +172,7 @@ MessagePacket RealMeshPacket::createDataPacket(
     const NodeAddress& source,
     const NodeAddress& destination,  
     const String& message,
-    MessagePriority priority,
+    uint8_t priority,
     bool encrypted
 ) {
     MessagePacket packet = {};

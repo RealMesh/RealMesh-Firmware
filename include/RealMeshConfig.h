@@ -95,6 +95,8 @@
 #define RM_MESSAGE_MAX_AGE         600000   // 10 minutes
 #define RM_NAME_CONFLICT_TIMEOUT   259200000 // 72 hours: a silent node keeps its name this long
 #define RM_NAME_REGISTRY_SIZE      64       // backbone: names (and their owners' UUIDs) remembered
+#define RM_NAME_SAVE_GAP_MS        60000UL     // backbone: save the name registry a minute after a change
+#define RM_NAME_REFRESH_SAVE_MS    3600000UL   // ...or an hour after holders were only heard again
 #define RM_NAME_NOTICE_GAP_MS      600000   // one "name taken" notice per node per 10 minutes
 // "Who hears me?" (MSG_PROBE): neighbours answer in random slots
 #define RM_PROBE_MIN_SLOTS         6        // answer slots in one round...
@@ -175,6 +177,10 @@
 #define RM_QUEUE_PUBLIC_SIZE       5
 #define RM_QUEUE_CONTROL_SIZE      15
 #define RM_QUEUE_RELAY_SIZE        10
+// Priorities (RealMeshTypes.h): a backbone node carrying a message out of
+// its sender's subdomain lowers anything above this to it ("пеглање"), so
+// local high priorities don't crowd the shared network. SOS is never lowered.
+#define RM_PRIORITY_GLOBAL_CAP     128
 
 // Duplicate detection (flooded packets seen from several neighbours)
 #define RM_SEEN_CACHE_SIZE         64
@@ -211,7 +217,7 @@
 #define RM_DEBUG_MESSAGES          1
 
 // Version Information
-#define RM_PROTOCOL_VERSION        3        // 3: 18-byte header, CRC over whole packet, long messages in parts
-#define RM_FIRMWARE_VERSION        "0.7.0"
+#define RM_PROTOCOL_VERSION        4        // 4: priority byte is a number 0-255 (3: 18-byte header, CRC over whole packet, long messages in parts)
+#define RM_FIRMWARE_VERSION        "0.8.0"
 
 #endif // REALMESH_CONFIG_H

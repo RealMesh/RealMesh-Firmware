@@ -94,7 +94,10 @@ public:
     // (too long, invalid address).
     // encrypted: only the destination can read it (see RealMeshKeys.h). If
     // we don't have its key yet the message waits while we ask for it.
-    uint32_t sendDirectMessage(const NodeAddress& destination, const String& message, bool encrypted = false);
+    // priority: 0-255, higher first (MessagePriority); kept between
+    // PRIORITY_PUBLIC and PRIORITY_USER_MAX (255 is SOS only)
+    uint32_t sendDirectMessage(const NodeAddress& destination, const String& message, bool encrypted = false,
+                               uint8_t priority = PRIORITY_DIRECT);
     uint32_t sendPublicMessage(const String& message);
     // Private channel (RealMeshChannels.h): goes to the whole network, only
     // nodes with the channel's key can read it. 0 if the channel is unknown.
@@ -132,6 +135,16 @@ public:
     void setNameConflictCallback(OnNameConflict callback) { nameConflictCallback = callback; }
     size_t getNameRegistrySize() const { return names.size(); }
     bool isNameTaken() const { return nameTaken; }
+    // Backbone nodes keep the registry across restarts. Due a minute after
+    // a name was added or freed, or an hour after holders were only heard
+    // again (to spare the flash).
+    String saveNameRegistry() const { return names.serialize(nowMs()); }
+    size_t loadNameRegistry(const String& text) { return names.deserialize(text, nowMs()); }
+    bool nameRegistryDue(uint32_t now) const {
+        if (names.changed()) return now - lastNamesSave >= RM_NAME_SAVE_GAP_MS;
+        return names.touched() && now - lastNamesSave >= RM_NAME_REFRESH_SAVE_MS;
+    }
+    void nameRegistrySaved(uint32_t now) { names.markSaved(); lastNamesSave = now; }
 
     // Static routes (RealMeshStaticRoutes.h), used when nothing was learned
     void setStaticRoutes(RealMeshStaticRoutes* routes) { staticRoutes = routes; }
@@ -300,7 +313,7 @@ private:
     std::vector<PartGroup> partGroups;
     uint16_t nextPartGroup = 0;
     std::vector<MessagePacket> buildPackets(const NodeAddress& destination, const String& message,
-                                            MessagePriority priority, bool encrypted);
+                                            uint8_t priority, bool encrypted);
     uint32_t sendPackets(std::vector<MessagePacket>& packets, bool trackDelivery);
     bool sealPacket(MessagePacket& packet) const;
 
@@ -395,6 +408,8 @@ private:
     void sendNameConflict(const MessagePacket& offending, const NodeUUID& holder, uint32_t holderAgeMs, uint32_t now);
     bool handleNameConflict(const MessagePacket& packet);   // true: it was meant for us
     bool nameTaken = false;
+    uint32_t lastNamesSave = 0;
+    static uint32_t nowMs() { return millis(); }
 
     // Static routes
     RealMeshStaticRoutes* staticRoutes = nullptr;

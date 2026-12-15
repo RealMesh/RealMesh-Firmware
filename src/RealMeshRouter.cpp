@@ -513,6 +513,14 @@ bool RealMeshRouter::queueRelay(const MessagePacket& packet, int16_t rssi, float
 
     MessagePacket forward = packet;
     forward.header.hopCount++;
+    // DESIGN.md "пеглање": high local priorities stay local. A backbone node
+    // carrying someone else's subdomain's message lowers it to the global cap.
+    if (isBackbone() && forward.header.priority != PRIORITY_EMERGENCY &&
+        forward.header.priority > RM_PRIORITY_GLOBAL_CAP &&
+        !forward.source.subdomain.equalsIgnoreCase(ownAddress.subdomain)) {
+        forward.header.priority = RM_PRIORITY_GLOBAL_CAP;
+        stats.prioritiesCapped++;
+    }
 
     if (!isBroadcast(forward)) {
         RoutingEntry* route = findRoute(forward.destination);
@@ -647,7 +655,11 @@ void RealMeshRouter::processHeld(uint32_t now) {
 // Outgoing
 // ----------------------------------------------------------------------------
 
-uint32_t RealMeshRouter::sendDirectMessage(const NodeAddress& destination, const String& message, bool encrypted) {
+uint32_t RealMeshRouter::sendDirectMessage(const NodeAddress& destination, const String& message, bool encrypted,
+                                           uint8_t priority) {
+    // 255 is SOS only, and a message is never below system traffic
+    if (priority > PRIORITY_USER_MAX) priority = PRIORITY_USER_MAX;
+    if (priority < PRIORITY_PUBLIC) priority = PRIORITY_PUBLIC;
     if (!destination.isValid() || destination.getFullAddress() == ownAddress.getFullAddress()) {
         Serial.println("[ROUTER] Invalid destination");
         return 0;
@@ -670,7 +682,7 @@ uint32_t RealMeshRouter::sendDirectMessage(const NodeAddress& destination, const
         RoutingEntry* route = findRoute(destination);
         if (route) target.uuid = route->destination.uuid;
     }
-    std::vector<MessagePacket> packets = buildPackets(target, message, PRIORITY_DIRECT, encrypted);
+    std::vector<MessagePacket> packets = buildPackets(target, message, priority, encrypted);
     if (packets.empty()) return 0;
 
     size_t waiting = 0;
@@ -748,7 +760,7 @@ uint32_t RealMeshRouter::sendChannelMessage(const String& channel, const String&
 }
 
 std::vector<MessagePacket> RealMeshRouter::buildPackets(const NodeAddress& destination, const String& message,
-                                                        MessagePriority priority, bool encrypted) {
+                                                        uint8_t priority, bool encrypted) {
     std::vector<MessagePacket> packets;
     size_t single = singlePacketLength(destination, encrypted);
     if (message.length() <= single) {

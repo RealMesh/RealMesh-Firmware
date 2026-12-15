@@ -21,6 +21,7 @@ struct ReceivedMessage {
     String text;
     bool isPublic;         // sent to "svet" (everyone)
     bool isEmergency;
+    uint8_t priority = PRIORITY_DIRECT;  // as it arrived (a backbone may have lowered it)
     bool isEncrypted;      // only this node could read it
     String channel;        // private channel name, empty for svet and direct
     uint8_t hops;          // 1 = heard straight from the sender
@@ -75,7 +76,9 @@ public:
     
     // Messaging interface. Each returns the message ID (0 = refused).
     // "svet" or "@" as target sends to everyone, "#name" to a private channel.
-    uint32_t sendMessage(const String& targetAddress, const String& message);
+    // priority applies to direct messages (PRIORITY_DIRECT, or e.g.
+    // PRIORITY_IMPORTANT); public and channel messages go at PRIORITY_PUBLIC
+    uint32_t sendMessage(const String& targetAddress, const String& message, uint8_t priority = PRIORITY_DIRECT);
     uint32_t sendPublicMessage(const String& message);
     uint32_t sendEmergencyMessage(const String& message, uint8_t repeats = 0);
     // Traceroute to name@subdomain. Returns the trace ID, or 0 (see getLastSendError)
@@ -143,6 +146,8 @@ public:
     bool addStaticRoute(const String& pattern, const String& via);
     bool removeStaticRoute(const String& pattern);
     void clearStaticRoutes();
+    // Saves what must survive a restart (a backbone node's name registry)
+    void prepareRestart();
     bool addAdmin(const String& address);
     bool removeAdmin(const String& address);
     uint16_t sendAdminCommand(const String& targetAddress, const String& command);
@@ -224,6 +229,8 @@ private:
     void saveBlocked();
     RealMeshStaticRoutes staticRoutes;
     void loadStaticRoutes();
+    void loadNameRegistry();
+    void saveNameRegistry();
     void saveStaticRoutes();
     OnProbeDone probeDoneCallback;
     NameTakenInfo nameTakenInfo;

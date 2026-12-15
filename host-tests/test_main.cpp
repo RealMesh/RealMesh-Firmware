@@ -200,9 +200,12 @@ static void testDutyCycleBudget() {
 // Transmit queue
 // ---------------------------------------------------------------------------
 
-static TxEntry entryWith(MessagePriority priority, uint32_t key, uint32_t queuedAt, bool relay = false) {
+// System traffic (ACKs and the like) is anything but MSG_DATA; the helper
+// makes PRIORITY_CONTROL entries ACKs, the rest data
+static TxEntry entryWith(uint8_t priority, uint32_t key, uint32_t queuedAt, bool relay = false) {
     TxEntry e = {};
     e.packet.header.priority = priority;
+    e.packet.header.messageType = priority == PRIORITY_CONTROL ? MSG_ACK : MSG_DATA;
     e.key = key;
     e.queuedAt = queuedAt;
     e.notBefore = queuedAt;
@@ -271,6 +274,7 @@ struct SimNode {
     std::vector<bool> inboxEncrypted;
     std::vector<uint32_t> inboxIds;
     std::vector<int> inboxAgeMin;    // -1 = live, else replayed this many minutes late
+    std::vector<uint8_t> inboxPriority;
     std::vector<std::pair<String, RealMeshRouter::KeyEvent>> keyEvents;
     bool online = true;
 };
@@ -356,6 +360,7 @@ struct Sim {
                 raw->inboxChannel.push_back(p.channelSlot);
                 raw->inboxEncrypted.push_back((p.header.routingFlags & ROUTE_ENCRYPTED) != 0);
                 raw->inboxIds.push_back(p.header.messageId);
+                raw->inboxPriority.push_back(p.header.priority);
                 raw->inboxAgeMin.push_back((p.header.routingFlags & ROUTE_HISTORY)
                     ? (int)(p.header.pathHistory[0] | (p.header.pathHistory[1] << 8)) : -1);
             },
@@ -1662,6 +1667,7 @@ static void testTelemetry() {
 
 #include "test_stress.h"
 #include "test_v07.h"
+#include "test_v08.h"
 
 static void testNoiseFloor() {
     RealMeshNoiseFloor nf;
@@ -1680,7 +1686,12 @@ static void testNoiseFloor() {
 
 int main() {
     testNoiseFloor();
-    // RM_V07_ONLY=1 runs just the 0.7.0 tests
+    // RM_V08_ONLY=1 and RM_V07_ONLY=1 run just that version's tests
+    if (getenv("RM_V08_ONLY")) {
+        runV08Tests();
+        printf("%d checks, %d failures\n", checks, failures);
+        return failures ? 1 : 0;
+    }
     if (getenv("RM_V07_ONLY")) {
         runV07Tests();
         printf("%d checks, %d failures\n", checks, failures);
@@ -1744,6 +1755,7 @@ int main() {
     testMqttTopics();
     testTelemetry();
     runV07Tests();
+    runV08Tests();
     runStressTests();
 
     printf("%d checks, %d failures\n", checks, failures);
