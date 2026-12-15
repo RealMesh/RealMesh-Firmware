@@ -16,7 +16,7 @@ ALL = set(hw_test.ORDER)
 
 
 def run_fake(names=ALL, **faults):
-    firmware = faults.pop("firmware", "0.14.0")
+    firmware = faults.pop("firmware", "0.15.0")
     mesh = FakeMesh(firmware=firmware, **faults)
     pa, pb = mesh.port("ana", "test"), mesh.port("mika", "test")
     log = os.path.join(tempfile.mkdtemp(), "console.log")
@@ -119,6 +119,26 @@ class Faults(unittest.TestCase):
 
     def test_quick_list_lost_on_restart(self):
         self.assertIn("quick messages", self.check_fails("restart", quick_not_kept=True))
+
+    def test_waypoint_lost(self):
+        self.assertIn("waypoint at B", self.check_fails("waypoint", wp_lost=True))
+
+    def test_waypoint_deletion_lost(self):
+        self.assertIn("deletion", self.check_fails("waypoint", wp_no_delete=True))
+
+    def test_neighbour_answer_missing(self):
+        self.assertIn("neighbour list", self.check_fails("nbinfo", nb_silent=True))
+
+    def test_neighbour_question_answered_twice(self):
+        self.assertIn("twice", self.check_fails("nbinfo", nb_no_guard=True))
+
+    def test_v15_tests_skip_on_older_firmware(self):
+        results = run_fake({"waypoint", "nbinfo"}, firmware="0.14.0")
+        self.assertEqual(results["waypoint"]["state"], "SKIP")
+        self.assertEqual(results["nbinfo"]["state"], "SKIP")
+
+    def test_waypoint_lost_on_restart(self):
+        self.assertIn("waypoint was not kept", self.check_fails("restart", wp_not_kept=True))
 
     def test_no_mesh_time(self):
         results = run_fake({"restart", "mesh_time"}, no_mesh_time=True)

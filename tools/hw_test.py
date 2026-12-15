@@ -495,6 +495,98 @@ def t_quick(a, b, notes):
             a.api("setQuickMessages", texts=before.get("texts"))
 
 
+@test("waypoint", "waypoints: sent to svet and directly, moved, refused when wrong, deleted")
+def t_waypoint(a, b, notes):
+    needs(a, (0, 15, 0), "waypoints")
+    needs(b, (0, 15, 0), "waypoints")
+    made = []
+
+    def is_wp(wid, deleted=False):
+        return lambda e: (e.get("type") == "waypoint" and e.get("author") == a.address and e.get("id") == wid
+                          and bool(e.get("deleted")) == deleted)
+
+    try:
+        for bad, why in ((dict(lat=91, lon=19, name="x"), "latitude 91"), (dict(lat=45, lon=181, name="x"), "longitude 181"),
+                         (dict(lat=45, lon=19, name=""), "an empty name"), (dict(lat=45, lon=19, name="a;b"), "a name with ';'"),
+                         (dict(lat=45, lon=19, name="n" * 31), "a 31-byte name"),
+                         (dict(lat=45, lon=19, name="x", note="o" * 101), "a 101-byte note"),
+                         (dict(lat=0, lon=0, name="x"), "position 0, 0")):
+            expect(not a.api("sendWaypoint", **bad).get("success"), f"{why} was taken")
+        name = "hw Код моста " + word()[:6]
+        since_b = b.mark()
+        sent = a.ok("sendWaypoint", lat=45.2671234, lon=19.8330567, name=name, note="Ponesi vodu; ima mesta", icon="f")
+        w = sent.get("waypoint") or {}
+        wid = w.get("id")
+        expect(wid, f"no waypoint in the answer: {sent}")
+        made.append(wid)
+        ev = b.wait_event("the waypoint at B", is_wp(wid), 120, since_b)
+        expect(abs(ev.get("lat", 0) - 45.2671234) < 2e-7 and abs(ev.get("lon", 0) - 19.8330567) < 2e-7,
+               f"position changed on the way: {ev.get('lat')}, {ev.get('lon')}")
+        expect(ev.get("name") == name and ev.get("note") == "Ponesi vodu; ima mesta" and ev.get("icon") == "f",
+               f"name, note or icon changed: {ev}")
+        listed = [p for p in b.ok("waypoints").get("waypoints", []) if p.get("author") == a.address and p.get("id") == wid]
+        expect(listed, "B does not list the waypoint")
+        # Moved: the same id with a new place
+        since_b = b.mark()
+        a.ok("sendWaypoint", id=wid, lat=45.25, lon=19.85, name=name)
+        ev = b.wait_event("the moved waypoint at B", is_wp(wid), 120, since_b)
+        expect(abs(ev.get("lat", 0) - 45.25) < 2e-7, f"B did not move the waypoint: {ev.get('lat')}")
+        kept = [p for p in b.ok("waypoints").get("waypoints", []) if p.get("author") == a.address and p.get("id") == wid]
+        expect(len(kept) == 1, f"B keeps {len(kept)} copies of the moved waypoint")
+        # Directly to B only
+        since_b = b.mark()
+        direct = a.ok("sendWaypoint", lat=44.8, lon=20.46, name="hw samo tebi", to=b.address).get("waypoint") or {}
+        made.append(direct.get("id"))
+        ev = b.wait_event("the direct waypoint at B", is_wp(direct.get("id")), 120, since_b)
+        expect(ev.get("to") == b.address, f"a direct waypoint arrived as sent to {ev.get('to')!r}")
+        # Deleted
+        since_b = b.mark()
+        a.ok("deleteWaypoint", id=wid)
+        made.remove(wid)
+        b.wait_event("the deletion at B", is_wp(wid, deleted=True), 120, since_b)
+        gone = [p for p in b.ok("waypoints").get("waypoints", []) if p.get("author") == a.address and p.get("id") == wid]
+        expect(not gone, "B still lists the deleted waypoint")
+        expect(not a.api("deleteWaypoint", id=wid).get("success"), "a deleted waypoint was deleted again")
+        notes.append("sent, moved, sent directly and deleted")
+    finally:
+        for wid in made:
+            if wid:
+                a.api("deleteWaypoint", id=wid)
+
+
+@test("nbinfo", "neighbour info: B tells A which nodes it hears, and not twice a minute")
+def t_nbinfo(a, b, notes):
+    needs(a, (0, 15, 0), "neighbour info")
+    needs(b, (0, 15, 0), "neighbour info")
+    own = b.ok("neighbourInfo")
+    if not own.get("on"):
+        b.ok("neighbourInfo", on=True)
+    try:
+        expect(any(n.get("address") == a.address for n in own.get("neighbours", [])),
+               f"B's own list lacks A: {own.get('neighbours')}")
+        since = a.mark()
+        r = a.api("askNeighbours", address=b.address)
+        if not r.get("success"):
+            raise TestError(f"askNeighbours refused: {r.get('error')}")
+        ev = a.wait_event("B's neighbour list", lambda e: e.get("type") == "neighbours" and e.get("from") == b.address,
+                          120, since)
+        mine = [n for n in ev.get("neighbours", []) if n.get("address") == a.address]
+        expect(mine, f"B's answer lacks A: {ev.get('neighbours')}")
+        notes.append(f"B hears A with SNR {mine[0].get('snr')} dB")
+        # A second question right away gets no answer
+        refused = b.ok("neighbourInfo").get("refused", 0)
+        a.ok("askNeighbours", address=b.address)
+        b.sleep(3)
+        deadline = time.time() + 60
+        while time.time() < deadline and b.ok("neighbourInfo").get("refused", 0) <= refused:
+            b.sleep(3)
+        expect(b.ok("neighbourInfo").get("refused", 0) > refused, "B answered the same question twice within a minute")
+        # Turning answers off is kept
+        expect(b.ok("neighbourInfo", on=False).get("on") is False, "B did not turn answering off")
+    finally:
+        b.api("neighbourInfo", on=bool(own.get("on", True)))
+
+
 @test("probe", "'who hears me?' finds the other node")
 def t_probe(a, b, notes):
     since = a.mark()
@@ -644,7 +736,7 @@ def t_mesh_time(a, b, notes):
     notes.append("B got the time from A, stratum 2")
 
 
-@test("restart", "B restarts; board posts, priorities, quick messages and its name survive", slow=True)
+@test("restart", "B restarts; board posts, priorities, quick messages, waypoints and its name survive", slow=True)
 def t_restart(a, b, notes):
     board = b.ok("board")
     b.ok("setBoard", enabled=True, language="en")
@@ -656,6 +748,10 @@ def t_restart(a, b, notes):
         quick_before = b.ok("quickMessages")
         quick = ["hwkeep " + word(), "drugi"]
         b.ok("setQuickMessages", texts=quick)
+    has_wp = version_tuple(b.status.get("firmware")) >= (0, 15, 0)
+    if has_wp:
+        kept_wp = (b.ok("sendWaypoint", lat=44.0123456, lon=20.9876543, name="hwkeep " + word()[:6]).get("waypoint")
+                   or {})
     address = b.address
     b.restart()
     expect(b.address == address, f"B came back as {b.address}, was {address}")
@@ -669,6 +765,11 @@ def t_restart(a, b, notes):
             b.api("setQuickMessages", reset=True)
         else:
             b.api("setQuickMessages", texts=quick_before.get("texts"))
+    if has_wp:
+        back = [p for p in b.ok("waypoints").get("waypoints", [])
+                if p.get("author") == b.address and p.get("id") == kept_wp.get("id")]
+        b.api("deleteWaypoint", id=kept_wp.get("id"))
+        expect(back and abs(back[0].get("lat", 0) - 44.0123456) < 2e-7, "the waypoint was not kept across the restart")
     t = b.ok("time")
     # The time isn't kept across a restart; B may already have it again from A
     expect(not t.get("valid") or t.get("source") == "mesh", f"B has time from {t.get('source')} right after a restart: {t}")
@@ -686,7 +787,7 @@ def t_sos(a, b, notes):
 
 
 ORDER = ["status", "neighbours", "direct", "long", "unicode", "important", "public", "channel", "encryption",
-         "priorities", "quick", "probe", "trace", "range", "admin", "block", "board", "archive", "time",
+         "priorities", "quick", "waypoint", "nbinfo", "probe", "trace", "range", "admin", "block", "board", "archive", "time",
          "restart", "mesh_time", "sos"]
 
 

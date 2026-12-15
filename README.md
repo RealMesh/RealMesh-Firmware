@@ -504,6 +504,24 @@ destination, or a neighbour heard lately (a lossy link), gets no notice.
 
 `stats` adds `prioritiesCapped`, `routesLostSent` and `routesLostHeard`.
 
+## New in 0.15.0
+
+**Waypoints and neighbour info.** Still protocol 4; older nodes ignore both.
+
+- Waypoints: a named place (name up to 30 bytes, note up to 100, optional
+  icon letter and expiry) sent to `svet`, a private channel or one node.
+  Sending again with the same id moves it; deleting tells everyone who got it.
+  Each node keeps up to 32 (8 of its own) in flash; expired ones drop out
+- Neighbour info: ask any node which nodes it hears directly. It answers with
+  up to 16 neighbours (SNR, RSSI, minutes since heard), at most once a minute
+  per asker, and only to direct questions. Answering can be turned off
+- CLI `wp` (list, `add <lat> <lon> <name> [| note]`, `del <id>`) and `nb`
+  (`<address>`, `on`, `off`, nothing for the node's own list)
+- BLE `waypoints`, `sendWaypoint`, `deleteWaypoint`, `askNeighbours`,
+  `neighbourInfo`; events `waypoint` (with `deleted`) and `neighbours`
+- `hw_test.py` gained the `waypoint` and `nbinfo` tests; `restart` checks that
+  waypoints are kept
+
 ## New in 0.14.0
 
 **A node you can use without a phone.** Still protocol 4.

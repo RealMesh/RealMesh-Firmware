@@ -2,7 +2,7 @@
 
 Used by tools/test_hw_test.py (and `hw_test.py --fake`) to check the hardware
 test script itself without hardware. The answers copy the shapes that
-src/RealMeshMobileAPI.cpp and src/main.cpp print (firmware 0.14.0); the radio
+src/RealMeshMobileAPI.cpp and src/main.cpp print (firmware 0.15.0); the radio
 is perfect and instant. Faults can be switched on to check that the script
 notices them.
 """
@@ -68,6 +68,11 @@ class FakeNode:
         self.quick_defaults = ["OK", "Stizem uskoro", "Gde si?", "Sve je u redu", "Javi se kad mozes",
                                "Treba mi pomoc", "Kasnim malo", "Hvala!"]
         self.quick = list(self.quick_defaults)
+        self.waypoints = {}   # (author, id) -> dict
+        self.nb_on = True
+        self.nb_asked = {}    # asker -> time
+        self.nb_answered = 0
+        self.nb_refused = 0
 
     # -- output --------------------------------------------------------------
 
@@ -190,6 +195,10 @@ class FakeNode:
                 self.prio = new
             return self.answer(True, dict(self.prio, default=self.prio == self.defaults, important=200, min=1, max=254,
                                           directMin=64, capMin=64, capMax=254, capped=0))
+        if command in ("waypoints", "sendWaypoint", "deleteWaypoint"):
+            return self.waypoint_command(command, d)
+        if command in ("neighbourInfo", "askNeighbours"):
+            return self.neighbour_command(command, d)
         if command in ("quickMessages", "setQuickMessages", "sendQuick"):
             return self.quick_command(command, d)
         if command == "probe":
@@ -264,12 +273,103 @@ class FakeNode:
             self.time = None
             if self.mesh.quick_not_kept:
                 self.quick = list(self.quick_defaults)
+            if self.mesh.wp_not_kept:
+                self.waypoints = {}
             self.print("=== RealMesh Node Starting ===")
             self.events = False
             self.echo = True
             self.print("=== RealMesh Node Ready ===")
             return
         return self.answer(False, error="Unknown command: " + command)
+
+    # -- waypoints and neighbour info (0.15.0) ---------------------------------
+
+    def waypoint_command(self, command, d):
+        if command == "sendWaypoint":
+            lat, lon = d.get("lat"), d.get("lon")
+            if not isinstance(lat, (int, float)) or not -90 <= lat <= 90:
+                return self.answer(False, error="lat must be a number from -90 to 90")
+            if not isinstance(lon, (int, float)) or not -180 <= lon <= 180:
+                return self.answer(False, error="lon must be a number from -180 to 180")
+            name, note = str(d.get("name", "")).strip(), str(d.get("note", "")).strip()
+            if lat == 0 and lon == 0:
+                return self.answer(False, error="No position (0, 0)")
+            if not name:
+                return self.answer(False, error="A waypoint needs a name")
+            if len(name.encode()) > 30:
+                return self.answer(False, error="Name longer than 30 bytes")
+            if ";" in name:
+                return self.answer(False, error="Name cannot hold ';'")
+            if len(note.encode()) > 100:
+                return self.answer(False, error="Note longer than 100 bytes")
+            wid = d.get("id") or (max([k[1] for k in self.waypoints if k[0] == self.address] or [0]) + 1)
+            mine = [k for k in self.waypoints if k[0] == self.address]
+            if (self.address, wid) not in self.waypoints and len(mine) >= 8:
+                return self.answer(False, error="At most 8 own waypoints: delete one first")
+            w = dict(id=wid, author=self.address, lat=round(lat, 7), lon=round(lon, 7), name=name, note=note,
+                     icon=d.get("icon", "-"), expires=0, to=d.get("to", ""), ageSec=0)
+            self.waypoints[(self.address, wid)] = w
+            mid = self.new_id()
+            self.answer(True, dict(messageId=mid, waypoint=w))
+            self.event(dict(w, type="waypoint", deleted=False, timestamp=1))
+            if not self.mesh.wp_lost:
+                other = self.mesh.other(self)
+                got = dict(w, to=w["to"] if w["to"] else "")
+                if w["to"] == other.address:
+                    got["to"] = other.address
+                other.got_waypoint(got, deleted=False)
+            return
+        if command == "deleteWaypoint":
+            key = (self.address, d.get("id"))
+            if key not in self.waypoints:
+                return self.answer(False, error="No own waypoint with that id")
+            w = self.waypoints.pop(key)
+            self.answer(True, dict(messageId=self.new_id(), id=d.get("id")))
+            self.event(dict(w, type="waypoint", deleted=True, timestamp=1))
+            if not self.mesh.wp_no_delete:
+                self.mesh.other(self).got_waypoint(w, deleted=True)
+            return
+        return self.answer(True, dict(waypoints=list(self.waypoints.values()), max=32, maxOwn=8, maxName=30,
+                                      maxNote=100))
+
+    def got_waypoint(self, w, deleted):
+        key = (w["author"], w["id"])
+        if deleted:
+            if self.waypoints.pop(key, None) is None:
+                return
+        else:
+            self.waypoints[key] = dict(w)
+        self.event(dict(w, type="waypoint", deleted=deleted, timestamp=1))
+
+    def own_neighbours(self):
+        other = self.mesh.other(self)
+        return dict(backbone=False, neighbours=[dict(address=other.address, snr=7.5, rssi=-80, ageMin=0)])
+
+    def neighbour_command(self, command, d):
+        if command == "askNeighbours":
+            address = d.get("address", "")
+            if "@" not in address:
+                return self.answer(False, error="invalid address, use name@subdomain")
+            self.answer(True, dict(messageId=self.new_id(), address=address))
+            other = self.mesh.other(self)
+            if address == other.address:
+                other.neighbour_question(self)
+            return
+        if isinstance(d.get("on"), bool):
+            self.nb_on = d["on"]
+        return self.answer(True, dict(self.own_neighbours(), on=self.nb_on, answered=self.nb_answered,
+                                      refused=self.nb_refused))
+
+    def neighbour_question(self, asker):
+        now = time.time()
+        if not self.nb_on or (asker.address in self.nb_asked and now - self.nb_asked[asker.address] < 60
+                              and not self.mesh.nb_no_guard):
+            self.nb_refused += 1
+            return
+        self.nb_asked[asker.address] = now
+        self.nb_answered += 1
+        if not self.mesh.nb_silent:
+            asker.event(dict(self.own_neighbours(), type="neighbours", **{"from": self.address}, timestamp=1))
 
     def quick_command(self, command, d):
         if command == "setQuickMessages":
@@ -372,7 +472,7 @@ class FakeNode:
 
 
 class FakeMesh:
-    def __init__(self, firmware="0.14.0", speed=0.02, **faults):
+    def __init__(self, firmware="0.15.0", speed=0.02, **faults):
         self.firmware = firmware
         self.speed = speed
         self.nodes = {}
@@ -392,6 +492,11 @@ class FakeMesh:
         self.quick_no_event = faults.get("quick_no_event", False)
         self.quick_lost = faults.get("quick_lost", False)
         self.quick_not_kept = faults.get("quick_not_kept", False)
+        self.wp_lost = faults.get("wp_lost", False)
+        self.wp_not_kept = faults.get("wp_not_kept", False)
+        self.wp_no_delete = faults.get("wp_no_delete", False)
+        self.nb_silent = faults.get("nb_silent", False)
+        self.nb_no_guard = faults.get("nb_no_guard", False)
 
     def port(self, name, sub):
         n = FakeNode(self, name, sub)
