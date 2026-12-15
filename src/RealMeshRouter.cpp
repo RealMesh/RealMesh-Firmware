@@ -66,6 +66,7 @@ void RealMeshRouter::loop() {
     processKeyWaits(now);
     processHeld(now);
     processLostReports(now);
+    processTimeAnswer(now);
     txQueue.dropExpired(now, RM_MESSAGE_MAX_AGE);
     pumpTxQueue(now);
 
@@ -460,6 +461,13 @@ void RealMeshRouter::handleAnnounce(const MessagePacket& packet) {
     if (packet.header.payloadLength > 2 &&
         RealMeshTelemetry::decode(packet.payload + 2, packet.header.payloadLength - 2, telemetry)) {
         rememberTelemetry(packet.source, telemetry);
+        if (telemetry.hasTime()) {
+            if (timeHeard) timeHeard(packet.source, telemetry.unixTime, telemetry.timeStratum, packet.header.hopCount + 1);
+            // Someone else told the time nearby: no need for ours
+            timeAnswerPending = false;
+        } else if (telemetry.wantsTime()) {
+            considerTimeAnswer(packet);
+        }
     }
 
     Serial.printf("[ROUTER] Announce from %s (%s, %d hops)\n",
@@ -1135,6 +1143,13 @@ bool RealMeshRouter::sendAnnounce() {
     announce.sender = ownAddress;
     announce.status = ownStatus;
     if (telemetrySource) announce.telemetry = telemetrySource();
+    if (timeSource) {
+        uint32_t utc = 0;
+        uint8_t stratum = 0;
+        if (timeSource(utc, stratum)) announce.telemetry.setTime(utc, stratum);
+        else announce.telemetry.setWantsTime(true);
+    }
+    timeAnswerPending = false;   // whoever asked hears this one
 
     MessagePacket packet = RealMeshPacket::createHeartbeatPacket(ownAddress, announce);
     packet.header.priority = priorities.announce;
@@ -2351,6 +2366,33 @@ bool RealMeshRouter::getTelemetry(const NodeAddress& node, NodeTelemetry& out, u
         }
     }
     return false;
+}
+
+// ----------------------------------------------------------------------------
+// Time for a node that asks (0.13.0)
+// ----------------------------------------------------------------------------
+
+void RealMeshRouter::considerTimeAnswer(const MessagePacket& packet) {
+    if (!timeSource || timeAnswerPending) return;
+    if (packet.header.hopCount != 0) return;   // only a node that hears us directly
+    uint32_t utc = 0;
+    uint8_t stratum = 0;
+    if (!timeSource(utc, stratum) || stratum > RM_TIME_ANSWER_MAX_STRATUM) return;
+    // Backbone nodes answer; a client only with a time straight from a phone
+    if (!isBackbone() && stratum > 1) return;
+    uint32_t now = millis();
+    if (lastAnnounce != 0 && now - lastAnnounce < RM_TIME_ANSWER_GAP_MS) return;
+    uint32_t spread = randomBelow(RM_TIME_ANSWER_SPREAD_MS);
+    timeAnswerAt = now + RM_TIME_ANSWER_DELAY_MS + spread;
+    timeAnswerPending = true;
+}
+
+void RealMeshRouter::processTimeAnswer(uint32_t now) {
+    if (!timeAnswerPending || (int32_t)(now - timeAnswerAt) < 0) return;
+    timeAnswerPending = false;
+    if (lastAnnounce != 0 && now - lastAnnounce < RM_TIME_ANSWER_GAP_MS) return;
+    timeAnswers++;
+    sendAnnounce();
 }
 
 // ----------------------------------------------------------------------------

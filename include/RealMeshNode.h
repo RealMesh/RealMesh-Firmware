@@ -6,6 +6,7 @@
 #include "RealMeshRouter.h"
 #include "RealMeshBbs.h"
 #include "RealMeshArchive.h"
+#include "RealMeshClock.h"
 #include "RealMeshPacket.h"
 #include "RealMeshSegments.h"
 #include "RealMeshAdmin.h"
@@ -180,6 +181,15 @@ public:
     static bool archiveAnnounced();   // for the announce flag
     // "on", "off", "sub", "all", "sr", "en", "clear" (CLI and admin); false: not understood
     bool archiveCommand(const String& args);
+    // Real time (RealMeshClock.h): from the phone, the CLI or the mesh.
+    // The time zone is kept in NVS ("rmtime"); the time itself is not, as
+    // the node can't count while it is off.
+    const RealMeshClock& clock() const { return clk; }
+    bool setTime(uint32_t utc, RealMeshClock::Source source = RealMeshClock::PHONE);
+    bool setTimeZone(int minutes);
+    uint32_t timeAnswersSent() const { return router ? router->getTimeAnswers() : 0; }
+    // Minutes added to the archive and board ages for the time the node was off
+    uint32_t caughtUpMinutes() const { return caughtUpMin; }
     // Saves what must survive a restart (a backbone node's name registry,
     // held messages, the board and the archive clock)
     void prepareRestart();
@@ -286,6 +296,15 @@ private:
     void saveArchiveSettings();
     void saveArchiveClock();
     bool serveArchive(const ReceivedMessage& message);   // true: an archive command, not chat
+    RealMeshClock clk;
+    bool timeCaughtUp = false;
+    uint32_t caughtUpMin = 0;
+    uint32_t arcSavedUnix = 0, arcLoadedAtMs = 0;
+    uint32_t boardSavedUnix = 0, boardLoadedAtMs = 0;
+    uint32_t timeTickAtMs = 0;
+    void loadTime();
+    void onTimeHeard(const NodeAddress& from, uint32_t utc, uint8_t stratum, uint8_t hops);
+    void timeLearnt();
     OnProbeDone probeDoneCallback;
     NameTakenInfo nameTakenInfo;
     OnNameTaken nameTakenCallback;

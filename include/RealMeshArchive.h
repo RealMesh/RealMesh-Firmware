@@ -150,6 +150,9 @@ public:
     }
 
     uint32_t clock(uint32_t nowMs) const { return baseMinute_ + (nowMs - startMs_) / 60000UL; }
+    // 0.13.0: once the node learns the real time, the minutes it was off
+    // (RealMeshClock::catchUpMinutes) are added so ages stay true
+    void advance(uint32_t minutes) { baseMinute_ += minutes; }
     uint32_t count() const { return count_; }
     size_t bytes() {
         if (!storage_) return 0;

@@ -181,6 +181,18 @@ public:
     bool getTelemetry(const NodeAddress& node, NodeTelemetry& out, uint32_t& heardMs) const;
     const std::vector<HeardTelemetry>& getHeardTelemetry() const { return heardTelemetry; }
 
+    // 0.13.0: the time in our announces (RealMeshClock.h). TimeSource gives
+    // our time and its stratum, false when we don't know it (the announce
+    // then asks for it). TimeHeard gets every time heard in an announce.
+    // A backbone node (or one set from a phone) that knows the time answers
+    // a nearby node that asks with its own announce, after a random wait,
+    // unless another node's announce with the time is heard first.
+    typedef std::function<bool(uint32_t& utc, uint8_t& stratum)> TimeSource;
+    typedef std::function<void(const NodeAddress& from, uint32_t utc, uint8_t stratum, uint8_t hops)> TimeHeard;
+    void setTimeHooks(TimeSource source, TimeHeard heard) { timeSource = source; timeHeard = heard; }
+    uint32_t getTimeAnswers() const { return timeAnswers; }
+    bool timeAnswerWaiting() const { return timeAnswerPending; }
+
     // Longest text that can be sent to this destination (longer than one
     // packet: long texts go out in parts)
     size_t maxMessageLength(const NodeAddress& destination, bool encrypted = false) const;
@@ -385,6 +397,13 @@ private:
     RandomSource randomSource;
 
     TelemetrySource telemetrySource;
+    TimeSource timeSource;
+    TimeHeard timeHeard;
+    bool timeAnswerPending = false;
+    uint32_t timeAnswerAt = 0;
+    uint32_t timeAnswers = 0;
+    void considerTimeAnswer(const MessagePacket& packet);
+    void processTimeAnswer(uint32_t now);
     std::vector<HeardTelemetry> heardTelemetry;
     void rememberTelemetry(const NodeAddress& node, const NodeTelemetry& telemetry);
 

@@ -52,6 +52,7 @@ void controlPriorities(const String& args);
 void controlFilter(const String& args);
 void controlBoard(const String& args);
 void controlArchive(const String& args);
+void controlTime(const String& args);
 void broadcastMessage(const String& message);
 void scanNetwork();
 void controlPin(const String& args);
@@ -389,6 +390,7 @@ void setup() {
   Serial.println("  filter [block|unblock <who@sub|@sub> | public|channels|traces|announces on|off | clear] - Backbone filter");
   Serial.println("  board [on|off|sr|en|days N|del N|clear] - Bulletin board others reach by direct message");
   Serial.println("  archive [on|off|sub|all|sr|en|clear|ask TEXT] - Archive of the public channel");
+  Serial.println("  time [set UNIX|tz MINUTES]  - Real time (from the phone, the mesh or here)");
   Serial.println("  trace <addr>     - Show the path to a node and the signal on each hop");
   Serial.println("  broadcast <msg>   - Send to public channel");
   Serial.println("  scan      - Scan for nodes");
@@ -554,6 +556,8 @@ void processCommand(const String& command) {
     controlBoard(args);
   } else if (cmd == "archive") {
     controlArchive(args);
+  } else if (cmd == "time") {
+    controlTime(args);
   } else if (cmd == "broadcast") {
     broadcastMessage(args);
   } else if (cmd == "trace") {
@@ -799,6 +803,7 @@ void showHelp() {
   Serial.println("  filter [block|unblock <who@sub|@sub> | public|channels|traces|announces on|off | clear] - Backbone filter");
   Serial.println("  board [on|off|sr|en|days N|del N|clear] - Bulletin board others reach by direct message");
   Serial.println("  archive [on|off|sub|all|sr|en|clear|ask TEXT] - Archive of the public channel");
+  Serial.println("  time [set UNIX|tz MINUTES]  - Real time (from the phone, the mesh or here)");
   Serial.println("  broadcast <msg>   - Send to public channel");
   Serial.println("");
   Serial.println("Network:");
@@ -1492,5 +1497,41 @@ void controlArchive(const String& args) {
   for (const auto& e : newest) {
     Serial.printf("  #%u %s (%u min)%s: %s\n", (unsigned)e.id, e.author.c_str(),
                   (unsigned)(now > e.minute ? now - e.minute : 0), e.emergency ? " SOS" : "", e.text.c_str());
+  }
+}
+
+// "time": the node's time and where it came from; "time set 1767225600"
+// sets it (seconds since 1970, UTC); "time tz 60" sets the local offset
+void controlTime(const String& args) {
+  if (!meshNode) return;
+  String a = args;
+  a.trim();
+  if (a.startsWith("set ")) {
+    String v = a.substring(4);
+    v.trim();
+    uint32_t utc = (uint32_t)strtoul(v.c_str(), nullptr, 10);
+    Serial.println(meshNode->setTime(utc, RealMeshClock::MANUAL) ? "Time set" : "Not a time after 2026 (seconds since 1970, UTC)");
+  } else if (a.startsWith("tz ")) {
+    String v = a.substring(3);
+    v.trim();
+    Serial.println(meshNode->setTimeZone(v.toInt()) ? "Time zone set" : "Time zone is minutes from UTC, -840 to 840");
+  } else if (a.length()) {
+    Serial.println("Usage: time [set UNIX|tz MINUTES]");
+    return;
+  }
+  const RealMeshClock& c = meshNode->clock();
+  uint32_t now = millis();
+  if (!c.valid()) {
+    Serial.println("Time: not known yet (the app sends it when it connects; nodes nearby share it)");
+  } else {
+    Serial.printf("Time: %s (UTC%+d min), from %s, stratum %u, set %lu min ago\n", c.text(now).c_str(), (int)c.tzMinutes,
+                  RealMeshClock::sourceName(c.source()), (unsigned)c.stratum(now), (unsigned long)(c.ageSeconds(now) / 60));
+  }
+  Serial.printf("From the phone %lu, from the mesh %lu, refused %lu, answers to nodes that asked %lu\n",
+                (unsigned long)c.fromPhone, (unsigned long)c.fromMesh, (unsigned long)c.refused,
+                (unsigned long)meshNode->timeAnswersSent());
+  if (meshNode->caughtUpMinutes()) {
+    Serial.printf("Archive and board ages moved on by %lu min for the time the node was off\n",
+                  (unsigned long)meshNode->caughtUpMinutes());
   }
 }

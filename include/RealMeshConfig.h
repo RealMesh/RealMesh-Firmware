@@ -222,6 +222,11 @@
 #define RM_HELD_SAVE_GAP_MS        30000    // held messages go to flash at most this often
 #define RM_ARCHIVE_CLOCK_SAVE_MS   (10UL * 60UL * 1000UL)   // archive clock to NVS this often
 #define RM_BOARD_SAVE_GAP_MS       10000    // the bulletin board likewise
+#define RM_TIME_SAVE_MS            (10UL * 60UL * 1000UL)   // 0.13.0: time of the last save to NVS this often
+#define RM_TIME_ANSWER_GAP_MS      (10UL * 60UL * 1000UL)   // answer "wants time" with an announce at most this often
+#define RM_TIME_ANSWER_MAX_STRATUM 4        // ...and only with a time this close to a phone
+#define RM_TIME_ANSWER_DELAY_MS    3000     // wait at least this long, plus up to RM_TIME_ANSWER_SPREAD_MS
+#define RM_TIME_ANSWER_SPREAD_MS   20000
 #define RM_LATE_ACK_MEMORY         8        // failed messages that may still be delivered later
 #define RM_MAX_PENDING_TRACES      4        // traceroutes waiting for an answer
 #define RM_SOS_HOLD_MS             3000     // hold the USR button this long for SOS
@@ -237,6 +242,6 @@
 
 // Version Information
 #define RM_PROTOCOL_VERSION        4        // 4: priority byte is a number 0-255 (3: 18-byte header, CRC over whole packet, long messages in parts)
-#define RM_FIRMWARE_VERSION        "0.12.0"
+#define RM_FIRMWARE_VERSION        "0.13.0"
 
 #endif // REALMESH_CONFIG_H

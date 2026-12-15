@@ -136,6 +136,24 @@ public:
 
     uint32_t ageMinutes(const Post& p, uint32_t now) const { return (now - p.postedAtMs) / 60000UL; }
 
+    // 0.13.0: the posts grow older by the minutes the node was off, learnt
+    // once it knows the real time. Ages are kept in milliseconds of uptime,
+    // so a post is made at most MAX_ADVANCED_AGE_MIN old; posts past the
+    // board's age limit go.
+    static const uint32_t MAX_ADVANCED_AGE_MIN = 40UL * 24UL * 60UL;
+    void advance(uint32_t minutes, uint32_t now) {
+        if (!minutes || posts_.empty()) return;
+        for (Post& p : posts_) {
+            uint32_t age = ageMinutes(p, now);
+            uint32_t target = age + minutes;
+            if (target > MAX_ADVANCED_AGE_MIN || target < age) target = MAX_ADVANCED_AGE_MIN;
+            if (target <= age) continue;
+            p.postedAtMs -= (target - age) * 60000UL;
+        }
+        changed_ = true;
+        expire(now);
+    }
+
     // Removes posts older than maxAgeDays
     void expire(uint32_t now) {
         if (!maxAgeDays) return;

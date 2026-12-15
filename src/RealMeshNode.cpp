@@ -187,6 +187,7 @@ bool RealMeshNode::begin(const String& desiredNodeId, const String& desiredSubdo
     loadBackboneFilter();
     filesReady = LittleFS.begin(true);   // the "spiffs" partition; formatted once if empty
     if (!filesReady) logEvent("WARN", "No file system: held messages, the board and the archive stay in RAM");
+    loadTime();
     loadBoard();
     loadArchive();
     loadHeld();
@@ -220,6 +221,11 @@ bool RealMeshNode::begin(const String& desiredNodeId, const String& desiredSubdo
         return upperBound ? esp_random() % upperBound : 0;
     });
     router->setTelemetrySource([]() { return RealMeshNode::ownTelemetry(); });
+    router->setTimeHooks(
+        [this](uint32_t& utc, uint8_t& stratum) { return clk.forAnnounce(millis(), utc, stratum); },
+        [this](const NodeAddress& from, uint32_t utc, uint8_t stratum, uint8_t hops) {
+            onTimeHeard(from, utc, stratum, hops);
+        });
     // Settings from the app
     router->setSpreadingFactor(radioProfileSpreadingFactor(RealMeshSettings::instance().activeRadioProfile()));
     router->setOwnStatus(RealMeshSettings::instance().stationary() ? NODE_STATIONARY : NODE_MOBILE);
@@ -251,6 +257,10 @@ void RealMeshNode::loop() {
         if (router->heldChanges() != heldSavedChanges && millis() - heldSavedAtMs > RM_HELD_SAVE_GAP_MS) saveHeld();
         if (bbs.changed() && millis() - boardSavedAtMs > RM_BOARD_SAVE_GAP_MS) saveBoard();
         if (arc.enabled && millis() - archiveClockSavedAtMs > RM_ARCHIVE_CLOCK_SAVE_MS) saveArchiveClock();
+        if (millis() - timeTickAtMs > RM_TIME_SAVE_MS) {
+            timeTickAtMs = millis();
+            clk.tick(millis());
+        }
     }
     
     // Handle state-specific processing
@@ -1648,6 +1658,7 @@ void RealMeshNode::loadBoard() {
     bbs.owner = getOwnAddress().getFullAddress();
     std::vector<uint8_t> blob;
     if (filesReady && readBlob("/bbs.bin", blob)) bbs.deserialize(blob, millis());
+    boardLoadedAtMs = millis();
     boardOn = bbs.enabled;
     if (bbs.enabled) {
         logEvent("INFO", "Bulletin board on, " + String((unsigned)bbs.posts().size()) + " posts");
@@ -1658,7 +1669,16 @@ void RealMeshNode::saveBoard() {
     boardSavedAtMs = millis();
     bbs.markSaved();
     if (!filesReady) return;
-    if (!writeBlob("/bbs.bin", bbs.serialize(millis()))) logEvent("WARN", "Could not save the board");
+    if (!writeBlob("/bbs.bin", bbs.serialize(millis()))) {
+        logEvent("WARN", "Could not save the board");
+        return;
+    }
+    // The real time of this save (0 when unknown): the ages just written are
+    // as of then, and the time since is added once the time is known again
+    Preferences prefs;
+    if (!prefs.begin("rmtime", false)) return;
+    prefs.putUInt("bbs", clk.now(millis()));
+    prefs.end();
 }
 
 bool RealMeshNode::serveBoard(const ReceivedMessage& message) {
@@ -1808,6 +1828,7 @@ void RealMeshNode::loadArchive() {
         arc.scope = prefs.getUChar("scope", 0) ? RealMeshArchive::EVERYTHING : RealMeshArchive::OWN_SUBDOMAIN;
         arc.language = prefs.getUChar("lang", 0) ? RealMeshBbs::ENGLISH : RealMeshBbs::SERBIAN;
         clock = prefs.getUInt("clock", 0);
+        arcSavedUnix = prefs.getUInt("unix", 0);
         prefs.end();
     }
     arc.ownSubdomain = getOwnAddress().subdomain;
@@ -1820,6 +1841,7 @@ void RealMeshNode::loadArchive() {
         arc.segmentBytes = 8 * 1024;
     }
     arc.begin(arcStorage, clock, millis());
+    arcLoadedAtMs = millis();
     archiveOn = arc.enabled;
     archiveClockSavedAtMs = millis();
     if (arc.enabled) logEvent("INFO", "Archive on, " + String((unsigned long)arc.count()) + " messages");
@@ -1839,6 +1861,7 @@ void RealMeshNode::saveArchiveClock() {
     Preferences prefs;
     if (!prefs.begin("rmarc", false)) return;
     prefs.putUInt("clock", arc.clock(millis()));
+    prefs.putUInt("unix", clk.now(millis()));   // 0 when the time is not known
     prefs.end();
 }
 
@@ -1983,4 +2006,66 @@ bool RealMeshNode::removeStaticRoute(const String& pattern) {
 void RealMeshNode::clearStaticRoutes() {
     staticRoutes.clear();
     saveStaticRoutes();
+}
+
+// ----------------------------------------------------------------------------
+// Real time (RealMeshClock.h)
+// ----------------------------------------------------------------------------
+
+void RealMeshNode::loadTime() {
+    Preferences prefs;
+    if (prefs.begin("rmtime", true)) {
+        clk.setTimeZone(prefs.getShort("tz", 0));
+        boardSavedUnix = prefs.getUInt("bbs", 0);
+        prefs.end();
+    }
+}
+
+bool RealMeshNode::setTime(uint32_t utc, RealMeshClock::Source source) {
+    if (!clk.set(utc, millis(), source)) return false;
+    logEvent("INFO", String("Time set from ") + RealMeshClock::sourceName(source) + ": " + clk.text(millis()));
+    timeLearnt();
+    return true;
+}
+
+bool RealMeshNode::setTimeZone(int minutes) {
+    if (!clk.setTimeZone(minutes)) return false;
+    Preferences prefs;
+    if (prefs.begin("rmtime", false)) {
+        prefs.putShort("tz", (int16_t)minutes);
+        prefs.end();
+    }
+    return true;
+}
+
+void RealMeshNode::onTimeHeard(const NodeAddress& from, uint32_t utc, uint8_t stratum, uint8_t hops) {
+    RealMeshClock::Heard h = clk.heard(utc, stratum, millis(), hops);
+    if (h == RealMeshClock::TAKEN) {
+        logEvent("INFO", "Time from " + from.getFullAddress() + ": " + clk.text(millis()));
+        timeLearnt();
+    } else if (h == RealMeshClock::TOO_FAR) {
+        logEvent("WARN", "Time from " + from.getFullAddress() + " is far from ours, not taken");
+    }
+}
+
+// The first time this boot that the time is known: the archive and the
+// board get the minutes the node was switched off
+void RealMeshNode::timeLearnt() {
+    if (timeCaughtUp) return;
+    timeCaughtUp = true;
+    uint32_t nowMs = millis();
+    uint32_t nowUnix = clk.now(nowMs);
+    uint32_t arcMissed = RealMeshClock::catchUpMinutes(arcSavedUnix, nowUnix, (nowMs - arcLoadedAtMs) / 60000UL);
+    if (arcMissed) {
+        arc.advance(arcMissed);
+        caughtUpMin = arcMissed;
+    }
+    if (arc.enabled || arcMissed) saveArchiveClock();
+    uint32_t boardMissed = RealMeshClock::catchUpMinutes(boardSavedUnix, nowUnix, (nowMs - boardLoadedAtMs) / 60000UL);
+    if (boardMissed && !bbs.posts().empty()) {
+        bbs.advance(boardMissed, nowMs);
+        saveBoard();
+    }
+    if (boardMissed > caughtUpMin) caughtUpMin = boardMissed;
+    if (caughtUpMin) logEvent("INFO", "Was off for about " + String((unsigned long)caughtUpMin) + " min: ages updated");
 }

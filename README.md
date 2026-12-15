@@ -1,6 +1,6 @@
 # RealMesh Firmware - ESP32 Implementation
 
-Firmware 0.3.0. Buttons: USR press = next screen, hold 3 s = SOS to everyone.
+Firmware 0.13.0. Buttons: USR press = next screen, hold 3 s = SOS to everyone.
 
 ESP32-S3 firmware for RealMesh mesh networking nodes with LoRa radio and e-ink display.
 
@@ -500,6 +500,30 @@ route. At most one notice per destination every 30 seconds. A silent
 destination, or a neighbour heard lately (a lossy link), gets no notice.
 
 `stats` adds `prioritiesCapped`, `routesLostSent` and `routesLostHeard`.
+
+## New in 0.13.0
+
+Still protocol 4: works with 0.8.0 to 0.12.0 nodes.
+
+**Real time on the nodes.** The board has no battery-backed clock, so a node
+learns the time from the phone (the app sends it on every connection, or
+`setTime` over BLE), from the console (`time set <unix seconds>`), or from the
+mesh. Time travels in the existing announce: a node that knows it adds 5 bytes
+(UTC seconds and a stratum, flag 32). A node that doesn't know the time sets
+flag 64 in its announce, and a backbone node (or a node set from a phone) that
+hears it directly answers with its own announce after a random 3-23 s, unless
+it hears someone else answer first, and at most once per 10 minutes.
+
+- Stratum is how far the time is from a phone: 1 when set from a phone or the
+  console, +1 per hop and +1 per day since it was set, so fresh time wins.
+- A node takes mesh time only with a better stratum, and won't let the mesh move
+  its clock by more than an hour unless its own time is a week old.
+- The time itself isn't kept across a restart, but the moment of the last save
+  is: when the node learns the time again, the bulletin board and the archive
+  catch up for the time it was switched off (posts expire on time).
+- `time` on the console shows the time, source, stratum and counters; `time tz
+  60` sets the local offset in minutes. BLE: `time`, `setTime` (`unix`, `tz`);
+  `status` has `unix`, and nodes in the network list have `stratum`.
 
 ## New in 0.12.0
 

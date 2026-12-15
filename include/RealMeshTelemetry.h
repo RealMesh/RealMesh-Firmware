@@ -11,6 +11,8 @@
 //   battery:     millivolts u16, percent u8
 //   temperature: tenths of a degree C, i16 (the chip's own sensor)
 //   position:    latitude, longitude, i32 each, degrees * 1e7
+//   time (0.13.0, flag 0x20): unix seconds u32, stratum u8 (RealMeshClock.h)
+//   flag 0x40 (0.13.0, no data): the node does not know the time and asks for it
 // All little-endian. Nodes that only read [0] and [1] ignore the rest.
 
 #include <stdint.h>
@@ -22,7 +24,9 @@
 #define RM_TELEMETRY_POSITION     0x04
 #define RM_TELEMETRY_BBS          0x08   // 0.11.0: the node answers bulletin board commands
 #define RM_TELEMETRY_ARCHIVE      0x10   // 0.12.0: the node keeps an archive of the public channel
-#define RM_TELEMETRY_MAX_BYTES    16   // flags + 3 + 2 + 8
+#define RM_TELEMETRY_TIME         0x20   // 0.13.0: unix time and stratum follow the position
+#define RM_TELEMETRY_WANTS_TIME   0x40   // 0.13.0: the node does not know the time
+#define RM_TELEMETRY_MAX_BYTES    21   // flags + 3 + 2 + 8 + 5 = 19, and a little room
 
 struct NodeTelemetry {
     uint8_t flags = 0;
@@ -31,6 +35,8 @@ struct NodeTelemetry {
     int16_t temperatureTenths = 0;
     int32_t latitudeE7 = 0;
     int32_t longitudeE7 = 0;
+    uint32_t unixTime = 0;
+    uint8_t timeStratum = 0;
 
     bool hasBattery() const { return flags & RM_TELEMETRY_BATTERY; }
     bool hasTemperature() const { return flags & RM_TELEMETRY_TEMPERATURE; }
@@ -39,6 +45,18 @@ struct NodeTelemetry {
     void setBbs(bool on) { flags = on ? (flags | RM_TELEMETRY_BBS) : (flags & ~RM_TELEMETRY_BBS); }
     bool hasArchive() const { return flags & RM_TELEMETRY_ARCHIVE; }
     void setArchive(bool on) { flags = on ? (flags | RM_TELEMETRY_ARCHIVE) : (flags & ~RM_TELEMETRY_ARCHIVE); }
+    bool hasTime() const { return flags & RM_TELEMETRY_TIME; }
+    bool wantsTime() const { return flags & RM_TELEMETRY_WANTS_TIME; }
+    void setWantsTime(bool on) {
+        flags = on ? (flags | RM_TELEMETRY_WANTS_TIME) : (flags & ~RM_TELEMETRY_WANTS_TIME);
+    }
+    void setTime(uint32_t utc, uint8_t stratum) {
+        if (!utc || !stratum) return;
+        unixTime = utc;
+        timeStratum = stratum;
+        flags |= RM_TELEMETRY_TIME;
+        flags &= ~RM_TELEMETRY_WANTS_TIME;
+    }
     bool empty() const { return flags == 0; }
 
     void setBattery(uint32_t mv, uint8_t percent) {
@@ -78,10 +96,11 @@ inline uint32_t get32(const uint8_t* p) {
 // say or it doesn't fit)
 inline size_t encode(const NodeTelemetry& t, uint8_t* out, size_t room) {
     uint8_t flags = t.flags & (RM_TELEMETRY_BATTERY | RM_TELEMETRY_TEMPERATURE | RM_TELEMETRY_POSITION | RM_TELEMETRY_BBS |
-                                RM_TELEMETRY_ARCHIVE);
+                                RM_TELEMETRY_ARCHIVE | RM_TELEMETRY_TIME | RM_TELEMETRY_WANTS_TIME);
     if (!flags) return 0;
     size_t need = 1 + ((flags & RM_TELEMETRY_BATTERY) ? 3 : 0) +
-                  ((flags & RM_TELEMETRY_TEMPERATURE) ? 2 : 0) + ((flags & RM_TELEMETRY_POSITION) ? 8 : 0);
+                  ((flags & RM_TELEMETRY_TEMPERATURE) ? 2 : 0) + ((flags & RM_TELEMETRY_POSITION) ? 8 : 0) +
+                  ((flags & RM_TELEMETRY_TIME) ? 5 : 0);
     if (need > room) return 0;
     size_t n = 0;
     out[n++] = flags;
@@ -96,6 +115,10 @@ inline size_t encode(const NodeTelemetry& t, uint8_t* out, size_t room) {
         put32(out + n, (uint32_t)t.latitudeE7); n += 4;
         put32(out + n, (uint32_t)t.longitudeE7); n += 4;
     }
+    if (flags & RM_TELEMETRY_TIME) {
+        put32(out + n, t.unixTime); n += 4;
+        out[n++] = t.timeStratum;
+    }
     return n;
 }
 
@@ -108,6 +131,7 @@ inline bool decode(const uint8_t* in, size_t length, NodeTelemetry& t) {
     size_t n = 1;
     if (flags & RM_TELEMETRY_BBS) t.flags |= RM_TELEMETRY_BBS;
     if (flags & RM_TELEMETRY_ARCHIVE) t.flags |= RM_TELEMETRY_ARCHIVE;
+    if ((flags & RM_TELEMETRY_WANTS_TIME) && !(flags & RM_TELEMETRY_TIME)) t.flags |= RM_TELEMETRY_WANTS_TIME;
     if (flags & RM_TELEMETRY_BATTERY) {
         if (n + 3 > length) return !t.empty();
         uint16_t mv = get16(in + n);
@@ -132,6 +156,13 @@ inline bool decode(const uint8_t* in, size_t length, NodeTelemetry& t) {
             t.longitudeE7 = lon;
             t.flags |= RM_TELEMETRY_POSITION;
         }
+    }
+    if (flags & RM_TELEMETRY_TIME) {
+        if (n + 5 > length) return !t.empty();
+        uint32_t utc = get32(in + n);
+        uint8_t stratum = in[n + 4];
+        n += 5;
+        if (utc && stratum) t.setTime(utc, stratum);
     }
     return !t.empty();
 }

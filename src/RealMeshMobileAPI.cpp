@@ -407,6 +407,8 @@ String RealMeshAPI::processJsonCommand(const String& jsonStr) {
         return boardCommand(command, doc);
     } else if (command == "archive" || command == "setArchive") {
         return archiveCommand(command, doc);
+    } else if (command == "time" || command == "setTime") {
+        return timeCommand(command, doc);
     } else if (command == "history") {
         // Ask a backbone node nearby for the public messages we missed
         if (!meshNode) return createResponse(false, "", "Node not initialized");
@@ -447,6 +449,7 @@ String RealMeshAPI::getStatus() {
         taken["toldBy"] = meshNode->nameTakenDetails().toldBy;
     }
     doc["probeRunning"] = meshNode->probeRunning();
+    doc["unix"] = meshNode->clock().now(millis());   // 0 while the node doesn't know the time (0.13.0)
     doc["firmware"] = RM_FIRMWARE_VERSION;
     doc["protocol"] = RM_PROTOCOL_VERSION;
     doc["frequency"] = regionInfo(RealMeshSettings::instance().activeRegion()).frequencyMHz;
@@ -1792,6 +1795,7 @@ void RealMeshAPI::putTelemetry(JsonObject n, const NodeTelemetry& t) {
     if (t.hasTemperature()) n["temp"] = t.temperature();
     if (t.hasBbs()) n["bbs"] = true;   // hosts a bulletin board
     if (t.hasArchive()) n["archive"] = true;   // keeps an archive of the public channel
+    if (t.hasTime()) n["stratum"] = t.timeStratum;   // knows the time (0.13.0)
     if (t.hasPosition()) {
         n["lat"] = t.latitude();
         n["lon"] = t.longitude();
@@ -1833,4 +1837,42 @@ String RealMeshAPI::getMap(size_t offset) {
     String result;
     serializeJson(doc, result);
     return createResponse(true, result);
+}
+
+String RealMeshAPI::timeCommand(const String& command, const JsonDocument& doc) {
+    // {"command":"setTime","unix":1767225600,"tz":60}: the phone's time
+    // (seconds since 1970, UTC) and local offset in minutes, either may be left out
+    // {"command":"time"}: {valid, unix, tz, source, stratum, ageMin, fromPhone,
+    //  fromMesh, refused, answers, caughtUpMin}
+    if (!meshNode) return createResponse(false, "", "Node not initialized");
+    if (command == "setTime") {
+        if (doc["tz"].is<int>() && !meshNode->setTimeZone(doc["tz"].as<int>())) {
+            return createResponse(false, "", "Time zone is minutes from UTC, -840 to 840");
+        }
+        if (doc["unix"].is<uint32_t>() || doc["unix"].is<double>()) {
+            double u = doc["unix"].as<double>();
+            if (u < 0 || u > 4294967295.0 || !meshNode->setTime((uint32_t)u, RealMeshClock::PHONE)) {
+                return createResponse(false, "", "Not a time between 2026 and 2100");
+            }
+        }
+    }
+    const RealMeshClock& c = meshNode->clock();
+    uint32_t now = millis();
+    JsonDocument out;
+    out["valid"] = c.valid();
+    out["unix"] = c.now(now);
+    out["tz"] = c.tzMinutes;
+    out["source"] = RealMeshClock::sourceName(c.source());
+    if (c.valid()) {
+        out["stratum"] = c.stratum(now);
+        out["ageMin"] = c.ageSeconds(now) / 60;
+    }
+    out["fromPhone"] = c.fromPhone;
+    out["fromMesh"] = c.fromMesh;
+    out["refused"] = c.refused;
+    out["answers"] = meshNode->timeAnswersSent();
+    out["caughtUpMin"] = meshNode->caughtUpMinutes();
+    String json;
+    serializeJson(out, json);
+    return createResponse(true, json);
 }
