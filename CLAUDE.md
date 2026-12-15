@@ -67,9 +67,9 @@ gh api "repos/RealMesh/RealMesh-Firmware/actions/runs?per_page=4" \
   --jq '.workflow_runs[]|[.head_sha[:7],.name,.status,.conclusion]|@tsv'
 ```
 
-`web-flasher.yml` publishes the install page to GitHub Pages; it runs by hand
-or on a `v*` tag, and needs Pages turned on (Settings > Pages > Source:
-GitHub Actions).
+`web-flasher.yml` publishes the install page to
+https://realmesh.github.io/RealMesh-Firmware/; it runs by hand or on a `v*`
+tag.
 
 ## Code map
 
@@ -138,4 +138,6 @@ For 1.0.x (example: 1.0.1):
 - Ideas from DESIGN.md not built yet: automatic subdomain assignment, channel
   remapping on backbone nodes, frequency bridges with two radios, backup
   routes and load balancing.
-- GitHub Pages is not turned on yet, so the web flasher is not published.
+- The web flasher is live at https://realmesh.github.io/RealMesh-Firmware/
+  (published Dec 15, 2026, firmware 1.0.0). Run `web-flasher.yml` again or
+  push a `v*` tag after each release so it offers the new version.

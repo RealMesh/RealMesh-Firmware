@@ -23,8 +23,8 @@
 
 - [ ] Тест на два уређаја по [HARDWARE_TEST.md](HARDWARE_TEST.md); оно што
   падне иде као исправка у 1.0.1
-- [ ] Укључити GitHub Pages (Settings > Pages > Source: GitHub Actions) и
-  поново покренути Web flasher
+- [x] GitHub Pages укључен, веб флешер објављен на
+  https://realmesh.github.io/RealMesh-Firmware/ (15. децембар 2026)
 - [ ] Release APK за апликацију (ручни workflow у RealMesh-Mobile, покреће се кад власник одлучи)
 
 Кандидати за 1.0.x (ниједан не тражи нови протокол):

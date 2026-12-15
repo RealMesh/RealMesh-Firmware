@@ -231,9 +231,8 @@ and what stays stable from 1.0.0 on.
 ## Installing from the browser
 
 The **Web flasher** workflow (run it from the Actions tab, or push a `v*`
-tag) builds the firmware and publishes an install page on GitHub Pages,
-using ESP Web Tools. Turn Pages on once first: Settings > Pages > Source:
-GitHub Actions. The page keeps the node's name and settings unless you
+tag) builds the firmware and publishes the install page at
+https://realmesh.github.io/RealMesh-Firmware/, using ESP Web Tools. The page keeps the node's name and settings unless you
 choose to erase. It walks a newcomer through five steps: a browser check,
 picking the device and role, installing, a first setup over USB (name, place,
 role, pairing PIN, plus a console) and pairing the phone. The app link points
