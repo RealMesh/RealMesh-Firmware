@@ -1,0 +1,379 @@
+"""Two (or more) simulated RealMesh nodes behind fake serial ports.
+
+Used by tools/test_hw_test.py (and `hw_test.py --fake`) to check the hardware
+test script itself without hardware. The answers copy the shapes that
+src/RealMeshMobileAPI.cpp and src/main.cpp print (firmware 0.13.1); the radio
+is perfect and instant. Faults can be switched on to check that the script
+notices them.
+"""
+
+import json
+import queue
+import threading
+import time
+
+
+class FakePort:
+    """Looks like a pyserial port: readline() with a timeout, write(), close()."""
+
+    def __init__(self, node):
+        self.node = node
+        self.out = queue.Queue()
+        self.buffer = b""
+        self.closed = False
+
+    def readline(self):
+        if self.closed:
+            raise OSError("port closed")
+        try:
+            return self.out.get(timeout=0.1)
+        except queue.Empty:
+            return b""
+
+    def write(self, data):
+        self.buffer += data
+        while b"\n" in self.buffer:
+            line, self.buffer = self.buffer.split(b"\n", 1)
+            self.node.console(line.decode("utf-8").strip())
+        return len(data)
+
+    def close(self):
+        self.closed = True
+
+
+class FakeNode:
+    MAX_LENGTH = 400
+    MAX_ENCRYPTED = 384
+
+    def __init__(self, mesh, name, sub):
+        self.mesh = mesh
+        self.address = f"{name}@{sub}"
+        self.port = FakePort(self)
+        self.lock = threading.RLock()
+        self.echo = True
+        self.events = False
+        self.next_id = 0x1000
+        self.channels = {}
+        self.admins = []
+        self.blocked = []
+        self.keys = set()
+        self.defaults = dict(public=64, channel=64, direct=128, announce=32, globalCap=128)
+        self.prio = dict(self.defaults)
+        self.board = dict(enabled=False, language="sr", maxAgeDays=14, posts=[], next=1)
+        self.archive = dict(enabled=False, scope="sub", language="sr", messages=[], next=1)
+        self.time = None  # dict(unix_at_set, set_at, source, stratum)
+        self.tz = 0
+        self.heard = set()  # addresses heard in announces
+        self.encrypt = True
+
+    # -- output --------------------------------------------------------------
+
+    def print(self, line):
+        self.port.out.put((line + "\n").encode("utf-8"))
+
+    def event(self, doc):
+        if self.events:
+            self.print("EVT " + json.dumps(doc, ensure_ascii=False))
+
+    def answer(self, ok, data=None, error=None):
+        doc = {"success": ok, "timestamp": int(time.time() * 1000) % 100000}
+        if ok and data is not None:
+            doc["data"] = data
+        if not ok and error:
+            doc["error"] = error
+        self.print("API " + json.dumps(doc, ensure_ascii=False))
+
+    def new_id(self):
+        self.next_id += 1
+        return self.next_id
+
+    # -- console -------------------------------------------------------------
+
+    def console(self, line):
+        with self.lock:
+            if self.echo:
+                self.print("realmesh> " + line)
+            if not line:
+                return
+            cmd, _, args = line.partition(" ")
+            if cmd == "echo":
+                self.echo = args.strip() != "off"
+                self.print(f"Echo: {'on' if self.echo else 'off'}")
+            elif cmd == "events":
+                self.events = args.strip() == "on"
+                self.print(f"Events on the console: {'on' if self.events else 'off'}")
+            elif cmd == "api":
+                try:
+                    doc = json.loads(args)
+                except ValueError:
+                    return self.answer(False, error="Invalid JSON")
+                if self.mesh.silent_api:
+                    return
+                self.api(doc.pop("command", ""), doc)
+            else:
+                self.print("Unknown command: " + cmd)
+
+    # -- time ----------------------------------------------------------------
+
+    def now(self):
+        if not self.time:
+            return 0
+        return int(self.time["unix"] + (time.time() - self.time["at"]))
+
+    def stratum(self):
+        return self.time["stratum"] if self.time else 16
+
+    def time_answer(self):
+        return dict(valid=self.time is not None, unix=self.now(), tz=self.tz,
+                    source=self.time["source"] if self.time else "none", stratum=self.stratum(), ageMin=0,
+                    fromPhone=0, fromMesh=0, refused=0, answers=0, caughtUpMin=0)
+
+    # -- the API -------------------------------------------------------------
+
+    def api(self, command, d):
+        other = self.mesh.other(self)
+        if command == "status":
+            return self.answer(True, dict(address=self.address, state=3, uptime=100, stationary=False, role="client",
+                                          firmware=self.mesh.firmware, protocol=self.mesh.protocol_for(self),
+                                          frequency=869.525, region="eu868", unix=self.now()))
+        if command == "nodes":
+            heard = [a for a in sorted(self.heard)]
+            page = []
+            for addr in heard[d.get("offset", 0):d.get("offset", 0) + 4]:
+                n = self.mesh.nodes[addr]
+                entry = dict(address=addr, hops=1, rssi=-80, snr=7.5, lastHeard=3, stationary=False, backbone=False)
+                if n.time:
+                    entry["stratum"] = n.stratum()
+                page.append(entry)
+            return self.answer(True, dict(nodes=page, count=len(heard), offset=d.get("offset", 0)))
+        if command == "announce":
+            self.answer(True, dict(announced=True))
+            return self.mesh.announce(self)
+        if command == "settings":
+            return self.answer(True, dict(name=self.address.split("@")[0], encryptDirect=self.encrypt))
+        if command == "send":
+            return self.send(d)
+        if command == "sos":
+            mid = self.new_id()
+            self.answer(True, dict(id=mid, text="SOS test", repeats=3))
+            return other.receive(self.address, "SOS test", "svet", emergency=True)
+        if command == "security":
+            peer = d.get("address", "")
+            if d.get("request"):
+                self.keys.add(peer)
+                self.event(dict(type="key", peer=peer, event="learned"))
+            out = dict(address=peer, haveKey=peer in self.keys, ownFingerprint="abcd")
+            if peer in self.keys:
+                out["code"] = self.mesh.code_for(self.address, peer)
+            return self.answer(True, out)
+        if command in ("channels", "addChannel", "removeChannel"):
+            name = str(d.get("name", "")).lstrip("#")
+            if command == "addChannel":
+                self.channels[name] = d.get("key") or "K" * 22
+            elif command == "removeChannel":
+                if name not in self.channels:
+                    return self.answer(False, error="Unknown channel: " + name)
+                del self.channels[name]
+            return self.answer(True, dict(channels=[dict(name=n, key=k) for n, k in self.channels.items()], max=8, maxLength=380))
+        if command in ("priorities", "setPriorities"):
+            if command == "setPriorities":
+                new = dict(self.defaults) if d.get("reset") else dict(self.prio)
+                for k in self.defaults:
+                    if k in d:
+                        lo = 64 if k == "direct" else 1
+                        if not lo <= int(d[k]) <= 254:
+                            return self.answer(False, error="Priorities are 1-254")
+                        new[k] = int(d[k])
+                self.prio = new
+            return self.answer(True, dict(self.prio, default=self.prio == self.defaults, important=200, min=1, max=254,
+                                          directMin=64, capMin=64, capMax=254, capped=0))
+        if command == "probe":
+            self.answer(True, dict(started=True, seconds=20))
+            return self.event(dict(type="probe", timestamp=1, nodes=[dict(address=other.address, rssiThere=-81, snrThere=7,
+                                                                          rssiHere=-79, snrHere=8, backbone=False)]))
+        if command == "trace":
+            tid = self.new_id()
+            self.answer(True, dict(id=tid, target=d.get("target")))
+            return self.event(dict(type="trace", id=tid, target=d.get("target"), success=not self.mesh.lose_traces,
+                                   there=[], back=[]))
+        if command == "rangeTest":
+            count = int(d.get("count", 20))
+            self.answer(True, dict(active=True, target=d.get("target"), count=count, interval=d.get("interval", 30)))
+            answered = 0 if self.mesh.lose_traces else count
+            return self.event(dict(type="rangeTest", target=d.get("target"), stopped=False, sent=count, answered=answered,
+                                   count=count, lossPercent=100 - 100 * answered // count, minRssi=-85, maxRssi=-78))
+        if command in ("admins", "addAdmin", "removeAdmin"):
+            addr = d.get("address")
+            if command == "addAdmin":
+                self.admins.append(addr)
+            elif command == "removeAdmin":
+                if addr not in self.admins:
+                    return self.answer(False, error="Not on the list: " + str(addr))
+                self.admins.remove(addr)
+            return self.answer(True, dict(admins=list(self.admins), max=8))
+        if command == "admin":
+            tag = self.new_id() & 0xFFFF
+            self.answer(True, dict(tag=tag, to=d.get("to")))
+            target = self.mesh.nodes[d.get("to")]
+            allowed = self.address in target.admins or self.mesh.admin_ignores_list
+            reply = dict(success=True, address=target.address) if allowed else {"err": "not allowed"}
+            return self.event(dict(type="adminReply", **{"from": target.address}, tag=tag, reply=reply))
+        if command in ("blocked", "block", "unblock"):
+            addr = d.get("address")
+            if command == "block":
+                self.blocked.append(addr)
+            elif command == "unblock" and addr in self.blocked:
+                self.blocked.remove(addr)
+            return self.answer(True, dict(blocked=list(self.blocked)))
+        if command in ("board", "setBoard"):
+            b = self.board
+            if command == "setBoard":
+                for k in ("enabled", "language", "maxAgeDays"):
+                    if k in d:
+                        b[k] = d[k]
+                if "delete" in d:
+                    b["posts"] = [p for p in b["posts"] if p["id"] != d["delete"]]
+            return self.answer(True, dict(enabled=b["enabled"], language=b["language"], maxAgeDays=b["maxAgeDays"],
+                                          count=len(b["posts"]), max=40, offset=0, answered=0, refused=0,
+                                          posts=[dict(p, age=1) for p in reversed(b["posts"])]))
+        if command in ("archive", "setArchive"):
+            a = self.archive
+            if command == "setArchive":
+                for k in ("enabled", "scope", "language"):
+                    if k in d:
+                        a[k] = d[k]
+            found = [m for m in a["messages"] if not d.get("find") or d["find"].lower() in m["text"].lower()]
+            return self.answer(True, dict(enabled=a["enabled"], scope=a["scope"], language=a["language"], count=len(a["messages"]),
+                                          total=len(found), offset=0, messages=list(reversed(found))))
+        if command in ("time", "setTime"):
+            if command == "setTime":
+                if "tz" in d:
+                    self.tz = d["tz"]
+                if "unix" in d:
+                    if not 1767225600 <= d["unix"] <= 4102444800:
+                        return self.answer(False, error="Not a time between 2026 and 2100")
+                    self.time = dict(unix=d["unix"], at=time.time(), source="phone", stratum=1)
+            return self.answer(True, self.time_answer())
+        if command == "reboot":
+            self.answer(True, dict(rebooting=True))
+            self.time = None
+            self.print("=== RealMesh Node Starting ===")
+            self.events = False
+            self.echo = True
+            self.print("=== RealMesh Node Ready ===")
+            return
+        return self.answer(False, error="Unknown command: " + command)
+
+    def send(self, d):
+        to, text = d.get("address", ""), d.get("message", "")
+        other = self.mesh.other(self)
+        limit = self.MAX_ENCRYPTED if "@" in to and self.encrypt else self.MAX_LENGTH
+        if len(text.encode("utf-8")) > limit:
+            return self.answer(False, error=f"Not sent: message too long (max {limit} bytes)")
+        mid = self.new_id()
+        public, channel = to in ("svet", "@"), to.startswith("#")
+        self.answer(True, dict(id=mid, to=to, channel="svet" if public else to if channel else "direct", status="queued"))
+        if public:
+            other.receive(self.address, text, "svet")
+        elif channel:
+            if to[1:] in other.channels and other.channels[to[1:]] == self.channels.get(to[1:]):
+                other.receive(self.address, text, to)
+        else:
+            other.receive(self.address, text, "direct", important=bool(d.get("important")),
+                          encrypted=self.encrypt and not self.mesh.plain_dm)
+            status = "failed" if self.mesh.drop_delivery else "delivered"
+            self.event(dict(type="delivery", id=mid, to=to, status="relayed"))
+            self.event(dict(type="delivery", id=mid, to=to, status=status))
+
+    def receive(self, sender, text, channel, important=False, encrypted=False, emergency=False):
+        if self.mesh.corrupt:
+            text = text[:-1] + "?"
+        if channel == "svet" and self.archive["enabled"]:
+            self.archive["messages"].append(dict(id=self.archive["next"], author=sender, text=text, age=0))
+            self.archive["next"] += 1
+        if channel == "direct" and self.board_command(sender, text):
+            return
+        if sender in self.blocked and not self.mesh.block_ignored:
+            return
+        ev = {"type": "message", "id": self.new_id(), "from": sender, "message": text, "channel": channel,
+              "hops": 1, "rssi": -80, "snr": 7.5, "timestamp": 1}
+        if emergency:
+            ev["emergency"] = True
+        elif important and not self.mesh.lose_importance:
+            ev["important"] = True
+        if encrypted:
+            ev["encrypted"] = True
+        self.event(ev)
+
+    def board_command(self, sender, text):
+        word, _, rest = text.partition(" ")
+        reply = None
+        if self.board["enabled"]:
+            b = self.board
+            if word == "post":
+                topic = rest.split(" ", 1)[0] if rest.startswith("#") else ""
+                body = rest.split(" ", 1)[1] if topic else rest
+                b["posts"].append(dict(id=b["next"], author=sender, topic=topic.lstrip("#"), text=body))
+                reply = f"Posted #{b['next']}"
+                b["next"] += 1
+            elif word == "list":
+                reply = " | ".join(f"#{p['id']} {p['author']}: {p['text'][:30]}" for p in reversed(b["posts"])) or "Empty"
+            elif word == "read":
+                p = next((p for p in b["posts"] if str(p["id"]) == rest.strip()), None)
+                reply = f"#{p['id']} {p['author']}: {p['text']}" if p else "No such post"
+        if reply is None and self.archive["enabled"] and word == "find":
+            hits = [m for m in self.archive["messages"] if rest.lower() in m["text"].lower()]
+            reply = " | ".join(f"#{m['id']} {m['author']}: {m['text']}" for m in hits) or "Nothing found"
+        if reply is None:
+            return False
+        self.mesh.other(self).receive(self.address, reply, "direct", encrypted=True)
+        return True
+
+
+class FakeMesh:
+    def __init__(self, firmware="0.13.1", speed=0.02, **faults):
+        self.firmware = firmware
+        self.speed = speed
+        self.nodes = {}
+        self.order = []
+        # Faults the script must notice
+        self.drop_delivery = faults.get("drop_delivery", False)
+        self.lose_traces = faults.get("lose_traces", False)
+        self.plain_dm = faults.get("plain_dm", False)
+        self.corrupt = faults.get("corrupt", False)
+        self.block_ignored = faults.get("block_ignored", False)
+        self.admin_ignores_list = faults.get("admin_ignores_list", False)
+        self.lose_importance = faults.get("lose_importance", False)
+        self.silent_api = faults.get("silent_api", False)
+        self.protocol_b = faults.get("protocol_b")
+        self.no_mesh_time = faults.get("no_mesh_time", False)
+
+    def port(self, name, sub):
+        n = FakeNode(self, name, sub)
+        self.nodes[n.address] = n
+        self.order.append(n)
+        # Nodes announce on start: the others hear them
+        for other in self.order:
+            if other is not n:
+                other.heard.add(n.address)
+                n.heard.add(other.address)
+        return n.port
+
+    def other(self, node):
+        return next(n for n in self.order if n is not node)
+
+    def protocol_for(self, node):
+        if self.protocol_b is not None and node is self.order[-1]:
+            return self.protocol_b
+        return 4
+
+    def code_for(self, a, b):
+        return "-".join(sorted([a, b])).upper()[:12]
+
+    def announce(self, node):
+        for other in self.order:
+            if other is node:
+                continue
+            other.heard.add(node.address)
+            if node.time and not self.no_mesh_time and node.stratum() + 1 < other.stratum():
+                other.time = dict(unix=node.now(), at=time.time(), source="mesh", stratum=node.stratum() + 1)

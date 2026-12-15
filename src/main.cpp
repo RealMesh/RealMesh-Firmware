@@ -66,6 +66,8 @@ String formatUptime(uint32_t seconds);
 // ============================================================================
 
 void setup() {
+  // A test script sends whole API commands (up to a 400-byte message) at once
+  Serial.setRxBufferSize(2048);
   Serial.begin(115200);
   // Radio profile, transmit power, last position: needed before the radio starts
   RealMeshSettings::instance().load();
@@ -391,6 +393,9 @@ void setup() {
   Serial.println("  board [on|off|sr|en|days N|del N|clear] - Bulletin board others reach by direct message");
   Serial.println("  archive [on|off|sub|all|sr|en|clear|ask TEXT] - Archive of the public channel");
   Serial.println("  time [set UNIX|tz MINUTES]  - Real time (from the phone, the mesh or here)");
+  Serial.println("  api <json>        - Run an app (BLE) command, answer on one line: API {...}");
+  Serial.println("  events on|off     - Also print app notifications as EVT {...} lines");
+  Serial.println("  echo on|off       - Echo typing and show the prompt (off for scripts)");
   Serial.println("  trace <addr>     - Show the path to a node and the signal on each hop");
   Serial.println("  broadcast <msg>   - Send to public channel");
   Serial.println("  scan      - Scan for nodes");
@@ -465,30 +470,34 @@ void loop() {
 // CLI Functions
 // ============================================================================
 
+// Typed characters are echoed and a prompt is shown, unless "echo off" (for scripts)
+bool cliEcho = true;
+
 void processCLI() {
   while (Serial.available()) {
     char c = Serial.read();
     
     if (c == '\r' || c == '\n') {
       if (inputBuffer.length() > 0) {
-        Serial.println();
+        if (cliEcho) Serial.println();
         processCommand(inputBuffer);
         inputBuffer = "";
-        showPrompt();
-      } else {
+        if (cliEcho) showPrompt();
+      } else if (cliEcho) {
         Serial.println();
         showPrompt();
       }
     } else if (c == '\b' || c == 127) { // Backspace
       if (inputBuffer.length() > 0) {
         inputBuffer.remove(inputBuffer.length() - 1);
+        if (!cliEcho) continue;
         Serial.write('\b');
         Serial.write(' ');
         Serial.write('\b');
       }
-    } else if (c >= 32 && c <= 126) { // Printable characters
-      Serial.write(c); // Echo character
-      inputBuffer += c;
+    } else if ((uint8_t)c >= 32 && c != 127) { // Printable characters (UTF-8 bytes too)
+      if (cliEcho) Serial.write(c); // Echo character
+      if (inputBuffer.length() < 2048) inputBuffer += c;
     }
   }
 }
@@ -558,6 +567,22 @@ void processCommand(const String& command) {
     controlArchive(args);
   } else if (cmd == "time") {
     controlTime(args);
+  } else if (cmd == "api") {
+    // The phone's JSON API over the console, for test scripts:
+    // api {"command":"status"}  ->  API {"success":true,...}
+    if (!mobileAPI) {
+      Serial.println("API {\"success\":false,\"error\":\"Mobile API not running\"}");
+      return;
+    }
+    Serial.print("API ");
+    Serial.println(mobileAPI->processJsonCommand(args));
+  } else if (cmd == "events") {
+    // events on: every notification the app would get is also printed as "EVT {json}"
+    if (mobileAPI && (args == "on" || args == "off")) mobileAPI->setSerialEvents(args == "on");
+    Serial.printf("Events on the console: %s\n", mobileAPI && mobileAPI->serialEventsOn() ? "on" : "off");
+  } else if (cmd == "echo") {
+    if (args == "on" || args == "off") cliEcho = args == "on";
+    Serial.printf("Echo: %s\n", cliEcho ? "on" : "off");
   } else if (cmd == "broadcast") {
     broadcastMessage(args);
   } else if (cmd == "trace") {
@@ -804,6 +829,9 @@ void showHelp() {
   Serial.println("  board [on|off|sr|en|days N|del N|clear] - Bulletin board others reach by direct message");
   Serial.println("  archive [on|off|sub|all|sr|en|clear|ask TEXT] - Archive of the public channel");
   Serial.println("  time [set UNIX|tz MINUTES]  - Real time (from the phone, the mesh or here)");
+  Serial.println("  api <json>        - Run an app (BLE) command, answer on one line: API {...}");
+  Serial.println("  events on|off     - Also print app notifications as EVT {...} lines");
+  Serial.println("  echo on|off       - Echo typing and show the prompt (off for scripts)");
   Serial.println("  broadcast <msg>   - Send to public channel");
   Serial.println("");
   Serial.println("Network:");

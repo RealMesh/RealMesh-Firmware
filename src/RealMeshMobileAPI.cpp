@@ -787,7 +787,14 @@ void RealMeshAPI::sendFramed(const String& json) {
     }
 }
 
+void RealMeshAPI::mirrorEvent(const String& json) {
+    if (!serialEvents) return;
+    Serial.print("\nEVT ");
+    Serial.println(json);
+}
+
 void RealMeshAPI::sendNotification(const String& json) {
+    mirrorEvent(json);
     sendFramed(json);
 }
 
@@ -1013,6 +1020,7 @@ void RealMeshAPI::notifyTrace(uint32_t traceId, const NodeAddress& target, bool 
         // Probes are live data only; they would crowd out messages in the mailbox
         String json;
         serializeJson(probe, json);
+        mirrorEvent(json);
         if (bleEnabled && bleServer && bleServer->getConnectedCount() > 0) sendFramed(json);
         if (rangeTest.finished()) finishRangeTest(false);
         return;

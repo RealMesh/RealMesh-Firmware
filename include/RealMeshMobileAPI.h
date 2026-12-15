@@ -54,7 +54,11 @@ public:
     void notifyProbe(const std::vector<ProbeResult>& results);
     void notifyNameTaken(const RealMeshNode::NameTakenInfo& info);
     void notifyRouteBack(const String& address, uint8_t hops);
-    void setSlowAdvertising(bool slow);   // power saving: advertise about once a second
+    void setSlowAdvertising(bool slow);
+    // Copies every notification to the serial console as one line "EVT {json}",
+    // so a test script on a computer sees what the app would see
+    void setSerialEvents(bool on) { serialEvents = on; }
+    bool serialEventsOn() const { return serialEvents; }   // power saving: advertise about once a second
     // Pairing with a phone: the node shows its PIN while a phone pairs and
     // reports whether pairing worked. Called from loop(), not the BLE task.
     enum PairingEvent : uint8_t { PAIRING_NONE = 0, PAIRING_SHOW_PIN, PAIRING_OK, PAIRING_FAILED };
@@ -133,6 +137,9 @@ private:
     
     std::function<void(PairingEvent)> onPairing;
     std::atomic<uint8_t> pendingPairingEvent{PAIRING_NONE};
+
+    bool serialEvents = false;
+    void mirrorEvent(const String& json);
 
     RealMeshRangeTest rangeTest;
     void runRangeTest();

@@ -1,6 +1,6 @@
 # RealMesh Firmware - ESP32 Implementation
 
-Firmware 0.13.0. Buttons: USR press = next screen, hold 3 s = SOS to everyone.
+Firmware 0.13.1. Buttons: USR press = next screen, hold 3 s = SOS to everyone.
 
 ESP32-S3 firmware for RealMesh mesh networking nodes with LoRa radio and e-ink display.
 
@@ -500,6 +500,19 @@ route. At most one notice per destination every 30 seconds. A silent
 destination, or a neighbour heard lately (a lossy link), gets no notice.
 
 `stats` adds `prioritiesCapped`, `routesLostSent` and `routesLostHeard`.
+
+## New in 0.13.1
+
+**Testing on hardware from a computer.** The serial console can now run every
+app command and show what the app would be told, so a script can test two
+nodes over USB. See [HARDWARE_TEST.md](HARDWARE_TEST.md).
+
+- `api {"command":"status"}` runs one app (BLE) command and answers on one
+  line: `API {"success":true,...}`
+- `events on` also prints each notification the app would get as `EVT {...}`
+- `echo off` stops echoing typed characters and the prompt (for scripts)
+- `tools/hw_test.py --a PORT_A --b PORT_B` runs 18 tests on two nodes (21 with
+  `--slow`); `tools/test_hw_test.py` checks the script against simulated nodes
 
 ## New in 0.13.0
 

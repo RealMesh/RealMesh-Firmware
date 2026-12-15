@@ -1,0 +1,135 @@
+"""Checks tools/hw_test.py against simulated nodes (tools/fake_mesh.py):
+every test passes on a healthy mesh, and each fault is caught by the test
+meant to catch it. Run: python3 tools/test_hw_test.py"""
+
+import os
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import hw_test  # noqa: E402
+from fake_mesh import FakeMesh  # noqa: E402
+
+ALL = set(hw_test.ORDER)
+
+
+def run_fake(names=ALL, **faults):
+    firmware = faults.pop("firmware", "0.13.1")
+    mesh = FakeMesh(firmware=firmware, **faults)
+    pa, pb = mesh.port("ana", "test"), mesh.port("mika", "test")
+    log = os.path.join(tempfile.mkdtemp(), "console.log")
+    a = hw_test.Node("A", pa, log, speed=0.02)
+    b = hw_test.Node("B", pb, log, speed=0.02)
+    try:
+        a.start(patience=1)
+        b.start(patience=1)
+        return {r["name"]: r for r in hw_test.run(a, b, set(names) | {"status"}, out=lambda *_: None)}
+    finally:
+        a.close()
+        b.close()
+
+
+class HealthyMesh(unittest.TestCase):
+    def test_everything_passes(self):
+        results = run_fake()
+        bad = {n: r["why"] for n, r in results.items() if r["state"] != "PASS"}
+        self.assertEqual(bad, {})
+        self.assertEqual(list(results), hw_test.ORDER)
+
+    def test_every_test_is_in_the_order(self):
+        self.assertEqual(sorted(t["name"] for t in hw_test.TESTS), sorted(hw_test.ORDER))
+
+    def test_slow_tests_are_marked(self):
+        slow = {t["name"] for t in hw_test.TESTS if t["slow"]}
+        self.assertEqual(slow, {"restart", "mesh_time", "sos"})
+
+    def test_list_and_bad_names(self):
+        self.assertEqual(hw_test.main(["--list"]), 0)
+        with self.assertRaises(SystemExit):
+            hw_test.main(["--fake", "--only", "nosuchtest"])
+
+    def test_main_with_fake_and_report(self):
+        d = tempfile.mkdtemp()
+        report = os.path.join(d, "r.json")
+        code = hw_test.main(["--fake", "--only", "direct,board", "--log-dir", d, "--report", report])
+        self.assertEqual(code, 0)
+        import json
+        with open(report, encoding="utf-8") as f:
+            data = json.load(f)
+        self.assertEqual([r["name"] for r in data["results"]], ["status", "direct", "board"])
+        self.assertTrue(os.listdir(d))
+
+
+class Faults(unittest.TestCase):
+    def check_fails(self, test, **fault):
+        results = run_fake({test}, **fault)
+        self.assertIn(results[test]["state"], ("FAIL",), results[test])
+        return results[test]["why"]
+
+    def test_old_firmware_stops_everything(self):
+        results = run_fake(firmware="0.13.0")
+        self.assertEqual(list(results), ["status"])
+        self.assertIn("need 0.13.1", results["status"]["why"])
+
+    def test_different_protocol(self):
+        self.assertIn("protocol", self.check_fails("status", protocol_b=3))
+
+    def test_no_api_answer(self):
+        with self.assertRaises(hw_test.TestError):
+            run_fake({"direct"}, silent_api=True)
+
+    def test_failed_delivery(self):
+        self.assertIn("failed", self.check_fails("direct", drop_delivery=True))
+
+    def test_changed_text(self):
+        self.check_fails("long", corrupt=True)
+        self.check_fails("unicode", corrupt=True)
+
+    def test_unencrypted(self):
+        self.assertIn("unencrypted", self.check_fails("encryption", plain_dm=True))
+
+    def test_important_mark_lost(self):
+        self.check_fails("important", lose_importance=True)
+
+    def test_trace_and_range_lost(self):
+        self.check_fails("trace", lose_traces=True)
+        self.check_fails("range", lose_traces=True)
+
+    def test_block_ignored(self):
+        self.assertIn("blocked", self.check_fails("block", block_ignored=True))
+
+    def test_admin_list_ignored(self):
+        self.assertIn("although", self.check_fails("admin", admin_ignores_list=True))
+
+    def test_no_mesh_time(self):
+        results = run_fake({"restart", "mesh_time"}, no_mesh_time=True)
+        self.assertEqual(results["restart"]["state"], "PASS")
+        self.assertEqual(results["mesh_time"]["state"], "FAIL")
+
+    def test_mesh_time_skips_when_b_has_phone_time(self):
+        mesh = FakeMesh()
+        pa, pb = mesh.port("ana", "test"), mesh.port("mika", "test")
+        a, b = hw_test.Node("A", pa, speed=0.02), hw_test.Node("B", pb, speed=0.02)
+        try:
+            a.start(patience=1)
+            b.start(patience=1)
+            b.ok("setTime", unix=1797336000)
+            r = hw_test.run(a, b, {"status", "mesh_time"}, out=lambda *_: None)
+            self.assertEqual(r[-1]["state"], "SKIP")
+        finally:
+            a.close()
+            b.close()
+
+
+class Helpers(unittest.TestCase):
+    def test_versions(self):
+        self.assertEqual(hw_test.version_tuple("0.13.1"), (0, 13, 1))
+        self.assertEqual(hw_test.version_tuple("0.14"), (0, 14, 0))
+        self.assertEqual(hw_test.version_tuple("1.0.0-beta2"), (1, 0, 0))
+        self.assertTrue(hw_test.version_tuple("0.13.10") > hw_test.version_tuple("0.13.9"))
+
+
+if __name__ == "__main__":
+    unittest.main()

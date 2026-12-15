@@ -21,6 +21,8 @@ jobs:
         run: sudo apt-get update -q && sudo apt-get install -y -q libssl-dev
       - name: Run host tests
         run: ./host-tests/run.sh
+      - name: Hardware test script against simulated nodes
+        run: python3 tools/test_hw_test.py
 
   firmware:
     name: Firmware (Heltec Wireless Paper)
