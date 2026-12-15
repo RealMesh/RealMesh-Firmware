@@ -4,6 +4,7 @@
 #include "RealMeshTypes.h"
 #include "RealMeshRadio.h"
 #include "RealMeshRouter.h"
+#include "RealMeshBbs.h"
 #include "RealMeshPacket.h"
 #include "RealMeshSegments.h"
 #include "RealMeshAdmin.h"
@@ -157,7 +158,19 @@ public:
     // it only acts while this node is a backbone node
     const RealMeshBackboneFilter& backboneFilter() const;
     void setBackboneFilter(const RealMeshBackboneFilter& f);
-    // Saves what must survive a restart (a backbone node's name registry)
+    // Bulletin board this node hosts (RealMeshBbs.h); kept in flash.
+    // Change it through these so it is saved and announced.
+    const RealMeshBbs& board() const { return bbs; }
+    void setBoardEnabled(bool on);
+    void setBoardLanguage(RealMeshBbs::Language language);
+    void setBoardMaxAgeDays(uint8_t days);
+    bool removeBoardPost(uint16_t id);
+    void clearBoard();
+    static bool boardAnnounced();   // for the announce flag
+    // "on", "off", "sr", "en", "days N", "del N", "clear" (CLI and admin); false: not understood
+    bool boardCommand(const String& args);
+    // Saves what must survive a restart (a backbone node's name registry,
+    // held messages and the board)
     void prepareRestart();
     bool addAdmin(const String& address);
     bool removeAdmin(const String& address);
@@ -245,6 +258,16 @@ private:
     void saveStaticRoutes();
     void loadPriorities();
     void loadBackboneFilter();
+    RealMeshBbs bbs;
+    uint32_t boardSavedAtMs = 0;
+    uint32_t heldSavedChanges = 0;
+    uint32_t heldSavedAtMs = 0;
+    bool filesReady = false;
+    void loadBoard();
+    void saveBoard();
+    void loadHeld();
+    void saveHeld();
+    bool serveBoard(const ReceivedMessage& message);   // true: a board command, not chat
     OnProbeDone probeDoneCallback;
     NameTakenInfo nameTakenInfo;
     OnNameTaken nameTakenCallback;

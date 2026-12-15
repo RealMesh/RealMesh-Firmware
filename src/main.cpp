@@ -50,6 +50,7 @@ void controlScreen(const String& args);
 void sendMessage(const String& args, uint8_t priority = 0);
 void controlPriorities(const String& args);
 void controlFilter(const String& args);
+void controlBoard(const String& args);
 void broadcastMessage(const String& message);
 void scanNetwork();
 void controlPin(const String& args);
@@ -385,6 +386,7 @@ void setup() {
   Serial.println("  important <addr> <msg> - Direct message that goes ahead of others");
   Serial.println("  prio [public|channel|direct|announce|cap <n> | reset] - Priorities by type");
   Serial.println("  filter [block|unblock <who@sub|@sub> | public|channels|traces|announces on|off | clear] - Backbone filter");
+  Serial.println("  board [on|off|sr|en|days N|del N|clear] - Bulletin board others reach by direct message");
   Serial.println("  trace <addr>     - Show the path to a node and the signal on each hop");
   Serial.println("  broadcast <msg>   - Send to public channel");
   Serial.println("  scan      - Scan for nodes");
@@ -546,6 +548,8 @@ void processCommand(const String& command) {
     controlPriorities(args);
   } else if (cmd == "filter") {
     controlFilter(args);
+  } else if (cmd == "board") {
+    controlBoard(args);
   } else if (cmd == "broadcast") {
     broadcastMessage(args);
   } else if (cmd == "trace") {
@@ -789,6 +793,7 @@ void showHelp() {
   Serial.println("  important <addr> <msg> - Direct message that goes ahead of others");
   Serial.println("  prio [public|channel|direct|announce|cap <n> | reset] - Priorities by type");
   Serial.println("  filter [block|unblock <who@sub|@sub> | public|channels|traces|announces on|off | clear] - Backbone filter");
+  Serial.println("  board [on|off|sr|en|days N|del N|clear] - Bulletin board others reach by direct message");
   Serial.println("  broadcast <msg>   - Send to public channel");
   Serial.println("");
   Serial.println("Network:");
@@ -1423,4 +1428,27 @@ void controlFilter(const String& args) {
   }
   NetworkStats stats = meshNode->getNetworkStats();
   Serial.printf("  Kept here so far: %u from blocked senders, %u by type\n", stats.filteredSenders, stats.filteredTypes);
+}
+
+// "board": show the bulletin board; "board on", "board off", "board sr|en",
+// "board days 14" (0: keep forever), "board del 3", "board clear"
+void controlBoard(const String& args) {
+  if (!meshNode) return;
+  String a = args;
+  a.trim();
+  if (a.length() && !meshNode->boardCommand(a)) {
+    Serial.println("Usage: board on|off|sr|en|days N|del N|clear");
+    return;
+  }
+  const RealMeshBbs& b = meshNode->board();
+  Serial.printf("Bulletin board: %s, %s, posts kept %s\n", b.enabled ? "on" : "off",
+                b.language == RealMeshBbs::ENGLISH ? "English" : "Serbian",
+                b.maxAgeDays ? (String(b.maxAgeDays) + " days").c_str() : "forever");
+  Serial.printf("  Answers sent %u, refused over the limit %u\n", (unsigned)b.answered, (unsigned)b.refused);
+  uint32_t now = millis();
+  for (const auto& p : b.posts()) {
+    Serial.printf("  #%u %s%s%s (%u min): %s\n", p.id, p.author.c_str(), p.topic.length() ? " #" : "",
+                  p.topic.c_str(), (unsigned)b.ageMinutes(p, now), p.text.c_str());
+  }
+  if (b.posts().empty()) Serial.println("  No posts");
 }

@@ -7,7 +7,7 @@
 //
 // Announce payload:
 //   [0] node role (NodeStatus)   [1] protocol version   -- as before
-//   [2] flags: 1 battery, 2 temperature, 4 position
+//   [2] flags: 1 battery, 2 temperature, 4 position, 8 hosts a bulletin board (no data)
 //   battery:     millivolts u16, percent u8
 //   temperature: tenths of a degree C, i16 (the chip's own sensor)
 //   position:    latitude, longitude, i32 each, degrees * 1e7
@@ -20,6 +20,7 @@
 #define RM_TELEMETRY_BATTERY      0x01
 #define RM_TELEMETRY_TEMPERATURE  0x02
 #define RM_TELEMETRY_POSITION     0x04
+#define RM_TELEMETRY_BBS          0x08   // 0.11.0: the node answers bulletin board commands
 #define RM_TELEMETRY_MAX_BYTES    16   // flags + 3 + 2 + 8
 
 struct NodeTelemetry {
@@ -33,6 +34,8 @@ struct NodeTelemetry {
     bool hasBattery() const { return flags & RM_TELEMETRY_BATTERY; }
     bool hasTemperature() const { return flags & RM_TELEMETRY_TEMPERATURE; }
     bool hasPosition() const { return flags & RM_TELEMETRY_POSITION; }
+    bool hasBbs() const { return flags & RM_TELEMETRY_BBS; }
+    void setBbs(bool on) { flags = on ? (flags | RM_TELEMETRY_BBS) : (flags & ~RM_TELEMETRY_BBS); }
     bool empty() const { return flags == 0; }
 
     void setBattery(uint32_t mv, uint8_t percent) {
@@ -71,7 +74,7 @@ inline uint32_t get32(const uint8_t* p) {
 // Writes the telemetry; returns the bytes used (0 when there is nothing to
 // say or it doesn't fit)
 inline size_t encode(const NodeTelemetry& t, uint8_t* out, size_t room) {
-    uint8_t flags = t.flags & (RM_TELEMETRY_BATTERY | RM_TELEMETRY_TEMPERATURE | RM_TELEMETRY_POSITION);
+    uint8_t flags = t.flags & (RM_TELEMETRY_BATTERY | RM_TELEMETRY_TEMPERATURE | RM_TELEMETRY_POSITION | RM_TELEMETRY_BBS);
     if (!flags) return 0;
     size_t need = 1 + ((flags & RM_TELEMETRY_BATTERY) ? 3 : 0) +
                   ((flags & RM_TELEMETRY_TEMPERATURE) ? 2 : 0) + ((flags & RM_TELEMETRY_POSITION) ? 8 : 0);
@@ -99,6 +102,7 @@ inline bool decode(const uint8_t* in, size_t length, NodeTelemetry& t) {
     if (length < 1) return false;
     uint8_t flags = in[0];
     size_t n = 1;
+    if (flags & RM_TELEMETRY_BBS) t.flags |= RM_TELEMETRY_BBS;
     if (flags & RM_TELEMETRY_BATTERY) {
         if (n + 3 > length) return !t.empty();
         uint16_t mv = get16(in + n);

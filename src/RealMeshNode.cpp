@@ -9,6 +9,7 @@
 #include <nvs_flash.h>
 #include <nvs.h>
 #include <ArduinoJson.h>
+#include <LittleFS.h>
 #include <vector>
 #include <algorithm>
 
@@ -184,6 +185,10 @@ bool RealMeshNode::begin(const String& desiredNodeId, const String& desiredSubdo
     loadNameRegistry();
     loadPriorities();
     loadBackboneFilter();
+    filesReady = LittleFS.begin(true);   // the "spiffs" partition; formatted once if empty
+    if (!filesReady) logEvent("WARN", "No file system: held messages and the board stay in RAM");
+    loadBoard();
+    loadHeld();
     router->setChannels(&channels);
     router->setProbeCallback([this](const std::vector<ProbeResult>& results) {
         logEvent("INFO", "Who hears me: " + String(results.size()) + " neighbours answered");
@@ -241,6 +246,9 @@ void RealMeshNode::loop() {
     if (router) {
         router->loop();
         if (isBackbone() && router->nameRegistryDue(millis())) saveNameRegistry();
+        // Held messages and the board go to flash a little after they change
+        if (router->heldChanges() != heldSavedChanges && millis() - heldSavedAtMs > RM_HELD_SAVE_GAP_MS) saveHeld();
+        if (bbs.changed() && millis() - boardSavedAtMs > RM_BOARD_SAVE_GAP_MS) saveBoard();
     }
     
     // Handle state-specific processing
@@ -917,6 +925,7 @@ void RealMeshNode::onRouterMessageForUs(const MessagePacket& packet, int16_t rss
         hiddenMessages++;
         return;
     }
+    if (serveBoard(message)) return;
     if (messageReceivedCallback) messageReceivedCallback(message);
 }
 
@@ -1465,6 +1474,19 @@ String RealMeshNode::runAdminCommand(const String& from, const String& command) 
         out["fs"] = stats.filteredSenders;
         out["ft"] = stats.filteredTypes;
         if (!isBackbone()) out["client"] = true;    // the filter waits until it is a backbone node
+    } else if (cmd == "board") {
+        // "board" shows; "board on|off|sr|en|days N|del N|clear" changes
+        // the bulletin board (RealMeshBbs.h)
+        if (rest.length()) {
+            if (boardCommand(rest)) out["ok"] = true;
+            else out["err"] = "bad board command";
+        }
+        out["on"] = bbs.enabled;
+        out["n"] = bbs.posts().size();
+        out["lang"] = bbs.language == RealMeshBbs::ENGLISH ? "en" : "sr";
+        out["days"] = bbs.maxAgeDays;
+        out["a"] = bbs.answered;
+        out["r"] = bbs.refused;
     } else if (cmd == "reboot") {
         rebootAtMs = millis() + 20000;   // time for the answer to arrive
         if (rebootAtMs == 0) rebootAtMs = 1;
@@ -1492,6 +1514,7 @@ NodeTelemetry RealMeshNode::ownTelemetry() {
     if (settings.sharePosition() && settings.hasPosition()) {
         t.setPosition(settings.latitude(), settings.longitude());
     }
+    t.setBbs(boardAnnounced());
     return t;
 }
 
@@ -1534,6 +1557,161 @@ const std::vector<ProbeResult>& RealMeshNode::lastProbeResults() const {
 
 void RealMeshNode::prepareRestart() {
     if (router && isBackbone() && router->nameRegistryDue(millis() + RM_NAME_REFRESH_SAVE_MS)) saveNameRegistry();
+    if (router && router->heldChanges() != heldSavedChanges) saveHeld();
+    if (bbs.changed()) saveBoard();
+}
+
+// ----------------------------------------------------------------------------
+// Files in flash (LittleFS on the "spiffs" partition): written to a
+// temporary name first, so a power cut never leaves half a file
+// ----------------------------------------------------------------------------
+
+static bool readBlob(const char* path, std::vector<uint8_t>& out) {
+    File f = LittleFS.open(path, "r");
+    if (!f) return false;
+    size_t size = f.size();
+    if (size > 32768) { f.close(); return false; }
+    out.resize(size);
+    size_t got = size ? f.read(out.data(), size) : 0;
+    f.close();
+    return got == size;
+}
+
+static bool writeBlob(const char* path, const std::vector<uint8_t>& data) {
+    String temp = String(path) + ".new";
+    File f = LittleFS.open(temp, "w");
+    if (!f) return false;
+    size_t wrote = data.empty() ? 0 : f.write(data.data(), data.size());
+    f.close();
+    if (wrote != data.size()) { LittleFS.remove(temp); return false; }
+    LittleFS.remove(path);
+    return LittleFS.rename(temp, path);
+}
+
+// ----------------------------------------------------------------------------
+// Held messages (store and forward) kept across a restart
+// ----------------------------------------------------------------------------
+
+void RealMeshNode::loadHeld() {
+    if (!filesReady || !router) return;
+    std::vector<uint8_t> blob;
+    if (!readBlob("/held.bin", blob)) return;
+    size_t kept = router->importHeld(blob, millis());
+    heldSavedChanges = router->heldChanges();
+    if (kept) logEvent("INFO", "Store and forward: " + String((unsigned)kept) + " messages kept from before the restart");
+}
+
+void RealMeshNode::saveHeld() {
+    heldSavedAtMs = millis();
+    if (!router) return;
+    heldSavedChanges = router->heldChanges();
+    if (!filesReady) return;
+    if (!writeBlob("/held.bin", router->exportHeld(millis()))) logEvent("WARN", "Could not save held messages");
+}
+
+// ----------------------------------------------------------------------------
+// Bulletin board (RealMeshBbs.h)
+// ----------------------------------------------------------------------------
+
+static bool boardOn = false;   // read by ownTelemetry(), which is static
+
+bool RealMeshNode::boardAnnounced() { return boardOn; }
+
+void RealMeshNode::loadBoard() {
+    bbs.owner = getOwnAddress().getFullAddress();
+    std::vector<uint8_t> blob;
+    if (filesReady && readBlob("/bbs.bin", blob)) bbs.deserialize(blob, millis());
+    boardOn = bbs.enabled;
+    if (bbs.enabled) {
+        logEvent("INFO", "Bulletin board on, " + String((unsigned)bbs.posts().size()) + " posts");
+    }
+}
+
+void RealMeshNode::saveBoard() {
+    boardSavedAtMs = millis();
+    bbs.markSaved();
+    if (!filesReady) return;
+    if (!writeBlob("/bbs.bin", bbs.serialize(millis()))) logEvent("WARN", "Could not save the board");
+}
+
+bool RealMeshNode::serveBoard(const ReceivedMessage& message) {
+    if (!bbs.enabled || message.isPublic || message.channel.length() || message.fromHistory) return false;
+    RealMeshBbs::Result r = bbs.handle(message.from, message.text, millis());
+    if (r.answer.length()) {
+        if (!sendMessage(message.from, r.answer)) {
+            logEvent("WARN", "Board answer to " + message.from + " not sent: " + lastSendError);
+        }
+    }
+    return r.command;
+}
+
+void RealMeshNode::setBoardEnabled(bool on) {
+    bbs.owner = getOwnAddress().getFullAddress();
+    bool was = bbs.enabled;
+    bbs.setEnabled(on);
+    boardOn = bbs.enabled;
+    saveBoard();
+    if (was != on) {
+        logEvent("INFO", String("Bulletin board ") + (on ? "on" : "off"));
+        announceNow();   // so nearby nodes see the change (rate-limited)
+    }
+}
+
+void RealMeshNode::setBoardLanguage(RealMeshBbs::Language language) {
+    bbs.setLanguage(language);
+    saveBoard();
+}
+
+void RealMeshNode::setBoardMaxAgeDays(uint8_t days) {
+    bbs.setMaxAgeDays(days);
+    bbs.expire(millis());
+    saveBoard();
+}
+
+bool RealMeshNode::removeBoardPost(uint16_t id) {
+    bool removed = bbs.remove(id);
+    if (removed) saveBoard();
+    return removed;
+}
+
+bool RealMeshNode::boardCommand(const String& argsIn) {
+    String args = argsIn;
+    args.trim();
+    args.toLowerCase();
+    int space = args.indexOf(' ');
+    String word = space > 0 ? args.substring(0, space) : args;
+    String value = space > 0 ? args.substring(space + 1) : String("");
+    value.trim();
+    if (word == "on" || word == "off") {
+        if (value.length()) return false;
+        setBoardEnabled(word == "on");
+        return true;
+    }
+    if (word == "sr" || word == "en") {
+        if (value.length()) return false;
+        setBoardLanguage(word == "en" ? RealMeshBbs::ENGLISH : RealMeshBbs::SERBIAN);
+        return true;
+    }
+    if (word == "days") {
+        long d = value.toInt();
+        if (value != "0" && (d <= 0 || d > 255)) return false;
+        setBoardMaxAgeDays((uint8_t)d);
+        return true;
+    }
+    if (word == "del") {
+        long id = value.toInt();
+        return id > 0 && id <= 0xFFFF && removeBoardPost((uint16_t)id);
+    }
+    if (word == "clear" && !value.length()) {
+        clearBoard();
+        return true;
+    }
+    return false;
+}
+
+void RealMeshNode::clearBoard() {
+    bbs.clear();
+    saveBoard();
 }
 
 void RealMeshNode::loadNameRegistry() {

@@ -501,6 +501,36 @@ destination, or a neighbour heard lately (a lossy link), gets no notice.
 
 `stats` adds `prioritiesCapped`, `routesLostSent` and `routesLostHeard`.
 
+## New in 0.11.0
+
+Still protocol 4: works with 0.8.0, 0.9.0 and 0.10.0 nodes.
+
+**Bulletin board.** Any node can host a board for its area (`board on` on the
+console, or from the app). People use it with ordinary direct messages to the
+node, so any app or console works, and the answer comes back the same way:
+
+| Command | Serbian | What it does |
+|---|---|---|
+| `help`, `?` | `помоћ` | the commands |
+| `list [page] [#topic]` | `листа` | newest posts, four per answer |
+| `new` | `ново` | posts since your last visit |
+| `read N` | `читај N` | one post in full |
+| `post [#topic] text` | `објави` | add a post (up to 200 bytes) |
+| `del N` | `обриши N` | remove your own post (the owner: any) |
+| `topics` | `теме` | topics with counts |
+
+The board keeps 40 posts, which expire after 14 days (`board days N`, 0 keeps
+them). To spare airtime, each sender gets at most 6 answers per 10 minutes and
+3 posts per hour; past that the board stays silent. Text that isn't a command
+reaches the owner as an ordinary message, and its sender gets the help at most
+once an hour. Answers come in Serbian or English (`board sr`, `board en`). The
+node marks its announces with the board flag, so apps can show it.
+
+**Held messages survive a restart.** A backbone node keeps the direct messages
+it holds for nodes out of reach in flash (LittleFS on the `spiffs` partition),
+with their age, so a power cut or an update doesn't lose them and they still
+expire after 24 hours. The board is kept the same way.
+
 ## New in 0.10.0
 
 Still protocol 4: works with 0.8.0 and 0.9.0 nodes.

@@ -200,6 +200,12 @@ public:
     // Store and forward: messages a backbone node keeps for client nodes
     // that were out of reach
     size_t getHeldCount() const { return held.size(); }
+    // The held messages as bytes, so a backbone node keeps them across a
+    // restart; importHeld takes them back (ages included) and returns how
+    // many it read. heldChanges() moves on every change, for saving.
+    std::vector<uint8_t> exportHeld(uint32_t now) const;
+    size_t importHeld(const std::vector<uint8_t>& blob, uint32_t now);
+    uint32_t heldChanges() const { return heldChangeCount; }
 
     // Backbone nodes (fixed, powered) carry traffic for client nodes.
     // Ask a backbone neighbour for public messages we missed (done by
@@ -273,6 +279,7 @@ private:
         uint8_t attempts;
     };
     std::vector<HeldMessage> held;
+    uint32_t heldChangeCount = 0;
     void holdForLater(const MessagePacket& forward, uint32_t now);
     void dropHeld(uint32_t messageId, const NodeAddress& destination);
     void releaseHeldFor(const NodeAddress& node, uint32_t now);

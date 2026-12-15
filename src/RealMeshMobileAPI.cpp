@@ -403,6 +403,8 @@ String RealMeshAPI::processJsonCommand(const String& jsonStr) {
         return prioritiesCommand(command, doc);
     } else if (command == "filter" || command == "setFilter") {
         return filterCommand(command, doc);
+    } else if (command == "board" || command == "setBoard") {
+        return boardCommand(command, doc);
     } else if (command == "history") {
         // Ask a backbone node nearby for the public messages we missed
         if (!meshNode) return createResponse(false, "", "Node not initialized");
@@ -1613,6 +1615,57 @@ String RealMeshAPI::filterCommand(const String& command, const JsonDocument& doc
     return createResponse(true, result);
 }
 
+String RealMeshAPI::boardCommand(const String& command, const JsonDocument& doc) {
+    // {"command":"board","offset":0}: settings and posts, newest first, a few per answer
+    // {"command":"setBoard","enabled":true,"language":"sr","maxAgeDays":14,
+    //  "delete":3,"clear":true} any subset; answers like "board" at offset 0
+    if (!meshNode) return createResponse(false, "", "Node not initialized");
+    if (command == "setBoard") {
+        if (doc["language"].is<const char*>()) {
+            String l = doc["language"].as<const char*>();
+            if (l != "sr" && l != "en") return createResponse(false, "", "Language is sr or en");
+            meshNode->setBoardLanguage(l == "en" ? RealMeshBbs::ENGLISH : RealMeshBbs::SERBIAN);
+        }
+        if (doc["maxAgeDays"].is<int>()) {
+            int d = doc["maxAgeDays"].as<int>();
+            if (d < 0 || d > 255) return createResponse(false, "", "Days are 0 (forever) to 255");
+            meshNode->setBoardMaxAgeDays((uint8_t)d);
+        }
+        if (doc["delete"].is<int>() && !meshNode->removeBoardPost((uint16_t)doc["delete"].as<int>())) {
+            return createResponse(false, "", "No such post");
+        }
+        if (doc["clear"] | false) meshNode->clearBoard();
+        if (doc["enabled"].is<bool>()) meshNode->setBoardEnabled(doc["enabled"].as<bool>());
+    }
+    const RealMeshBbs& b = meshNode->board();
+    size_t offset = command == "board" ? (size_t)(doc["offset"] | 0) : 0;
+    JsonDocument out;
+    out["enabled"] = b.enabled;
+    out["language"] = b.language == RealMeshBbs::ENGLISH ? "en" : "sr";
+    out["maxAgeDays"] = b.maxAgeDays;
+    out["answered"] = b.answered;
+    out["refused"] = b.refused;
+    out["max"] = RealMeshBbs::MAX_POSTS;
+    out["count"] = b.posts().size();
+    out["offset"] = offset;
+    JsonArray posts = out["posts"].to<JsonArray>();
+    const size_t pageSize = 3;   // up to 200-byte texts: keep each answer small
+    uint32_t now = millis();
+    const auto& all = b.posts();
+    for (size_t i = offset; i < all.size() && i < offset + pageSize; i++) {
+        const RealMeshBbs::Post& p = all[all.size() - 1 - i];   // newest first
+        JsonObject o = posts.add<JsonObject>();
+        o["id"] = p.id;
+        o["author"] = p.author;
+        if (p.topic.length()) o["topic"] = p.topic;
+        o["text"] = p.text;
+        o["age"] = b.ageMinutes(p, now);
+    }
+    String result;
+    serializeJson(out, result);
+    return createResponse(true, result);
+}
+
 String RealMeshAPI::mqttCommand(const String& command, const JsonDocument& doc) {
     // {"command":"mqtt"}: settings (passwords only as "set") and state
     // {"command":"setMqtt","enabled":true,"ssid":"...","wifiPass":"...",
@@ -1669,6 +1722,7 @@ void RealMeshAPI::putTelemetry(JsonObject n, const NodeTelemetry& t) {
         n["bat"] = t.batteryPercent;
     }
     if (t.hasTemperature()) n["temp"] = t.temperature();
+    if (t.hasBbs()) n["bbs"] = true;   // hosts a bulletin board
     if (t.hasPosition()) {
         n["lat"] = t.latitude();
         n["lon"] = t.longitude();

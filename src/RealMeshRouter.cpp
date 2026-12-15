@@ -636,6 +636,7 @@ void RealMeshRouter::holdForLater(const MessagePacket& forward, uint32_t now) {
     h.lastTryMs = 0;
     h.attempts = 0;
     held.push_back(h);
+    heldChangeCount++;
 }
 
 void RealMeshRouter::dropHeld(uint32_t messageId, const NodeAddress& destination) {
@@ -643,6 +644,7 @@ void RealMeshRouter::dropHeld(uint32_t messageId, const NodeAddress& destination
         if (held[i].packet.header.messageId == messageId &&
             held[i].packet.destination.getFullAddress() == destination.getFullAddress()) {
             held.erase(held.begin() + i);
+            heldChangeCount++;
             return;
         }
     }
@@ -677,13 +679,70 @@ void RealMeshRouter::releaseHeldFor(const NodeAddress& node, uint32_t now) {
     }
 }
 
+// [0] version 1, [1] count, then per message: age in minutes u16, tries u8,
+// packet length u16 and the packet as it goes on air
+std::vector<uint8_t> RealMeshRouter::exportHeld(uint32_t now) const {
+    std::vector<uint8_t> out;
+    out.push_back(1);
+    out.push_back((uint8_t)held.size());
+    for (const HeldMessage& h : held) {
+        uint32_t minutes = (now - h.heldAtMs) / 60000UL;
+        if (minutes > 0xFFFF) minutes = 0xFFFF;
+        std::vector<uint8_t> bytes = RealMeshPacket::serialize(h.packet);
+        out.push_back((uint8_t)minutes);
+        out.push_back((uint8_t)(minutes >> 8));
+        out.push_back(h.attempts);
+        out.push_back((uint8_t)bytes.size());
+        out.push_back((uint8_t)(bytes.size() >> 8));
+        out.insert(out.end(), bytes.begin(), bytes.end());
+    }
+    return out;
+}
+
+size_t RealMeshRouter::importHeld(const std::vector<uint8_t>& blob, uint32_t now) {
+    if (blob.size() < 2 || blob[0] != 1) return 0;
+    size_t n = 2, read = 0;
+    for (uint8_t i = 0; i < blob[1]; i++) {
+        if (n + 5 > blob.size()) break;
+        uint32_t minutes = blob[n] | (blob[n + 1] << 8);
+        uint8_t attempts = blob[n + 2];
+        size_t length = blob[n + 3] | (blob[n + 4] << 8);
+        n += 5;
+        if (n + length > blob.size()) break;
+        std::vector<uint8_t> bytes(blob.begin() + n, blob.begin() + n + length);
+        n += length;
+        HeldMessage h;
+        if (!RealMeshPacket::deserialize(bytes, h.packet)) continue;
+        if ((uint64_t)minutes * 60000ULL >= RM_HOLD_MAX_AGE_MS) continue;   // too old by now
+        h.heldAtMs = now - minutes * 60000UL;
+        h.lastTryMs = 0;
+        h.attempts = attempts;
+        bool known = false;
+        for (const HeldMessage& k : held) {
+            if (k.packet.header.messageId == h.packet.header.messageId &&
+                k.packet.destination.getFullAddress() == h.packet.destination.getFullAddress()) {
+                known = true;
+            }
+        }
+        if (known) continue;
+        if (held.size() >= RM_HOLD_MAX_MESSAGES) held.erase(held.begin());
+        held.push_back(h);
+        read++;
+    }
+    return read;
+}
+
 void RealMeshRouter::processHeld(uint32_t now) {
     for (size_t i = 0; i < held.size();) {
         const HeldMessage& h = held[i];
         bool expired = now - h.heldAtMs > RM_HOLD_MAX_AGE_MS;
         bool givenUp = h.attempts >= RM_HOLD_ATTEMPTS && now - h.lastTryMs > RM_HOLD_RETRY_MS;
-        if (expired || givenUp || !isBackbone()) held.erase(held.begin() + i);
-        else i++;
+        if (expired || givenUp || !isBackbone()) {
+            held.erase(held.begin() + i);
+            heldChangeCount++;
+        } else {
+            i++;
+        }
     }
     for (size_t i = 0; i < lateAcks.size();) {
         if (now - lateAcks[i].failedAtMs > RM_HOLD_MAX_AGE_MS) lateAcks.erase(lateAcks.begin() + i);
