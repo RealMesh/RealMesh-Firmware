@@ -250,6 +250,12 @@ def expect(cond, message):
         raise TestError(message)
 
 
+def needs(node, version, what):
+    """Skips a test on firmware older than `version`."""
+    if version_tuple(node.status.get("firmware")) < version:
+        raise Skip(f"{what} need firmware {'.'.join(map(str, version))}+, {node.label} runs {node.status.get('firmware')}")
+
+
 def is_message(sender, text, channel=None):
     def check(ev):
         return (
@@ -457,6 +463,38 @@ def t_priorities(a, b, notes):
         a.api("setPriorities", **{k: before[k] for k in keys if k in before})
 
 
+@test("quick", "quick messages: the list is saved, refused when wrong, and sends like the button")
+def t_quick(a, b, notes):
+    needs(a, (0, 14, 0), "quick messages")
+    before = a.ok("quickMessages")
+    try:
+        mine = ["hwq " + word(), "Брза " + word(), "ok " + word()]
+        after = a.ok("setQuickMessages", texts=mine)
+        expect(after.get("texts") == mine, f"the list came back as {after.get('texts')}")
+        expect(a.ok("quickMessages").get("texts") == mine, "the new list was not kept")
+        for bad, why in (([], "an empty list"), (["x"] * 9, "nine texts"), (["y" * 61], "a 61-byte text"),
+                         (["ok", "  "], "an empty text")):
+            expect(not a.api("setQuickMessages", texts=bad).get("success"), f"{why} was taken")
+        expect(a.ok("quickMessages").get("texts") == mine, "a refused list changed the saved one")
+        # As the button would: to B directly, then to everyone
+        since_a, since_b = a.mark(), b.mark()
+        sent = a.ok("sendQuick", index=1, to=b.address)
+        expect(sent.get("text") == mine[1], f"sent {sent.get('text')!r}, not text 2")
+        b.wait_event("the quick message at B", is_message(a.address, mine[1]), 120, since_b)
+        a.wait_event("quickSent", lambda e: e.get("type") == "quickSent" and e.get("id") == sent.get("id")
+                     and e.get("to") == b.address, 20, since_a)
+        since_b = b.mark()
+        a.ok("sendQuick", index=2)
+        b.wait_event("the quick message on svet", is_message(a.address, mine[2], channel="svet"), 120, since_b)
+        expect(not a.api("sendQuick", index=3).get("success"), "a fourth text was sent from a list of three")
+        notes.append("3 texts saved, sent directly and to svet")
+    finally:
+        if before.get("default"):
+            a.api("setQuickMessages", reset=True)
+        else:
+            a.api("setQuickMessages", texts=before.get("texts"))
+
+
 @test("probe", "'who hears me?' finds the other node")
 def t_probe(a, b, notes):
     since = a.mark()
@@ -606,13 +644,18 @@ def t_mesh_time(a, b, notes):
     notes.append("B got the time from A, stratum 2")
 
 
-@test("restart", "B restarts; board posts, priorities and its name survive", slow=True)
+@test("restart", "B restarts; board posts, priorities, quick messages and its name survive", slow=True)
 def t_restart(a, b, notes):
     board = b.ok("board")
     b.ok("setBoard", enabled=True, language="en")
     text = "hwkeep " + word()
     board_reply(a, b, "post " + text)
     prio = b.ok("priorities")
+    has_quick = version_tuple(b.status.get("firmware")) >= (0, 14, 0)
+    if has_quick:
+        quick_before = b.ok("quickMessages")
+        quick = ["hwkeep " + word(), "drugi"]
+        b.ok("setQuickMessages", texts=quick)
     address = b.address
     b.restart()
     expect(b.address == address, f"B came back as {b.address}, was {address}")
@@ -620,6 +663,12 @@ def t_restart(a, b, notes):
     mine = [p for p in posts if text in str(p.get("text", ""))]
     expect(mine, "the board post did not survive the restart")
     expect(b.ok("priorities").get("announce") == prio.get("announce"), "priorities changed across the restart")
+    if has_quick:
+        expect(b.ok("quickMessages").get("texts") == quick, "the quick messages were not kept across the restart")
+        if quick_before.get("default"):
+            b.api("setQuickMessages", reset=True)
+        else:
+            b.api("setQuickMessages", texts=quick_before.get("texts"))
     t = b.ok("time")
     # The time isn't kept across a restart; B may already have it again from A
     expect(not t.get("valid") or t.get("source") == "mesh", f"B has time from {t.get('source')} right after a restart: {t}")
@@ -637,7 +686,7 @@ def t_sos(a, b, notes):
 
 
 ORDER = ["status", "neighbours", "direct", "long", "unicode", "important", "public", "channel", "encryption",
-         "priorities", "probe", "trace", "range", "admin", "block", "board", "archive", "time",
+         "priorities", "quick", "probe", "trace", "range", "admin", "block", "board", "archive", "time",
          "restart", "mesh_time", "sos"]
 
 

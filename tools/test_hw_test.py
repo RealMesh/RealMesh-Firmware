@@ -16,7 +16,7 @@ ALL = set(hw_test.ORDER)
 
 
 def run_fake(names=ALL, **faults):
-    firmware = faults.pop("firmware", "0.13.1")
+    firmware = faults.pop("firmware", "0.14.0")
     mesh = FakeMesh(firmware=firmware, **faults)
     pa, pb = mesh.port("ana", "test"), mesh.port("mika", "test")
     log = os.path.join(tempfile.mkdtemp(), "console.log")
@@ -102,6 +102,23 @@ class Faults(unittest.TestCase):
 
     def test_admin_list_ignored(self):
         self.assertIn("although", self.check_fails("admin", admin_ignores_list=True))
+
+    def test_quick_list_not_saved(self):
+        self.assertIn("came back", self.check_fails("quick", quick_not_saved=True))
+
+    def test_quick_sent_event_missing(self):
+        self.assertIn("quickSent", self.check_fails("quick", quick_no_event=True))
+
+    def test_quick_message_lost(self):
+        self.assertIn("quick message", self.check_fails("quick", quick_lost=True))
+
+    def test_quick_skipped_on_older_firmware(self):
+        results = run_fake({"quick", "restart"}, firmware="0.13.1")
+        self.assertEqual(results["quick"]["state"], "SKIP")
+        self.assertEqual(results["restart"]["state"], "PASS")
+
+    def test_quick_list_lost_on_restart(self):
+        self.assertIn("quick messages", self.check_fails("restart", quick_not_kept=True))
 
     def test_no_mesh_time(self):
         results = run_fake({"restart", "mesh_time"}, no_mesh_time=True)

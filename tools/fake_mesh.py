@@ -2,7 +2,7 @@
 
 Used by tools/test_hw_test.py (and `hw_test.py --fake`) to check the hardware
 test script itself without hardware. The answers copy the shapes that
-src/RealMeshMobileAPI.cpp and src/main.cpp print (firmware 0.13.1); the radio
+src/RealMeshMobileAPI.cpp and src/main.cpp print (firmware 0.14.0); the radio
 is perfect and instant. Faults can be switched on to check that the script
 notices them.
 """
@@ -65,6 +65,9 @@ class FakeNode:
         self.tz = 0
         self.heard = set()  # addresses heard in announces
         self.encrypt = True
+        self.quick_defaults = ["OK", "Stizem uskoro", "Gde si?", "Sve je u redu", "Javi se kad mozes",
+                               "Treba mi pomoc", "Kasnim malo", "Hvala!"]
+        self.quick = list(self.quick_defaults)
 
     # -- output --------------------------------------------------------------
 
@@ -187,6 +190,8 @@ class FakeNode:
                 self.prio = new
             return self.answer(True, dict(self.prio, default=self.prio == self.defaults, important=200, min=1, max=254,
                                           directMin=64, capMin=64, capMax=254, capped=0))
+        if command in ("quickMessages", "setQuickMessages", "sendQuick"):
+            return self.quick_command(command, d)
         if command == "probe":
             self.answer(True, dict(started=True, seconds=20))
             return self.event(dict(type="probe", timestamp=1, nodes=[dict(address=other.address, rssiThere=-81, snrThere=7,
@@ -257,12 +262,48 @@ class FakeNode:
         if command == "reboot":
             self.answer(True, dict(rebooting=True))
             self.time = None
+            if self.mesh.quick_not_kept:
+                self.quick = list(self.quick_defaults)
             self.print("=== RealMesh Node Starting ===")
             self.events = False
             self.echo = True
             self.print("=== RealMesh Node Ready ===")
             return
         return self.answer(False, error="Unknown command: " + command)
+
+    def quick_command(self, command, d):
+        if command == "setQuickMessages":
+            if d.get("reset"):
+                new = list(self.quick_defaults)
+            else:
+                texts = d.get("texts")
+                if not isinstance(texts, list):
+                    return self.answer(False, error="texts must be a list")
+                new = [str(t).strip() for t in texts]
+                if not new:
+                    return self.answer(False, error="At least one text is needed")
+                if len(new) > 8:
+                    return self.answer(False, error="At most 8 texts")
+                for t in new:
+                    if not t:
+                        return self.answer(False, error="Empty text")
+                    if len(t.encode("utf-8")) > 60:
+                        return self.answer(False, error="Text longer than 60 bytes")
+            if not self.mesh.quick_not_saved:
+                self.quick = new
+        elif command == "sendQuick":
+            i = d.get("index")
+            if not isinstance(i, int) or not 0 <= i < len(self.quick):
+                return self.answer(False, error=f"index must be 0-{len(self.quick) - 1}")
+            text, to = self.quick[i], d.get("to", "")
+            mid = self.new_id()
+            self.answer(True, dict(id=mid, index=i, text=text, to=to))
+            if not self.mesh.quick_no_event:
+                self.event(dict(type="quickSent", id=mid, index=i, text=text, to=to, button=False, timestamp=1))
+            if not self.mesh.quick_lost:
+                self.mesh.other(self).receive(self.address, text, "direct" if to else "svet", encrypted=bool(to))
+            return
+        return self.answer(True, dict(texts=self.quick, default=self.quick == self.quick_defaults, max=8, maxBytes=60))
 
     def send(self, d):
         to, text = d.get("address", ""), d.get("message", "")
@@ -331,7 +372,7 @@ class FakeNode:
 
 
 class FakeMesh:
-    def __init__(self, firmware="0.13.1", speed=0.02, **faults):
+    def __init__(self, firmware="0.14.0", speed=0.02, **faults):
         self.firmware = firmware
         self.speed = speed
         self.nodes = {}
@@ -347,6 +388,10 @@ class FakeMesh:
         self.silent_api = faults.get("silent_api", False)
         self.protocol_b = faults.get("protocol_b")
         self.no_mesh_time = faults.get("no_mesh_time", False)
+        self.quick_not_saved = faults.get("quick_not_saved", False)
+        self.quick_no_event = faults.get("quick_no_event", False)
+        self.quick_lost = faults.get("quick_lost", False)
+        self.quick_not_kept = faults.get("quick_not_kept", False)
 
     def port(self, name, sub):
         n = FakeNode(self, name, sub)

@@ -48,11 +48,14 @@ ESP32-S3 firmware for RealMesh mesh networking nodes with LoRa radio and e-ink d
 See [ROADMAP.md](ROADMAP.md) for what is done and what comes next.
 
 ### 📟 E-ink Display
-- **Screen 1 (Home)**: Node identity, online status
-- **Screen 2 (Messages)**: Last 3 received messages
-- **Screen 3 (Node Info)**: Type, uptime, battery voltage
+- **Home**: address, nodes in the mesh, new messages
+- **Messages**: the two newest messages; long press replies to the last direct one
+- **Quick message**: pick a ready text with the button and send it, no phone needed
+- **Neighbours**: nodes heard directly, with signal and age
+- **About**: role, uptime, pairing PIN
+- Cyrillic and other letters the screen font lacks are shown in Latin letters
 - Smart refresh (only on content changes)
-- PRG button cycles screens
+- USR button: short press = next screen, long press = act on the screen, 3 s = SOS
 - Low power consumption
 
 ### 💬 Messaging
@@ -500,6 +503,27 @@ route. At most one notice per destination every 30 seconds. A silent
 destination, or a neighbour heard lately (a lossy link), gets no notice.
 
 `stats` adds `prioritiesCapped`, `routesLostSent` and `routesLostHeard`.
+
+## New in 0.14.0
+
+**A node you can use without a phone.** Still protocol 4.
+
+- Five screens on the e-ink display, cycled with a short press of USR: home,
+  messages, quick message, neighbours, about this node
+- Quick messages: on the quick message screen a short press shows the next
+  text and a long press sends it to `svet`. A long press on the messages
+  screen opens a reply to the newest direct message. The same text to the same
+  place is not sent twice within 10 s
+- Up to 8 texts of 60 bytes, kept in flash; defaults are ready to use
+- CLI `quick` (list, `add`, `set N`, `del N`, `reset`, `send N [address]`)
+- BLE `quickMessages`, `setQuickMessages` (`texts` or `reset`), `sendQuick`
+  (`index`, optional `to`); event `quickSent` (with `button: true` when sent
+  from the node itself)
+- Pairing PIN, "SOS sent" and other notices now actually show on screen
+- Cyrillic (Serbian, Russian, Macedonian, Ukrainian) and Latin letters with
+  marks are written in plain Latin on screen (Đorđe → Djordje); long text is
+  wrapped and cut with "..."
+- `hw_test.py` gained the `quick` test; HARDWARE_TEST.md lists button checks
 
 ## New in 0.13.1
 
