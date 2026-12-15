@@ -47,7 +47,8 @@ void controlWiFi(const String& args);
 void controlBluetooth(const String& args);
 void controlLED(const String& args);
 void controlScreen(const String& args);
-void sendMessage(const String& args, uint8_t priority = PRIORITY_DIRECT);
+void sendMessage(const String& args, uint8_t priority = 0);
+void controlPriorities(const String& args);
 void broadcastMessage(const String& message);
 void scanNetwork();
 void controlPin(const String& args);
@@ -282,6 +283,12 @@ void setup() {
     }
   });
 
+  // A node we couldn't reach is reachable again
+  meshNode->setOnRouteBack([](const String& address, uint8_t hops) {
+    Serial.printf("ROUTE BACK: %s can be reached again\n", address.c_str());
+    if (mobileAPI) mobileAPI->notifyRouteBack(address, hops);
+  });
+
   // MQTT bridge (Home Assistant): messages from MQTT go out on the mesh
   RealMeshMqtt::instance().load();
   RealMeshMqtt::instance().setSendHandler([](const String& to, const String& text) -> String {
@@ -375,6 +382,7 @@ void setup() {
   Serial.println("  status    - Show node status");
   Serial.println("  send <addr> <msg> - Send message (use 'svet' for public)");
   Serial.println("  important <addr> <msg> - Direct message that goes ahead of others");
+  Serial.println("  prio [public|channel|direct|announce|cap <n> | reset] - Priorities by type");
   Serial.println("  trace <addr>     - Show the path to a node and the signal on each hop");
   Serial.println("  broadcast <msg>   - Send to public channel");
   Serial.println("  scan      - Scan for nodes");
@@ -532,6 +540,8 @@ void processCommand(const String& command) {
     sendMessage(args);
   } else if (cmd == "important") {
     sendMessage(args, PRIORITY_IMPORTANT);
+  } else if (cmd == "prio") {
+    controlPriorities(args);
   } else if (cmd == "broadcast") {
     broadcastMessage(args);
   } else if (cmd == "trace") {
@@ -773,6 +783,7 @@ void showHelp() {
   Serial.println("Messaging:");
   Serial.println("  send <addr> <msg> - Send message (use 'svet' for public)");
   Serial.println("  important <addr> <msg> - Direct message that goes ahead of others");
+  Serial.println("  prio [public|channel|direct|announce|cap <n> | reset] - Priorities by type");
   Serial.println("  broadcast <msg>   - Send to public channel");
   Serial.println("");
   Serial.println("Network:");
@@ -1350,4 +1361,33 @@ void controlMqtt(const String& args) {
   Serial.printf("  Wi-Fi %s, server %s:%u%s, topics %s/...\n", now.ssid.isEmpty() ? "(not set)" : now.ssid.c_str(),
                 now.host.isEmpty() ? "(not set)" : now.host.c_str(), now.port,
                 now.user.isEmpty() ? "" : (" as " + now.user).c_str(), now.prefix.c_str());
+}
+
+// "prio": show; "prio direct 150", "prio cap 100", "prio reset"
+void controlPriorities(const String& args) {
+  if (!meshNode) return;
+  RealMeshPriorities p = meshNode->priorities();
+  String a = args;
+  a.trim();
+  if (a == "reset") {
+    meshNode->setPriorities(RealMeshPriorities());
+  } else if (a.length()) {
+    int space = a.indexOf(' ');
+    String type = space > 0 ? a.substring(0, space) : a;
+    int value = space > 0 ? a.substring(space + 1).toInt() : -1;
+    uint8_t* field = type == "public" ? &p.publicMsg : type == "channel" ? &p.channel
+                   : type == "direct" ? &p.direct : type == "announce" ? &p.announce
+                   : type == "cap" ? &p.globalCap : nullptr;
+    if (!field || value < 0 || value > 255) {
+      Serial.println("Usage: prio public|channel|direct|announce|cap <n>, or prio reset");
+      return;
+    }
+    *field = (uint8_t)value;
+    meshNode->setPriorities(p);   // clamped to the allowed range
+  }
+  const RealMeshPriorities& now = meshNode->priorities();
+  Serial.printf("Priorities: public %u, channel %u, direct %u, announce %u; global cap %u%s\n",
+                now.publicMsg, now.channel, now.direct, now.announce, now.globalCap,
+                now.isDefault() ? " (defaults)" : "");
+  Serial.printf("Important messages %u, SOS 255\n", (unsigned)PRIORITY_IMPORTANT);
 }

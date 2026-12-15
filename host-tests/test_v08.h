@@ -318,7 +318,8 @@ static void testSendDirectKeepsPriorityInRange() {
     sim.run(5000);
     struct Case { int asked; int sent; } cases[] = {
         {PRIORITY_DIRECT, PRIORITY_DIRECT}, {PRIORITY_IMPORTANT, PRIORITY_IMPORTANT},
-        {255, PRIORITY_USER_MAX}, {10, PRIORITY_PUBLIC}, {0, PRIORITY_PUBLIC}, {180, 180}};
+        {255, PRIORITY_USER_MAX}, {10, PRIORITY_PUBLIC}, {1, PRIORITY_PUBLIC}, {180, 180},
+        {0, PRIORITY_DIRECT}};   // 0: the node's default for direct messages (0.9.0)
     for (const Case& c : cases) {
         sim[a].transmitted.clear();
         size_t before = sim[b].inbox.size();
@@ -532,7 +533,7 @@ static void testRouteAnnounceIgnoresJunk() {
     CHECK(before != nullptr);
     const uint8_t payloads[][14] = {
         {0},                                             // too short
-        {2, 3, 0,0,0,0,0,0,0,0, 'c','@','x', 0},         // unknown kind
+        {3, 3, 0,0,0,0,0,0,0,0, 'c','@','x', 0},         // unknown kind
         {1, 3, 0,0,0,0,0,0,0,0, '@','x', 0, 0},          // no name
         {1, 3, 0,0,0,0,0,0,0,0, 'c','e','c','a'},        // no @
     };

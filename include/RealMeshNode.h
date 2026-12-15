@@ -78,7 +78,8 @@ public:
     // "svet" or "@" as target sends to everyone, "#name" to a private channel.
     // priority applies to direct messages (PRIORITY_DIRECT, or e.g.
     // PRIORITY_IMPORTANT); public and channel messages go at PRIORITY_PUBLIC
-    uint32_t sendMessage(const String& targetAddress, const String& message, uint8_t priority = PRIORITY_DIRECT);
+    // priority 0: the node's own choice for direct messages (priorities())
+    uint32_t sendMessage(const String& targetAddress, const String& message, uint8_t priority = 0);
     uint32_t sendPublicMessage(const String& message);
     uint32_t sendEmergencyMessage(const String& message, uint8_t repeats = 0);
     // Traceroute to name@subdomain. Returns the trace ID, or 0 (see getLastSendError)
@@ -139,6 +140,9 @@ public:
     const NameTakenInfo& nameTakenDetails() const { return nameTakenInfo; }
     typedef std::function<void(const NameTakenInfo& info)> OnNameTaken;
     void setOnNameTaken(OnNameTaken callback) { nameTakenCallback = callback; }
+    // A node whose route broke can be reached again (ROUTE_ANNOUNCE "back")
+    typedef std::function<void(const String& address, uint8_t hops)> OnRouteBack;
+    void setOnRouteBack(OnRouteBack callback) { routeBackCallback = callback; }
 
     // Static routes: "everything I don't know goes through X". Kept across
     // restarts; used only when no route was learned.
@@ -146,6 +150,9 @@ public:
     bool addStaticRoute(const String& pattern, const String& via);
     bool removeStaticRoute(const String& pattern);
     void clearStaticRoutes();
+    // Per-type priorities (RealMeshPriorities.h), kept across restarts
+    const RealMeshPriorities& priorities() const;
+    void setPriorities(const RealMeshPriorities& p);
     // Saves what must survive a restart (a backbone node's name registry)
     void prepareRestart();
     bool addAdmin(const String& address);
@@ -232,9 +239,11 @@ private:
     void loadNameRegistry();
     void saveNameRegistry();
     void saveStaticRoutes();
+    void loadPriorities();
     OnProbeDone probeDoneCallback;
     NameTakenInfo nameTakenInfo;
     OnNameTaken nameTakenCallback;
+    OnRouteBack routeBackCallback;
     RealMeshAdminRequests adminRequests;
     OnAdminReply adminReplyCallback;
     uint16_t nextAdminTag = 0;

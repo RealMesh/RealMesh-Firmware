@@ -341,8 +341,9 @@ String RealMeshAPI::processJsonCommand(const String& jsonStr) {
     } else if (command == "send") {
         String address = doc["address"];
         String message = doc["message"];
-        // "important": true, or "priority": 64-254 (direct messages only)
-        uint8_t priority = PRIORITY_DIRECT;
+        // "important": true, or "priority": 64-254 (direct messages only);
+        // otherwise the node's own default for direct messages
+        uint8_t priority = 0;
         if (doc["important"] | false) priority = PRIORITY_IMPORTANT;
         if (doc["priority"].is<int>()) {
             int p = doc["priority"].as<int>();
@@ -398,6 +399,8 @@ String RealMeshAPI::processJsonCommand(const String& jsonStr) {
         return probeCommand();
     } else if (command == "routes" || command == "setRoute" || command == "removeRoute") {
         return routesCommand(command, doc);
+    } else if (command == "priorities" || command == "setPriorities") {
+        return prioritiesCommand(command, doc);
     } else if (command == "history") {
         // Ask a backbone node nearby for the public messages we missed
         if (!meshNode) return createResponse(false, "", "Node not initialized");
@@ -574,6 +577,8 @@ String RealMeshAPI::getNetworkStats() {
     doc["prioritiesCapped"] = stats.prioritiesCapped; // backbone: other subdomains' messages lowered
     doc["routesLostSent"] = stats.routesLostSent;    // told a sender the way broke here
     doc["routesLostHeard"] = stats.routesLostHeard;  // routes dropped (or retried at once) on such notices
+    doc["routesBackSent"] = stats.routesBackSent;    // told such a sender the way works again
+    doc["routesBackHeard"] = stats.routesBackHeard;  // a lost node reachable again
     RealMeshNode::AirStats air = meshNode->getAirStats();
     if (air.noiseKnown) doc["noiseFloor"] = (int)lroundf(air.noiseFloor);   // dBm
     doc["receiveErrors"] = air.receiveErrors;
@@ -1096,6 +1101,17 @@ void RealMeshAPI::notifyNameTaken(const RealMeshNode::NameTakenInfo& info) {
     recordEvent(doc);
 }
 
+void RealMeshAPI::notifyRouteBack(const String& address, uint8_t hops) {
+    // A node we couldn't reach can be reached again: the app may offer to
+    // send failed messages to it once more
+    JsonDocument doc;
+    doc["type"] = "routeBack";
+    doc["address"] = address;
+    doc["hops"] = hops;
+    doc["timestamp"] = millis() / 1000;
+    recordEvent(doc);
+}
+
 void RealMeshAPI::notifyBattery() {
     RealMeshBattery& battery = RealMeshBattery::instance();
     JsonDocument doc;
@@ -1508,6 +1524,50 @@ String RealMeshAPI::routesCommand(const String& command, const JsonDocument& doc
     }
     out["max"] = RealMeshStaticRoutes::MAX_ROUTES;
     out["used"] = meshNode->getNetworkStats().staticRouted;
+    String result;
+    serializeJson(out, result);
+    return createResponse(true, result);
+}
+
+String RealMeshAPI::prioritiesCommand(const String& command, const JsonDocument& doc) {
+    // {"command":"priorities"}: this node's per-type priorities and their limits
+    // {"command":"setPriorities","public":64,"channel":64,"direct":128,"announce":32,"globalCap":128}
+    //   any subset; {"command":"setPriorities","reset":true} restores the defaults
+    if (!meshNode) return createResponse(false, "", "Node not initialized");
+    if (command == "setPriorities") {
+        RealMeshPriorities p = (doc["reset"] | false) ? RealMeshPriorities() : meshNode->priorities();
+        auto take = [&](const char* key, uint8_t& field, int lo, int hi) -> bool {
+            if (!doc[key].is<int>()) return true;
+            int v = doc[key].as<int>();
+            if (v < lo || v > hi) return false;
+            field = (uint8_t)v;
+            return true;
+        };
+        const int lo = RealMeshPriorities::TYPE_MIN, hi = RealMeshPriorities::TYPE_MAX;
+        if (!take("public", p.publicMsg, lo, hi) || !take("channel", p.channel, lo, hi) ||
+            !take("direct", p.direct, RealMeshPriorities::DIRECT_MIN, hi) || !take("announce", p.announce, lo, hi) ||
+            !take("globalCap", p.globalCap, RealMeshPriorities::CAP_MIN, RealMeshPriorities::CAP_MAX)) {
+            return createResponse(false, "", "Priorities are " + String(lo) + "-" + String(hi) + " (direct from " +
+                                  String(RealMeshPriorities::DIRECT_MIN) + "), the global cap " +
+                                  String(RealMeshPriorities::CAP_MIN) + "-" + String(RealMeshPriorities::CAP_MAX));
+        }
+        meshNode->setPriorities(p);
+    }
+    const RealMeshPriorities& p = meshNode->priorities();
+    JsonDocument out;
+    out["public"] = p.publicMsg;
+    out["channel"] = p.channel;
+    out["direct"] = p.direct;
+    out["announce"] = p.announce;
+    out["globalCap"] = p.globalCap;
+    out["default"] = p.isDefault();
+    out["important"] = PRIORITY_IMPORTANT;
+    out["min"] = RealMeshPriorities::TYPE_MIN;
+    out["max"] = RealMeshPriorities::TYPE_MAX;
+    out["directMin"] = RealMeshPriorities::DIRECT_MIN;
+    out["capMin"] = RealMeshPriorities::CAP_MIN;
+    out["capMax"] = RealMeshPriorities::CAP_MAX;
+    out["capped"] = meshNode->getNetworkStats().prioritiesCapped;
     String result;
     serializeJson(out, result);
     return createResponse(true, result);

@@ -182,6 +182,7 @@ bool RealMeshNode::begin(const String& desiredNodeId, const String& desiredSubdo
     loadStaticRoutes();
     router->setStaticRoutes(&staticRoutes);
     loadNameRegistry();
+    loadPriorities();
     router->setChannels(&channels);
     router->setProbeCallback([this](const std::vector<ProbeResult>& results) {
         logEvent("INFO", "Who hears me: " + String(results.size()) + " neighbours answered");
@@ -195,6 +196,10 @@ bool RealMeshNode::begin(const String& desiredNodeId, const String& desiredSubdo
         logEvent("WARNING", "Name " + ownAddress.getFullAddress() + " is taken by another node (told by " +
                  nameTakenInfo.toldBy + "). Pick another name.");
         if (nameTakenCallback) nameTakenCallback(nameTakenInfo);
+    });
+    router->setRouteBackCallback([this](const NodeAddress& destination, uint8_t hops) {
+        logEvent("INFO", destination.getFullAddress() + " can be reached again (" + String(hops) + " hops on)");
+        if (routeBackCallback) routeBackCallback(destination.getFullAddress(), hops);
     });
     router->setKeyCallback([this](const NodeAddress& peer, RealMeshRouter::KeyEvent event) {
         const char* name = event == RealMeshRouter::KEY_LEARNED ? "learned"
@@ -1539,6 +1544,29 @@ void RealMeshNode::saveStaticRoutes() {
     if (!prefs.begin("rmroutes", false)) return;
     prefs.putString("list", staticRoutes.serialize());
     prefs.end();
+}
+
+void RealMeshNode::loadPriorities() {
+    Preferences prefs;
+    if (!prefs.begin("rmprio", true)) return;
+    String text = prefs.getString("p", "");
+    prefs.end();
+    if (text.length() && router) router->setPriorities(RealMeshPriorities::deserialize(text));
+}
+
+const RealMeshPriorities& RealMeshNode::priorities() const {
+    static const RealMeshPriorities defaults;
+    return router ? router->getPriorities() : defaults;
+}
+
+void RealMeshNode::setPriorities(const RealMeshPriorities& p) {
+    if (!router) return;
+    router->setPriorities(p);
+    Preferences prefs;
+    if (!prefs.begin("rmprio", false)) return;
+    prefs.putString("p", router->getPriorities().serialize());
+    prefs.end();
+    logEvent("INFO", "Priorities: " + router->getPriorities().serialize());
 }
 
 bool RealMeshNode::addStaticRoute(const String& pattern, const String& via) {

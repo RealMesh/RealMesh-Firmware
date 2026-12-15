@@ -10,6 +10,7 @@
 #include "RealMeshAirtime.h"
 #include "RealMeshNameRegistry.h"
 #include "RealMeshStaticRoutes.h"
+#include "RealMeshPriorities.h"
 #include <map>
 #include <vector>
 #include <functional>
@@ -95,9 +96,13 @@ public:
     // encrypted: only the destination can read it (see RealMeshKeys.h). If
     // we don't have its key yet the message waits while we ask for it.
     // priority: 0-255, higher first (MessagePriority); kept between
-    // PRIORITY_PUBLIC and PRIORITY_USER_MAX (255 is SOS only)
+    // PRIORITY_PUBLIC and PRIORITY_USER_MAX (255 is SOS only). 0 means the
+    // node's own choice for direct messages (setPriorities).
     uint32_t sendDirectMessage(const NodeAddress& destination, const String& message, bool encrypted = false,
-                               uint8_t priority = PRIORITY_DIRECT);
+                               uint8_t priority = 0);
+    // Per-type priorities (RealMeshPriorities.h); values are clamped
+    void setPriorities(const RealMeshPriorities& p) { priorities = p; priorities.clamp(); }
+    const RealMeshPriorities& getPriorities() const { return priorities; }
     uint32_t sendPublicMessage(const String& message);
     // Private channel (RealMeshChannels.h): goes to the whole network, only
     // nodes with the channel's key can read it. 0 if the channel is unknown.
@@ -133,6 +138,10 @@ public:
     // callback with the holder's UUID and how long ago the holder was heard.
     typedef std::function<void(const NodeUUID& holder, uint32_t holderAgeMin, const NodeAddress& toldBy)> OnNameConflict;
     void setNameConflictCallback(OnNameConflict callback) { nameConflictCallback = callback; }
+    // A relay told us that a node whose route broke can be reached again
+    typedef std::function<void(const NodeAddress& destination, uint8_t hops)> OnRouteBack;
+    void setRouteBackCallback(OnRouteBack callback) { routeBackCallback = callback; }
+    size_t getLostReportCount() const { return lostReports.size(); }
     size_t getNameRegistrySize() const { return names.size(); }
     bool isNameTaken() const { return nameTaken; }
     // Backbone nodes keep the registry across restarts. Due a minute after
@@ -442,6 +451,22 @@ private:
     bool noteRouteLost(const MessagePacket& packet);
     void handleRouteLost(const MessagePacket& packet);
     std::map<String, uint32_t> routeLostSentAt;   // destination -> when we last told someone
+    // Whom we told that the way to which destination broke (RM_ROUTE_BACK_WINDOW_MS)
+    struct LostReport {
+        NodeAddress destination;
+        NodeAddress source;
+        uint8_t deadHop;
+        uint32_t at;
+        bool asked;                // route request for the destination sent
+    };
+    std::vector<LostReport> lostReports;
+    void rememberLostReport(const NodeAddress& destination, const NodeAddress& source, uint8_t deadHop, uint32_t now);
+    void forgetLostReportsBetween(const MessagePacket& packet);
+    void processLostReports(uint32_t now);
+    void sendRouteBack(const LostReport& report, uint8_t hops);
+    void learnFromRouteBack(const MessagePacket& packet, int16_t rssi, float snr, bool forUs);
+    OnRouteBack routeBackCallback;
+    RealMeshPriorities priorities;
     std::map<uint8_t, uint32_t> heardFrom;        // neighbour short ID -> last copy heard from it
     std::vector<HopWatch> hopWatches;
     // Public history (RM_HISTORY_SIZE)

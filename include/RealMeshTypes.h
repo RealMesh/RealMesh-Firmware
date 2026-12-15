@@ -29,13 +29,16 @@ enum MessageType : uint8_t {
     MSG_PROBE = 0x0E,          // "who hears me?": neighbours only, never relayed
     MSG_PROBE_REPLY = 0x0F,    // "I do, this well": to the asker, one hop
     MSG_ROUTE_ANNOUNCE = 0x10  // ROUTE_ANNOUNCE (DESIGN.md): a route changed; kind 1 = "my way to X broke here",
-                               // sent back to the sender of the packet that couldn't go on
+                               // sent back to the sender of the packet that couldn't go on; kind 2 = "X can be
+                               // reached through me again", to the same sender once the way is back
 };
 
-// MSG_ROUTE_ANNOUNCE payload: kind, the silent next hop's short ID, the
-// destination's UUID (zeros if not known), then its address "name@subdomain"
+// MSG_ROUTE_ANNOUNCE payload: kind, then for LOST the silent next hop's
+// short ID and for BACK the hops from the announcing node to X, then X's
+// UUID (zeros if not known), then its address "name@subdomain"
 enum RouteAnnounceKind : uint8_t {
-    ROUTE_ANNOUNCE_LOST = 1
+    ROUTE_ANNOUNCE_LOST = 1,
+    ROUTE_ANNOUNCE_BACK = 2
 };
 
 // Message priority (DESIGN.md "Конфигурабилни приоритети"): a number
@@ -202,7 +205,9 @@ struct NetworkStats {
     uint32_t nameConflicts;      // nodes told that the name they use is taken
     uint32_t routesLostSent;     // "the way to X broke here" sent back to a sender
     uint32_t routesLostHeard;    // such notices that made us drop a route (or retry at once)
-    uint32_t prioritiesCapped;   // backbone: other subdomains' messages lowered to RM_PRIORITY_GLOBAL_CAP
+    uint32_t routesBackSent;     // "X can be reached through me again" sent to a sender we told it broke
+    uint32_t routesBackHeard;    // such notices that reached us
+    uint32_t prioritiesCapped;   // backbone: other subdomains' messages lowered to the global cap
     uint32_t messagesDelivered;  // our direct messages confirmed by ACK
     uint32_t messagesFailed;     // our direct messages that got no ACK after all retries
     uint32_t heldMessages;       // backbone: messages kept for nodes out of reach

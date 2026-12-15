@@ -65,6 +65,7 @@ void RealMeshRouter::loop() {
     processProbe(now);
     processKeyWaits(now);
     processHeld(now);
+    processLostReports(now);
     txQueue.dropExpired(now, RM_MESSAGE_MAX_AGE);
     pumpTxQueue(now);
 
@@ -98,6 +99,7 @@ bool RealMeshRouter::processIncomingPacket(const MessagePacket& packet, int16_t 
         if (heardFrom.size() >= 64 && !heardFrom.count(onAir)) heardFrom.clear();
         heardFrom[onAir] = millis();
     }
+    if (!lostReports.empty()) forgetLostReportsBetween(packet);
 
     // Our own packet, relayed back to us by a neighbour
     if (isOwnPacket(packet)) {
@@ -152,8 +154,12 @@ bool RealMeshRouter::processIncomingPacket(const MessagePacket& packet, int16_t 
     }
     if (packet.header.messageType == MSG_ROUTE_ANNOUNCE && !isPacketForUs(packet)) {
         // On the way back to the sender: nodes whose route went the same
-        // broken way drop it too
-        noteRouteLost(packet);
+        // broken way drop it too; a "back" notice teaches them the new way
+        if (packet.header.payloadLength >= 1 && packet.payload[0] == ROUTE_ANNOUNCE_BACK) {
+            learnFromRouteBack(packet, rssi, snr, false);
+        } else {
+            noteRouteLost(packet);
+        }
     }
 
     if (isPacketForUs(packet)) {
@@ -208,7 +214,11 @@ bool RealMeshRouter::processIncomingPacket(const MessagePacket& packet, int16_t 
                 handleProbeReply(packet, rssi, snr);
                 return false;
             case MSG_ROUTE_ANNOUNCE:
-                handleRouteLost(packet);
+                if (packet.header.payloadLength >= 1 && packet.payload[0] == ROUTE_ANNOUNCE_BACK) {
+                    learnFromRouteBack(packet, rssi, snr, true);
+                } else {
+                    handleRouteLost(packet);
+                }
                 return false;
             case MSG_NAME_CONFLICT:
                 // Meant for the node with the payload's UUID; if that is
@@ -529,11 +539,16 @@ bool RealMeshRouter::queueRelay(const MessagePacket& packet, int16_t rssi, float
     forward.header.hopCount++;
     // DESIGN.md "пеглање": high local priorities stay local. A backbone node
     // carrying someone else's subdomain's message lowers it to the global cap.
+    // Public messages and announces go no higher than an ordinary public
+    // message out there; direct messages no higher than our global cap.
     if (isBackbone() && forward.header.priority != PRIORITY_EMERGENCY &&
-        forward.header.priority > RM_PRIORITY_GLOBAL_CAP &&
         !forward.source.subdomain.equalsIgnoreCase(ownAddress.subdomain)) {
-        forward.header.priority = RM_PRIORITY_GLOBAL_CAP;
-        stats.prioritiesCapped++;
+        bool toAll = isBroadcast(forward) || forward.header.messageType == MSG_HEARTBEAT;
+        uint8_t cap = toAll ? std::min<uint8_t>(priorities.globalCap, PRIORITY_PUBLIC) : priorities.globalCap;
+        if (forward.header.priority > cap) {
+            forward.header.priority = cap;
+            stats.prioritiesCapped++;
+        }
     }
 
     if (!isBroadcast(forward)) {
@@ -672,6 +687,7 @@ void RealMeshRouter::processHeld(uint32_t now) {
 uint32_t RealMeshRouter::sendDirectMessage(const NodeAddress& destination, const String& message, bool encrypted,
                                            uint8_t priority) {
     // 255 is SOS only, and a message is never below system traffic
+    if (priority == 0) priority = priorities.direct;
     if (priority > PRIORITY_USER_MAX) priority = PRIORITY_USER_MAX;
     if (priority < PRIORITY_PUBLIC) priority = PRIORITY_PUBLIC;
     if (!destination.isValid() || destination.getFullAddress() == ownAddress.getFullAddress()) {
@@ -746,7 +762,7 @@ uint32_t RealMeshRouter::sendDirectMessage(const NodeAddress& destination, const
 uint32_t RealMeshRouter::sendPublicMessage(const String& message) {
     NodeAddress broadcast = {};  // Empty address = whole network ("svet")
     if (message.isEmpty() || message.length() > maxMessageLength(broadcast)) return 0;
-    std::vector<MessagePacket> packets = buildPackets(broadcast, message, PRIORITY_PUBLIC, false);
+    std::vector<MessagePacket> packets = buildPackets(broadcast, message, priorities.publicMsg, false);
     if (packets.empty()) return 0;
     if (packets.size() > 1) {
         Serial.printf("[ROUTER] Long message %08x in %u parts\n", packets[0].header.messageId,
@@ -764,7 +780,7 @@ uint32_t RealMeshRouter::sendChannelMessage(const String& channel, const String&
     NodeAddress broadcast = {};
     // Sized like an encrypted message: the channel adds the same overhead
     if (message.isEmpty() || message.length() > maxMessageLength(broadcast, true)) return 0;
-    std::vector<MessagePacket> packets = buildPackets(broadcast, message, PRIORITY_PUBLIC, true);
+    std::vector<MessagePacket> packets = buildPackets(broadcast, message, priorities.channel, true);
     if (packets.empty()) return 0;
     for (MessagePacket& p : packets) {
         p.header.routingFlags = (p.header.routingFlags & ~ROUTE_ENCRYPTED) | ROUTE_CHANNEL;
@@ -1051,6 +1067,7 @@ bool RealMeshRouter::sendAnnounce() {
     if (telemetrySource) announce.telemetry = telemetrySource();
 
     MessagePacket packet = RealMeshPacket::createHeartbeatPacket(ownAddress, announce);
+    packet.header.priority = priorities.announce;
     originate(packet, false);
 
     lastAnnounce = millis();
@@ -1588,14 +1605,15 @@ void RealMeshRouter::sendRouteLost(const MessagePacket& stuck, uint8_t deadHop, 
     seenPackets.checkAndRemember(ownAddress.uuid.bytes, RM_UUID_LENGTH, packetKey(notice), now);
     enqueue(notice, now + randomBelow(RM_RELAY_JITTER_MS), false, false);
     stats.routesLostSent++;
+    rememberLostReport(stuck.destination, stuck.source, deadHop, now);
     Serial.printf("[ROUTER] Told %s the way to %s broke here\n",
                   stuck.source.getFullAddress().c_str(), to.c_str());
 }
 
-static bool readRouteLost(const MessagePacket& packet, NodeAddress& destination) {
+static bool readRouteAnnounce(const MessagePacket& packet, uint8_t kind, NodeAddress& destination) {
     const size_t head = 2 + RM_UUID_LENGTH;
     if (packet.header.payloadLength <= head || packet.header.payloadLength > RM_MAX_PAYLOAD_SIZE) return false;
-    if (packet.payload[0] != ROUTE_ANNOUNCE_LOST) return false;
+    if (packet.payload[0] != kind) return false;
     String text((const char*)packet.payload + head, packet.header.payloadLength - head);
     int at = text.indexOf('@');
     if (at <= 0 || at >= (int)text.length() - 1) return false;
@@ -1607,7 +1625,7 @@ static bool readRouteLost(const MessagePacket& packet, NodeAddress& destination)
 
 bool RealMeshRouter::noteRouteLost(const MessagePacket& packet) {
     NodeAddress destination;
-    if (!readRouteLost(packet, destination)) return false;
+    if (!readRouteAnnounce(packet, ROUTE_ANNOUNCE_LOST, destination)) return false;
     // Whoever put this copy on air: the source itself or the last relay
     uint8_t from = packet.header.hopCount == 0 ? shortId(packet.source) : packet.header.pathHistory[0];
     auto it = routingTable.find(addressToKey(destination));
@@ -1620,7 +1638,7 @@ bool RealMeshRouter::noteRouteLost(const MessagePacket& packet) {
 
 void RealMeshRouter::handleRouteLost(const MessagePacket& packet) {
     NodeAddress destination;
-    if (!readRouteLost(packet, destination)) return;
+    if (!readRouteAnnounce(packet, ROUTE_ANNOUNCE_LOST, destination)) return;
     removeRoute(destination);
     bool retried = false;
     uint32_t now = millis();
@@ -1632,6 +1650,106 @@ void RealMeshRouter::handleRouteLost(const MessagePacket& packet) {
         retried = true;
     }
     if (retried) stats.routesLostHeard++;
+}
+
+// ----------------------------------------------------------------------------
+// ROUTE_ANNOUNCE "back": the way that broke works again
+// ----------------------------------------------------------------------------
+
+void RealMeshRouter::rememberLostReport(const NodeAddress& destination, const NodeAddress& source, uint8_t deadHop,
+                                        uint32_t now) {
+    String d = addressToKey(destination), s = addressToKey(source);
+    for (LostReport& r : lostReports) {
+        if (addressToKey(r.destination) == d && addressToKey(r.source) == s) {
+            r.deadHop = deadHop;
+            r.at = now;
+            r.asked = false;
+            return;
+        }
+    }
+    if (lostReports.size() >= RM_ROUTE_BACK_MAX) lostReports.erase(lostReports.begin());   // the oldest
+    lostReports.push_back({ destination, source, deadHop, now, false });
+}
+
+void RealMeshRouter::forgetLostReportsBetween(const MessagePacket& packet) {
+    // X answering the sender (its ACK passing by): they found each other
+    // without us, nothing to tell
+    if (packet.header.messageType != MSG_ACK && packet.header.messageType != MSG_DATA) return;
+    if (isBroadcast(packet)) return;
+    String from = addressToKey(packet.source), to = addressToKey(packet.destination);
+    for (size_t i = 0; i < lostReports.size();) {
+        if (addressToKey(lostReports[i].destination) == from && addressToKey(lostReports[i].source) == to) {
+            lostReports.erase(lostReports.begin() + i);
+        } else {
+            i++;
+        }
+    }
+}
+
+void RealMeshRouter::processLostReports(uint32_t now) {
+    for (size_t i = 0; i < lostReports.size();) {
+        LostReport& r = lostReports[i];
+        if (now - r.at > RM_ROUTE_BACK_WINDOW_MS) {
+            lostReports.erase(lostReports.begin() + i);
+            continue;
+        }
+        // A way to X learned (or refreshed) after the break, not through the
+        // sender itself: tell the sender once
+        RoutingEntry* route = findRoute(r.destination);
+        if (route && (int32_t)(route->lastHeard - r.at) > 0 && route->nextHopId != shortId(r.source) &&
+            route->hopCount > 0) {
+            sendRouteBack(r, (uint8_t)std::min<uint16_t>(route->hopCount, 255));
+            lostReports.erase(lostReports.begin() + i);
+            continue;
+        }
+        // The silent neighbour is back: ask whether X is there too (once)
+        auto heard = heardFrom.find(r.deadHop);
+        if (!r.asked && heard != heardFrom.end() && (int32_t)(heard->second - r.at) > 0) {
+            r.asked = true;
+            Serial.printf("[ROUTER] #%02x is back, asking for the way to %s\n", r.deadHop,
+                          r.destination.getFullAddress().c_str());
+            sendRouteRequest(r.destination);
+        }
+        i++;
+    }
+}
+
+void RealMeshRouter::sendRouteBack(const LostReport& report, uint8_t hops) {
+    MessagePacket notice = RealMeshPacket::createDataPacket(ownAddress, report.source, "", PRIORITY_CONTROL);
+    notice.header.messageType = MSG_ROUTE_ANNOUNCE;
+    uint8_t* p = notice.payload;
+    p[0] = ROUTE_ANNOUNCE_BACK;
+    p[1] = hops;
+    memcpy(p + 2, report.destination.uuid.bytes, RM_UUID_LENGTH);
+    String to = report.destination.getFullAddress();
+    size_t room = RealMeshPacket::maxPayloadFor(ownAddress, report.source) - 2 - RM_UUID_LENGTH;
+    size_t n = std::min<size_t>(to.length(), room);
+    memcpy(p + 2 + RM_UUID_LENGTH, to.c_str(), n);
+    notice.header.payloadLength = 2 + RM_UUID_LENGTH + n;
+    originate(notice, false);
+    stats.routesBackSent++;
+    Serial.printf("[ROUTER] Told %s that %s can be reached through us again (%u hops)\n",
+                  report.source.getFullAddress().c_str(), to.c_str(), (unsigned)hops);
+}
+
+void RealMeshRouter::learnFromRouteBack(const MessagePacket& packet, int16_t rssi, float snr, bool forUs) {
+    NodeAddress target;
+    if (!readRouteAnnounce(packet, ROUTE_ANNOUNCE_BACK, target)) return;
+    uint8_t hops = packet.payload[1];
+    if (hops == 0 || target.getFullAddress() == ownAddress.getFullAddress()) return;
+    // X is that many hops beyond the announcing node, which we reach the
+    // way this copy came
+    uint8_t via = packet.header.hopCount == 0 ? shortId(packet.source) : packet.header.pathHistory[0];
+    if (via == 0) return;
+    NodeAddress viaAddress;
+    auto it = neighbours.find(via);
+    if (it != neighbours.end()) viaAddress = it->second.address;
+    addRouteVia(target, via, viaAddress, packet.header.hopCount + 1 + hops, rssi, snr);
+    if (!forUs) return;
+    stats.routesBackHeard++;
+    Serial.printf("[ROUTER] %s can be reached again (told by %s)\n", target.getFullAddress().c_str(),
+                  packet.source.getFullAddress().c_str());
+    if (routeBackCallback) routeBackCallback(target, hops);
 }
 
 void RealMeshRouter::removeQueuedCopies(uint32_t messageId) {
@@ -2110,6 +2228,7 @@ void RealMeshRouter::printNetworkStats() {
                   s.relaysCancelled, s.messagesDelivered, s.messagesFailed);
     Serial.printf("Hop resends: %u, tries never sent: %u\n", s.hopResends, s.unsentTries);
     Serial.printf("Broken routes reported: %u, notices acted on: %u, priorities lowered: %u\n", s.routesLostSent, s.routesLostHeard, s.prioritiesCapped);
+    Serial.printf("Routes back: told %u, heard %u\n", s.routesBackSent, s.routesBackHeard);
     Serial.printf("Known nodes: %u, queue: %d, pending ACKs: %d\n",
                   s.routingTableSize, (int)txQueue.size(), (int)pendingDeliveries.size());
     Serial.printf("Airtime last hour: %u ms (%u%% of budget)\n", s.airtimeUsedMs, s.networkLoad);

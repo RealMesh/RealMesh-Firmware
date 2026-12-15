@@ -136,6 +136,13 @@
 // destination per gap.
 #define RM_ROUTE_LOST_GAP_MS       30000UL
 #define RM_ROUTE_LOST_SILENCE_MS   60000UL  // ...and only for a neighbour not heard at all for this long
+// The node that reported a broken way remembers whom it told. When the way
+// to X works again (the silent neighbour is heard again and answers a route
+// request, or X's own traffic passes by), it tells that sender once, so
+// it can send to X again without a flood. Nothing is sent if the two talk
+// again meanwhile (an ACK between them passed by), or after the window.
+#define RM_ROUTE_BACK_WINDOW_MS    1800000UL
+#define RM_ROUTE_BACK_MAX          8
 #define RM_TX_BUSY_BACKOFF_MS      700      // channel busy: retry after this (x attempt)
 #define RM_TX_MAX_SEND_ATTEMPTS    5
 
@@ -186,6 +193,9 @@
 // Priorities (RealMeshTypes.h): a backbone node carrying a message out of
 // its sender's subdomain lowers anything above this to it ("пеглање"), so
 // local high priorities don't crowd the shared network. SOS is never lowered.
+// The default; each backbone node can set its own (RealMeshPriorities).
+// Public messages and announces from another subdomain are lowered to at
+// most PRIORITY_PUBLIC: what is busy telemetry locally is rare elsewhere.
 #define RM_PRIORITY_GLOBAL_CAP     128
 
 // Duplicate detection (flooded packets seen from several neighbours)
@@ -224,6 +234,6 @@
 
 // Version Information
 #define RM_PROTOCOL_VERSION        4        // 4: priority byte is a number 0-255 (3: 18-byte header, CRC over whole packet, long messages in parts)
-#define RM_FIRMWARE_VERSION        "0.8.0"
+#define RM_FIRMWARE_VERSION        "0.9.0"
 
 #endif // REALMESH_CONFIG_H

@@ -501,6 +501,31 @@ destination, or a neighbour heard lately (a lossy link), gets no notice.
 
 `stats` adds `prioritiesCapped`, `routesLostSent` and `routesLostHeard`.
 
+## New in 0.9.0
+
+Still protocol 4: 0.8.0 and 0.9.0 nodes work together (0.8.0 ignores the
+new notice).
+
+**A route that comes back is announced.** A relay that reported a broken
+route remembers it for 30 minutes. When it hears the missing hop again, it
+asks for the destination once; when it learns a fresh route that does not go
+back through the sender, it tells the sender ("route back", the second kind of
+`ROUTE_ANNOUNCE`). The sender and the nodes on the way learn the route, so the
+next message goes straight there without a flood. If the two ends talk again
+by another way, the report is dropped and nothing is sent. The app gets a
+`routeBack` event (`address`, `hops`) to offer resending failed messages.
+
+**Priorities by message type, set on the node.** Defaults: public 64,
+private channel 64, direct 128, announce 32, and a backbone cap of 128 for
+other subdomains. Change them with `prio public|channel|direct|announce|cap <n>`
+or `prio reset` (CLI), or `priorities` / `setPriorities {"public":..,
+"channel":..,"direct":..,"announce":..,"globalCap":..}` and `{"reset":true}`
+(BLE). Types take 1-199 (direct at least 64), the cap 64-254; 200 and up stay
+for important messages and SOS. They are saved in flash. A backbone node now
+also flattens another subdomain's public messages and announces to 64 at most.
+
+`stats` adds `routesBackSent` and `routesBackHeard`.
+
 ## Installing from the browser
 
 The **Web flasher** workflow (run it from the Actions tab, or push a `v*`
