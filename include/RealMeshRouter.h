@@ -11,6 +11,7 @@
 #include "RealMeshNameRegistry.h"
 #include "RealMeshStaticRoutes.h"
 #include "RealMeshPriorities.h"
+#include "RealMeshBackboneFilter.h"
 #include <map>
 #include <vector>
 #include <functional>
@@ -103,6 +104,9 @@ public:
     // Per-type priorities (RealMeshPriorities.h); values are clamped
     void setPriorities(const RealMeshPriorities& p) { priorities = p; priorities.clamp(); }
     const RealMeshPriorities& getPriorities() const { return priorities; }
+    // What a backbone node carries for other subdomains (RealMeshBackboneFilter.h)
+    void setBackboneFilter(const RealMeshBackboneFilter& f) { backboneFilter = f; }
+    const RealMeshBackboneFilter& getBackboneFilter() const { return backboneFilter; }
     uint32_t sendPublicMessage(const String& message);
     // Private channel (RealMeshChannels.h): goes to the whole network, only
     // nodes with the channel's key can read it. 0 if the channel is unknown.
@@ -467,6 +471,9 @@ private:
     void learnFromRouteBack(const MessagePacket& packet, int16_t rssi, float snr, bool forUs);
     OnRouteBack routeBackCallback;
     RealMeshPriorities priorities;
+    RealMeshBackboneFilter backboneFilter;
+    // PASS unless we are a backbone node and the filter keeps this packet here
+    RealMeshBackboneFilter::Verdict filterVerdict(const MessagePacket& packet) const;
     std::map<uint8_t, uint32_t> heardFrom;        // neighbour short ID -> last copy heard from it
     std::vector<HopWatch> hopWatches;
     // Public history (RM_HISTORY_SIZE)

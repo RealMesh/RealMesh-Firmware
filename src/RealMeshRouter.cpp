@@ -534,6 +534,17 @@ bool RealMeshRouter::queueRelay(const MessagePacket& packet, int16_t rssi, float
         stats.relaysLeftToBackbone++;
         return false;
     }
+    // Backbone filtering: blocked senders and filtered types stay here
+    switch (filterVerdict(packet)) {
+        case RealMeshBackboneFilter::BLOCKED_SENDER:
+            stats.filteredSenders++;
+            return false;
+        case RealMeshBackboneFilter::FILTERED_TYPE:
+            stats.filteredTypes++;
+            return false;
+        default:
+            break;
+    }
 
     MessagePacket forward = packet;
     forward.header.hopCount++;
@@ -1323,6 +1334,8 @@ void RealMeshRouter::rememberPublic(const MessagePacket& packet, uint32_t now) {
     recentPublicIds.push_back(packet.header.messageId);
     if (recentPublicIds.size() > RM_HISTORY_KNOWN_IDS) recentPublicIds.erase(recentPublicIds.begin());
     if (!isBackbone()) return;
+    // What we don't carry, we don't replay later either
+    if (filterVerdict(packet) != RealMeshBackboneFilter::PASS) return;
     if (history.size() >= RM_HISTORY_SIZE) history.erase(history.begin());
     history.push_back({packet, now});
 }
@@ -1750,6 +1763,11 @@ void RealMeshRouter::learnFromRouteBack(const MessagePacket& packet, int16_t rss
     Serial.printf("[ROUTER] %s can be reached again (told by %s)\n", target.getFullAddress().c_str(),
                   packet.source.getFullAddress().c_str());
     if (routeBackCallback) routeBackCallback(target, hops);
+}
+
+RealMeshBackboneFilter::Verdict RealMeshRouter::filterVerdict(const MessagePacket& packet) const {
+    if (!isBackbone()) return RealMeshBackboneFilter::PASS;
+    return backboneFilter.judge(packet, ownAddress.subdomain);
 }
 
 void RealMeshRouter::removeQueuedCopies(uint32_t messageId) {
@@ -2229,6 +2247,9 @@ void RealMeshRouter::printNetworkStats() {
     Serial.printf("Hop resends: %u, tries never sent: %u\n", s.hopResends, s.unsentTries);
     Serial.printf("Broken routes reported: %u, notices acted on: %u, priorities lowered: %u\n", s.routesLostSent, s.routesLostHeard, s.prioritiesCapped);
     Serial.printf("Routes back: told %u, heard %u\n", s.routesBackSent, s.routesBackHeard);
+    if (s.filteredSenders || s.filteredTypes) {
+        Serial.printf("Filtered: blocked senders %u, types %u\n", s.filteredSenders, s.filteredTypes);
+    }
     Serial.printf("Known nodes: %u, queue: %d, pending ACKs: %d\n",
                   s.routingTableSize, (int)txQueue.size(), (int)pendingDeliveries.size());
     Serial.printf("Airtime last hour: %u ms (%u%% of budget)\n", s.airtimeUsedMs, s.networkLoad);

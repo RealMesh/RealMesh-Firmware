@@ -501,6 +501,34 @@ destination, or a neighbour heard lately (a lossy link), gets no notice.
 
 `stats` adds `prioritiesCapped`, `routesLostSent` and `routesLostHeard`.
 
+## New in 0.10.0
+
+Still protocol 4: works with 0.8.0 and 0.9.0 nodes.
+
+**Backbone filtering.** A backbone node decides what it carries for the wider
+network (it only acts while the node is a backbone node):
+
+- *Blocked senders*, `name@subdomain` or a whole `@subdomain` (up to 16): their
+  traffic stops at this node. A blocked node of the backbone's own subdomain
+  can still send direct messages inside the subdomain; nothing it sends to
+  everyone or to other subdomains goes through.
+- *Types from or to other subdomains*: public messages, private channels,
+  traces (and range tests) and node announces can each be kept here. The
+  backbone's own subdomain is never filtered by type, and direct messages,
+  ACKs and routing always pass.
+
+An SOS always goes through. What is filtered is not replayed from the public
+history either. Client nodes near a backbone still relay public messages
+after a delay, so the filter keeps the backbone's long links quiet; it is not
+a firewall.
+
+CLI: `filter`, `filter block ana@beograd`, `filter block @spam`,
+`filter unblock ...`, `filter public|channels|traces|announces on|off`,
+`filter clear`. BLE: `filter`, and `setFilter` with any of `public`,
+`channels`, `traces`, `announces` (true/false), `block`, `unblock` or
+`"clear":true`. Remote admin: `filter` with the same words as the CLI. Saved
+in flash. `stats` adds `filteredSenders` and `filteredTypes`.
+
 ## New in 0.9.0
 
 Still protocol 4: 0.8.0 and 0.9.0 nodes work together (0.8.0 ignores the

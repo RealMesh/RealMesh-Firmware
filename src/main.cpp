@@ -49,6 +49,7 @@ void controlLED(const String& args);
 void controlScreen(const String& args);
 void sendMessage(const String& args, uint8_t priority = 0);
 void controlPriorities(const String& args);
+void controlFilter(const String& args);
 void broadcastMessage(const String& message);
 void scanNetwork();
 void controlPin(const String& args);
@@ -383,6 +384,7 @@ void setup() {
   Serial.println("  send <addr> <msg> - Send message (use 'svet' for public)");
   Serial.println("  important <addr> <msg> - Direct message that goes ahead of others");
   Serial.println("  prio [public|channel|direct|announce|cap <n> | reset] - Priorities by type");
+  Serial.println("  filter [block|unblock <who@sub|@sub> | public|channels|traces|announces on|off | clear] - Backbone filter");
   Serial.println("  trace <addr>     - Show the path to a node and the signal on each hop");
   Serial.println("  broadcast <msg>   - Send to public channel");
   Serial.println("  scan      - Scan for nodes");
@@ -542,6 +544,8 @@ void processCommand(const String& command) {
     sendMessage(args, PRIORITY_IMPORTANT);
   } else if (cmd == "prio") {
     controlPriorities(args);
+  } else if (cmd == "filter") {
+    controlFilter(args);
   } else if (cmd == "broadcast") {
     broadcastMessage(args);
   } else if (cmd == "trace") {
@@ -784,6 +788,7 @@ void showHelp() {
   Serial.println("  send <addr> <msg> - Send message (use 'svet' for public)");
   Serial.println("  important <addr> <msg> - Direct message that goes ahead of others");
   Serial.println("  prio [public|channel|direct|announce|cap <n> | reset] - Priorities by type");
+  Serial.println("  filter [block|unblock <who@sub|@sub> | public|channels|traces|announces on|off | clear] - Backbone filter");
   Serial.println("  broadcast <msg>   - Send to public channel");
   Serial.println("");
   Serial.println("Network:");
@@ -1390,4 +1395,32 @@ void controlPriorities(const String& args) {
                 now.publicMsg, now.channel, now.direct, now.announce, now.globalCap,
                 now.isDefault() ? " (defaults)" : "");
   Serial.printf("Important messages %u, SOS 255\n", (unsigned)PRIORITY_IMPORTANT);
+}
+
+// "filter": show; "filter block ana@beograd", "filter block @spam",
+// "filter public on", "filter clear" (backbone nodes only act on it)
+void controlFilter(const String& args) {
+  if (!meshNode) return;
+  String a = args;
+  a.trim();
+  if (a.length()) {
+    RealMeshBackboneFilter f = meshNode->backboneFilter();
+    if (!f.command(a)) {
+      Serial.println("Usage: filter block|unblock <name@sub|@sub>, filter public|channels|traces|announces on|off, filter clear");
+      return;
+    }
+    meshNode->setBackboneFilter(f);
+  }
+  const RealMeshBackboneFilter& f = meshNode->backboneFilter();
+  Serial.printf("Backbone filter%s\n", meshNode->isBackbone() ? "" : " (waits: this node is a client)");
+  Serial.printf("  Other subdomains' public %s, channels %s, traces %s, announces %s\n",
+                f.dropPublic ? "stay here" : "pass", f.dropChannels ? "stay here" : "pass",
+                f.dropTraces ? "stay here" : "pass", f.dropAnnounces ? "stay here" : "pass");
+  if (f.senders().empty()) {
+    Serial.println("  No blocked senders");
+  } else {
+    for (const auto& s : f.senders()) Serial.printf("  Blocked: %s\n", s.c_str());
+  }
+  NetworkStats stats = meshNode->getNetworkStats();
+  Serial.printf("  Kept here so far: %u from blocked senders, %u by type\n", stats.filteredSenders, stats.filteredTypes);
 }

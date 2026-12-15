@@ -401,6 +401,8 @@ String RealMeshAPI::processJsonCommand(const String& jsonStr) {
         return routesCommand(command, doc);
     } else if (command == "priorities" || command == "setPriorities") {
         return prioritiesCommand(command, doc);
+    } else if (command == "filter" || command == "setFilter") {
+        return filterCommand(command, doc);
     } else if (command == "history") {
         // Ask a backbone node nearby for the public messages we missed
         if (!meshNode) return createResponse(false, "", "Node not initialized");
@@ -577,6 +579,8 @@ String RealMeshAPI::getNetworkStats() {
     doc["prioritiesCapped"] = stats.prioritiesCapped; // backbone: other subdomains' messages lowered
     doc["routesLostSent"] = stats.routesLostSent;    // told a sender the way broke here
     doc["routesLostHeard"] = stats.routesLostHeard;  // routes dropped (or retried at once) on such notices
+    doc["filteredSenders"] = stats.filteredSenders;  // backbone: blocked senders' packets kept here
+    doc["filteredTypes"] = stats.filteredTypes;      // backbone: other subdomains' filtered types kept here
     doc["routesBackSent"] = stats.routesBackSent;    // told such a sender the way works again
     doc["routesBackHeard"] = stats.routesBackHeard;  // a lost node reachable again
     RealMeshNode::AirStats air = meshNode->getAirStats();
@@ -1568,6 +1572,42 @@ String RealMeshAPI::prioritiesCommand(const String& command, const JsonDocument&
     out["capMin"] = RealMeshPriorities::CAP_MIN;
     out["capMax"] = RealMeshPriorities::CAP_MAX;
     out["capped"] = meshNode->getNetworkStats().prioritiesCapped;
+    String result;
+    serializeJson(out, result);
+    return createResponse(true, result);
+}
+
+String RealMeshAPI::filterCommand(const String& command, const JsonDocument& doc) {
+    // {"command":"filter"}: the backbone filter and what it kept so far
+    // {"command":"setFilter","public":true,"channels":false,"traces":false,"announces":true,
+    //  "block":"ana@beograd","unblock":"@spam"} any subset; {"clear":true} removes it all
+    if (!meshNode) return createResponse(false, "", "Node not initialized");
+    if (command == "setFilter") {
+        RealMeshBackboneFilter f = (doc["clear"] | false) ? RealMeshBackboneFilter() : meshNode->backboneFilter();
+        if (doc["public"].is<bool>()) f.dropPublic = doc["public"].as<bool>();
+        if (doc["channels"].is<bool>()) f.dropChannels = doc["channels"].as<bool>();
+        if (doc["traces"].is<bool>()) f.dropTraces = doc["traces"].as<bool>();
+        if (doc["announces"].is<bool>()) f.dropAnnounces = doc["announces"].as<bool>();
+        if (doc["unblock"].is<const char*>()) f.unblock(String(doc["unblock"].as<const char*>()));
+        if (doc["block"].is<const char*>() && !f.block(String(doc["block"].as<const char*>()))) {
+            return createResponse(false, "", "Use name@subdomain or @subdomain, not already listed, at most " +
+                                  String((unsigned)RealMeshBackboneFilter::MAX_SENDERS));
+        }
+        meshNode->setBackboneFilter(f);
+    }
+    const RealMeshBackboneFilter& f = meshNode->backboneFilter();
+    JsonDocument out;
+    out["public"] = f.dropPublic;
+    out["channels"] = f.dropChannels;
+    out["traces"] = f.dropTraces;
+    out["announces"] = f.dropAnnounces;
+    JsonArray list = out["blocked"].to<JsonArray>();
+    for (const auto& s : f.senders()) list.add(s);
+    out["max"] = RealMeshBackboneFilter::MAX_SENDERS;
+    out["active"] = meshNode->isBackbone();
+    NetworkStats stats = meshNode->getNetworkStats();
+    out["keptSenders"] = stats.filteredSenders;
+    out["keptTypes"] = stats.filteredTypes;
     String result;
     serializeJson(out, result);
     return createResponse(true, result);

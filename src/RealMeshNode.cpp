@@ -183,6 +183,7 @@ bool RealMeshNode::begin(const String& desiredNodeId, const String& desiredSubdo
     router->setStaticRoutes(&staticRoutes);
     loadNameRegistry();
     loadPriorities();
+    loadBackboneFilter();
     router->setChannels(&channels);
     router->setProbeCallback([this](const std::vector<ProbeResult>& results) {
         logEvent("INFO", "Who hears me: " + String(results.size()) + " neighbours answered");
@@ -1444,6 +1445,26 @@ String RealMeshNode::runAdminCommand(const String& from, const String& command) 
         bool ok = first == "del" ? removeStaticRoute(second) : addStaticRoute(first, second);
         if (ok) out["ok"] = true;
         else out["err"] = "bad route";
+    } else if (cmd == "filter") {
+        // "filter" shows; "filter block x@y", "filter public on", "filter clear"
+        // change (backbone filtering, RealMeshBackboneFilter.h)
+        if (rest.length()) {
+            RealMeshBackboneFilter f = backboneFilter();
+            if (f.command(rest)) {
+                setBackboneFilter(f);
+                out["ok"] = true;
+            } else {
+                out["err"] = "bad filter";
+            }
+        }
+        const RealMeshBackboneFilter& f = backboneFilter();
+        out["t"] = f.serialize().substring(0, 4);   // public, channels, traces, announces
+        JsonArray list = out["s"].to<JsonArray>();
+        for (const auto& s : f.senders()) list.add(s);
+        NetworkStats stats = getNetworkStats();
+        out["fs"] = stats.filteredSenders;
+        out["ft"] = stats.filteredTypes;
+        if (!isBackbone()) out["client"] = true;    // the filter waits until it is a backbone node
     } else if (cmd == "reboot") {
         rebootAtMs = millis() + 20000;   // time for the answer to arrive
         if (rebootAtMs == 0) rebootAtMs = 1;
@@ -1567,6 +1588,29 @@ void RealMeshNode::setPriorities(const RealMeshPriorities& p) {
     prefs.putString("p", router->getPriorities().serialize());
     prefs.end();
     logEvent("INFO", "Priorities: " + router->getPriorities().serialize());
+}
+
+void RealMeshNode::loadBackboneFilter() {
+    Preferences prefs;
+    if (!prefs.begin("rmfilt", true)) return;
+    String text = prefs.getString("f", "");
+    prefs.end();
+    if (text.length() && router) router->setBackboneFilter(RealMeshBackboneFilter::deserialize(text));
+}
+
+const RealMeshBackboneFilter& RealMeshNode::backboneFilter() const {
+    static const RealMeshBackboneFilter none;
+    return router ? router->getBackboneFilter() : none;
+}
+
+void RealMeshNode::setBackboneFilter(const RealMeshBackboneFilter& f) {
+    if (!router) return;
+    router->setBackboneFilter(f);
+    Preferences prefs;
+    if (!prefs.begin("rmfilt", false)) return;
+    prefs.putString("f", f.serialize());
+    prefs.end();
+    logEvent("INFO", "Backbone filter: " + f.serialize());
 }
 
 bool RealMeshNode::addStaticRoute(const String& pattern, const String& via) {

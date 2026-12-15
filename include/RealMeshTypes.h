@@ -207,6 +207,8 @@ struct NetworkStats {
     uint32_t routesLostHeard;    // such notices that made us drop a route (or retry at once)
     uint32_t routesBackSent;     // "X can be reached through me again" sent to a sender we told it broke
     uint32_t routesBackHeard;    // such notices that reached us
+    uint32_t filteredSenders;    // backbone: packets of blocked senders not carried on
+    uint32_t filteredTypes;      // backbone: other subdomains' traffic of a filtered type not carried on
     uint32_t prioritiesCapped;   // backbone: other subdomains' messages lowered to the global cap
     uint32_t messagesDelivered;  // our direct messages confirmed by ACK
     uint32_t messagesFailed;     // our direct messages that got no ACK after all retries

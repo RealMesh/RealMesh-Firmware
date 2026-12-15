@@ -153,6 +153,10 @@ public:
     // Per-type priorities (RealMeshPriorities.h), kept across restarts
     const RealMeshPriorities& priorities() const;
     void setPriorities(const RealMeshPriorities& p);
+    // Backbone filtering (RealMeshBackboneFilter.h), kept across restarts;
+    // it only acts while this node is a backbone node
+    const RealMeshBackboneFilter& backboneFilter() const;
+    void setBackboneFilter(const RealMeshBackboneFilter& f);
     // Saves what must survive a restart (a backbone node's name registry)
     void prepareRestart();
     bool addAdmin(const String& address);
@@ -240,6 +244,7 @@ private:
     void saveNameRegistry();
     void saveStaticRoutes();
     void loadPriorities();
+    void loadBackboneFilter();
     OnProbeDone probeDoneCallback;
     NameTakenInfo nameTakenInfo;
     OnNameTaken nameTakenCallback;

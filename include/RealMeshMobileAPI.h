@@ -95,6 +95,7 @@ public:
     String probeCommand();
     String routesCommand(const String& command, const JsonDocument& doc);
     String prioritiesCommand(const String& command, const JsonDocument& doc);
+    String filterCommand(const String& command, const JsonDocument& doc);
     String getMap(size_t offset);
     void addTelemetry(JsonObject n, const NodeAddress& address, uint32_t now);
     void putTelemetry(JsonObject n, const NodeTelemetry& t);
