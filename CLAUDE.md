@@ -121,6 +121,8 @@ ROADMAP.md, "После 1.0.0"):
 
 - New setting `dutyOverride` (bool), saved in NVS. A missing key means
   **on**, so new installs and nodes updated from 1.0.0 both get it on.
+  It is on in **every build, the public web flasher included**; the owner
+  decided this on Dec 15, 2026. Don't add a build with a different default.
 - On: the router does not compute the hourly budget and never holds a packet
   for it. The priority queue, CAD and per-packet airtime used by timers
   (relay slots, ACK timeouts) stay as they are.

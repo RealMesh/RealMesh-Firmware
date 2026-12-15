@@ -33,7 +33,7 @@ only (1.0.1, 1.0.2, ...); see [Versions and releases](#versions-and-releases).
 ### 📡 LoRa Mesh Networking
 - **Frequency**: 869.525 MHz (EU 869.4-869.65 MHz sub-band: 10% duty cycle, up to 500 mW ERP)
 - **Airtime budget**: at most 9% of any hour; every packet's airtime is calculated before sending.
-  Planned for 1.0.1: an override of this budget, on by default (see ROADMAP.md). The EU band
+  Planned for 1.0.1: an override of this budget, on by default in every build, web flasher included (see ROADMAP.md). The EU band
   allows at most 10% transmit time, so with the override on each node's owner is responsible
   for staying within local rules
 - **Spreading Factor**: SF12 (maximum range)
