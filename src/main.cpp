@@ -57,6 +57,8 @@ void controlTime(const String& args);
 void controlQuick(const String& args);
 void controlWaypoints(const String& args);
 void controlNeighbours(const String& args);
+void controlPacketLog(const String& args);
+bool packetLogLive = false;   // "log live": print each packet as it is logged
 void showQuickView();
 void quickLongPress();
 void updateDisplayNeighbours();
@@ -343,6 +345,9 @@ void setup() {
       displayManager->showTemporaryMessage("Nova tacka", w.author + ": " + w.name, DISPLAY_MSG_INFO, 5000);
     }
   });
+  meshNode->setOnPacketLogged([](const PacketLogEntry& e) {
+    if (packetLogLive) Serial.println("PKT " + RealMeshPacketLog::line(e, millis()));
+  });
   meshNode->setOnNeighbourInfo([](const String& from, const RealMeshNeighbourInfo::Answer& answer) {
     Serial.printf("NEIGHBOURS of %s (%s): %u\n", from.c_str(), answer.backbone ? "backbone" : "client",
                   (unsigned)answer.entries.size());
@@ -457,6 +462,7 @@ void setup() {
   Serial.println("  quick [add|set N|del N|reset|send N [addr]] - Quick messages the button sends");
   Serial.println("  wp [add <lat> <lon> <name>[ | note]|del <id>] - Waypoints (points on the map)");
   Serial.println("  nb [<addr>|on|off] - Neighbours: ask a node which nodes it hears");
+  Serial.println("  log [N|on|off|clear|live|quiet] - Packet log: last packets heard, sent, dropped");
   Serial.println("  api <json>        - Run an app (BLE) command, answer on one line: API {...}");
   Serial.println("  events on|off     - Also print app notifications as EVT {...} lines");
   Serial.println("  echo on|off       - Echo typing and show the prompt (off for scripts)");
@@ -646,6 +652,8 @@ void processCommand(const String& command) {
     controlWaypoints(args);
   } else if (cmd == "nb") {
     controlNeighbours(args);
+  } else if (cmd == "log") {
+    controlPacketLog(args);
   } else if (cmd == "api") {
     // The phone's JSON API over the console, for test scripts:
     // api {"command":"status"}  ->  API {"success":true,...}
@@ -911,6 +919,7 @@ void showHelp() {
   Serial.println("  quick [add|set N|del N|reset|send N [addr]] - Quick messages the button sends");
   Serial.println("  wp [add <lat> <lon> <name>[ | note]|del <id>] - Waypoints (points on the map)");
   Serial.println("  nb [<addr>|on|off] - Neighbours: ask a node which nodes it hears");
+  Serial.println("  log [N|on|off|clear|live|quiet] - Packet log: last packets heard, sent, dropped");
   Serial.println("  api <json>        - Run an app (BLE) command, answer on one line: API {...}");
   Serial.println("  events on|off     - Also print app notifications as EVT {...} lines");
   Serial.println("  echo on|off       - Echo typing and show the prompt (off for scripts)");
@@ -1751,6 +1760,36 @@ void controlWaypoints(const String& argsIn) {
     Serial.printf("  %04x %-24s %10.6f %11.6f %s%s%s\n", w.id, w.author.c_str(), w.lat / 1e7, w.lon / 1e7,
                   w.name.c_str(), w.note.length() ? " | " : "", w.note.c_str());
   }
+}
+
+void controlPacketLog(const String& argsIn) {
+  if (!meshNode || !meshNode->packetLog()) return;
+  RealMeshPacketLog& log = *meshNode->packetLog();
+  String args = argsIn;
+  args.trim();
+  if (args == "on" || args == "off") {
+    log.enabled = args == "on";
+  } else if (args == "clear") {
+    log.clear();
+  } else if (args == "live" || args == "quiet") {
+    packetLogLive = args == "live";
+    Serial.printf("Packets %s printed as they come (PKT ...)\n", packetLogLive ? "are" : "are not");
+    return;
+  }
+  size_t count = 20;
+  if (args.length() && isDigit(args[0])) count = (size_t)args.toInt();
+  if (count < 1) count = 1;
+  if (count > RealMeshPacketLog::CAPACITY) count = RealMeshPacketLog::CAPACITY;
+  uint32_t now = millis();
+  Serial.printf("Packet log %s: %u kept of %u, heard %lu, sent %lu, dropped %lu\n", log.enabled ? "on" : "off",
+                (unsigned)log.size(), (unsigned)RealMeshPacketLog::CAPACITY, (unsigned long)log.received(),
+                (unsigned long)log.sent(), (unsigned long)log.dropped());
+  for (uint8_t r = 1; r < RealMeshPacketLog::REASON_COUNT; r++) {
+    uint32_t n = log.dropped((RealMeshPacketLog::Reason)r);
+    if (n) Serial.printf("  dropped %-12s %lu\n", RealMeshPacketLog::reasonName(r), (unsigned long)n);
+  }
+  Serial.println(" seq   age   dir type  from > to id#part hop size prio signal");
+  for (const PacketLogEntry& e : log.last(count)) Serial.println(RealMeshPacketLog::line(e, now));
 }
 
 void controlNeighbours(const String& argsIn) {

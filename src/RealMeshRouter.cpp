@@ -80,14 +80,40 @@ void RealMeshRouter::loop() {
 // Incoming
 // ----------------------------------------------------------------------------
 
+void RealMeshRouter::logPacket(char dir, const MessagePacket& packet, int16_t rssi, float snr, uint8_t reason) {
+    PacketLogEntry e;
+    e.dir = dir;
+    e.type = packet.header.messageType;
+    e.reason = reason;
+    e.messageId = packet.header.messageId;
+    e.part = packet.header.sequenceNumber;
+    e.hops = packet.header.hopCount;
+    e.maxHops = packet.header.maxHops;
+    e.length = packet.header.payloadLength;
+    e.priority = packet.header.priority;
+    e.flags = packet.header.routingFlags;
+    e.rssi = rssi;
+    e.snr = snr;
+    if (packet.source.nodeId.length()) e.from = packet.source.getFullAddress();
+    if (packet.destination.nodeId.length()) e.to = packet.destination.getFullAddress();
+    uint32_t seq = packetLog.add(e, millis());
+    if (seq && packetLoggedCallback) {
+        e.seq = seq;
+        e.ms = millis();
+        packetLoggedCallback(e);
+    }
+}
+
 bool RealMeshRouter::processIncomingPacket(const MessagePacket& packet, int16_t rssi, float snr) {
     if (!isValidPacket(packet)) {
         Serial.println("[ROUTER] Invalid packet received");
+        logPacket('D', packet, rssi, snr, RealMeshPacketLog::INVALID);
         return false;
     }
 
     // An old public message a backbone node replays for us (or for a neighbour)
     if (packet.header.routingFlags & ROUTE_HISTORY) {
+        logPacket('R', packet, rssi, snr);
         handleHistoryItem(packet, rssi, snr);
         return false;
     }
@@ -104,6 +130,7 @@ bool RealMeshRouter::processIncomingPacket(const MessagePacket& packet, int16_t 
 
     // Our own packet, relayed back to us by a neighbour
     if (isOwnPacket(packet)) {
+        logPacket('D', packet, rssi, snr, RealMeshPacketLog::OWN_ECHO);
         noteOwnEcho(packet);
         return false;
     }
@@ -114,6 +141,7 @@ bool RealMeshRouter::processIncomingPacket(const MessagePacket& packet, int16_t 
     uint32_t key = packetKey(packet);
     if (seenPackets.checkAndRemember(packet.source.uuid.bytes, RM_UUID_LENGTH, key, millis())) {
         stats.messagesDropped++;
+        logPacket('D', packet, rssi, snr, RealMeshPacketLog::DUPLICATE);
         // One copy from a backbone node is enough: that is what backbones
         // are for. Otherwise wait for a second neighbour's copy, since one
         // relay alone often leaves a gap behind us.
@@ -134,6 +162,7 @@ bool RealMeshRouter::processIncomingPacket(const MessagePacket& packet, int16_t 
     }
 
     stats.messagesReceived++;
+    logPacket('R', packet, rssi, snr);
     stats.avgRSSI = (stats.messagesReceived == 1) ? rssi : (stats.avgRSSI * 0.9f) + (rssi * 0.1f);
 
     // A node using a name someone else holds: tell it, and don't let it
@@ -546,9 +575,11 @@ bool RealMeshRouter::queueRelay(const MessagePacket& packet, int16_t rssi, float
     switch (filterVerdict(packet)) {
         case RealMeshBackboneFilter::BLOCKED_SENDER:
             stats.filteredSenders++;
+            logPacket('D', packet, rssi, snr, RealMeshPacketLog::BLOCKED_SENDER);
             return false;
         case RealMeshBackboneFilter::FILTERED_TYPE:
             stats.filteredTypes++;
+            logPacket('D', packet, rssi, snr, RealMeshPacketLog::FILTERED_TYPE);
             return false;
         default:
             break;
@@ -1251,6 +1282,7 @@ void RealMeshRouter::enqueue(const MessagePacket& packet, uint32_t notBefore, bo
 
     if (!txQueue.push(entry)) {
         stats.messagesDropped++;
+        logPacket('D', packet, 0, 0, RealMeshPacketLog::QUEUE_FULL);
         Serial.println("[ROUTER] Transmit queue full, dropped oldest entry");
     }
 }
@@ -1281,6 +1313,7 @@ void RealMeshRouter::pumpTxQueue(uint32_t now) {
     txQueue.removeAt(index);
 
     if (sendCallback(entry.packet)) {
+        logPacket('T', entry.packet, 0, 0);
         dutyCycle.record(now, airtime);
         onTransmitted(entry, now);
         return;
@@ -1290,6 +1323,7 @@ void RealMeshRouter::pumpTxQueue(uint32_t now) {
     entry.sendAttempts++;
     if (entry.sendAttempts >= RM_TX_MAX_SEND_ATTEMPTS) {
         stats.messagesDropped++;
+        logPacket('D', entry.packet, 0, 0, RealMeshPacketLog::SEND_FAILED);
         Serial.printf("[ROUTER] Giving up sending %08x after %d attempts\n",
                       entry.packet.header.messageId, entry.sendAttempts);
         return;

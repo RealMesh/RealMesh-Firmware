@@ -186,6 +186,12 @@ public:
     bool neighbourInfoEnabled() const { return nbGuard.enabled; }
     void setNeighbourInfoEnabled(bool on);
     const RealMeshNeighbourInfo::Guard& neighbourInfoStats() const { return nbGuard; }
+
+    // Packet log (0.16.0): the last packets heard, sent and dropped (RAM only)
+    RealMeshPacketLog* packetLog() { return router ? &router->getPacketLog() : nullptr; }
+    void setOnPacketLogged(RealMeshRouter::OnPacketLogged cb) {
+        if (router) router->setOnPacketLogged(cb);
+    }
     // This node's own answer, as it would send it
     RealMeshNeighbourInfo::Answer ownNeighbours() const;
     // Bulletin board this node hosts (RealMeshBbs.h); kept in flash.

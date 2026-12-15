@@ -108,6 +108,7 @@ public:
     String quickCommand(const String& command, const JsonDocument& doc);
     String waypointCommand(const String& command, const JsonDocument& doc);
     String neighbourInfoCommand(const String& command, const JsonDocument& doc);
+    String packetLogCommand(const JsonDocument& doc);
     String filterCommand(const String& command, const JsonDocument& doc);
     String boardCommand(const String& command, const JsonDocument& doc);
     String archiveCommand(const String& command, const JsonDocument& doc);

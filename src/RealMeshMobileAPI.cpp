@@ -407,6 +407,8 @@ String RealMeshAPI::processJsonCommand(const String& jsonStr) {
         return waypointCommand(command, doc);
     } else if (command == "neighbourInfo" || command == "askNeighbours") {
         return neighbourInfoCommand(command, doc);
+    } else if (command == "packetLog") {
+        return packetLogCommand(doc);
     } else if (command == "filter" || command == "setFilter") {
         return filterCommand(command, doc);
     } else if (command == "board" || command == "setBoard") {
@@ -1784,6 +1786,64 @@ String RealMeshAPI::neighbourInfoCommand(const String& command, const JsonDocume
     out["on"] = meshNode->neighbourInfoEnabled();
     out["answered"] = meshNode->neighbourInfoStats().answered;
     out["refused"] = meshNode->neighbourInfoStats().refused;
+    String result;
+    serializeJson(out, result);
+    return createResponse(true, result);
+}
+
+String RealMeshAPI::packetLogCommand(const JsonDocument& doc) {
+    // {"command":"packetLog"}: the newest 10 entries
+    // {"command":"packetLog","since":41,"limit":20}: entries after seq 41, oldest first (at most 20)
+    // {"command":"packetLog","on":false} / {"clear":true}: stop keeping entries / empty the ring
+    if (!meshNode || !meshNode->packetLog()) return createResponse(false, "", "Node not initialized");
+    RealMeshPacketLog& log = *meshNode->packetLog();
+    if (doc["on"].is<bool>()) log.enabled = doc["on"].as<bool>();
+    if (doc["clear"] | false) log.clear();
+    int limit = doc["limit"] | 10;
+    if (limit < 1) limit = 1;
+    if (limit > (int)RealMeshPacketLog::MAX_FETCH) limit = RealMeshPacketLog::MAX_FETCH;
+    bool incremental = doc["since"].is<uint32_t>() || doc["since"].is<int>();
+    uint32_t since = incremental ? (uint32_t)(doc["since"].as<long>() < 0 ? 0 : doc["since"].as<long>()) : 0;
+    std::vector<PacketLogEntry> entries = incremental ? log.since(since, limit) : log.last(limit);
+    uint32_t now = millis();
+    JsonDocument out;
+    JsonArray list = out["entries"].to<JsonArray>();
+    for (const PacketLogEntry& e : entries) {
+        JsonObject o = list.add<JsonObject>();
+        o["seq"] = e.seq;
+        o["ageMs"] = now - e.ms;
+        o["dir"] = String(e.dir);
+        o["type"] = RealMeshPacketLog::typeName(e.type);
+        o["typeCode"] = e.type;
+        o["id"] = e.messageId;
+        o["part"] = e.part;
+        o["hops"] = e.hops;
+        o["maxHops"] = e.maxHops;
+        o["len"] = e.length;
+        o["prio"] = e.priority;
+        o["from"] = e.from;
+        o["to"] = e.to;
+        if (e.dir == 'R' || (e.dir == 'D' && e.rssi != 0)) {
+            o["rssi"] = e.rssi;
+            o["snr"] = roundf(e.snr * 10) / 10.0f;
+        }
+        if (e.dir == 'D') o["reason"] = RealMeshPacketLog::reasonName(e.reason);
+    }
+    out["lastSeq"] = log.lastSeq();
+    out["oldestSeq"] = log.oldestSeq();
+    if (incremental) {
+        out["lost"] = log.lostSince(since);
+        out["more"] = !entries.empty() && entries.back().seq < log.lastSeq();
+    }
+    out["on"] = log.enabled;
+    out["capacity"] = RealMeshPacketLog::CAPACITY;
+    out["received"] = log.received();
+    out["sent"] = log.sent();
+    out["dropped"] = log.dropped();
+    JsonObject drops = out["drops"].to<JsonObject>();
+    for (uint8_t r = 1; r < RealMeshPacketLog::REASON_COUNT; r++) {
+        drops[RealMeshPacketLog::reasonName(r)] = log.dropped((RealMeshPacketLog::Reason)r);
+    }
     String result;
     serializeJson(out, result);
     return createResponse(true, result);

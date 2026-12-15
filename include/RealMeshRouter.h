@@ -12,6 +12,7 @@
 #include "RealMeshStaticRoutes.h"
 #include "RealMeshPriorities.h"
 #include "RealMeshBackboneFilter.h"
+#include "RealMeshPacketLog.h"
 #include <map>
 #include <vector>
 #include <functional>
@@ -107,6 +108,12 @@ public:
     // What a backbone node carries for other subdomains (RealMeshBackboneFilter.h)
     void setBackboneFilter(const RealMeshBackboneFilter& f) { backboneFilter = f; }
     const RealMeshBackboneFilter& getBackboneFilter() const { return backboneFilter; }
+
+    // Packet log (0.16.0): what this node heard, sent and dropped
+    RealMeshPacketLog& getPacketLog() { return packetLog; }
+    const RealMeshPacketLog& getPacketLog() const { return packetLog; }
+    typedef std::function<void(const PacketLogEntry&)> OnPacketLogged;
+    void setOnPacketLogged(OnPacketLogged cb) { packetLoggedCallback = cb; }
     uint32_t sendPublicMessage(const String& message);
     // Private channel (RealMeshChannels.h): goes to the whole network, only
     // nodes with the channel's key can read it. 0 if the channel is unknown.
@@ -269,6 +276,9 @@ public:
     void printNetworkStats();
 
 private:
+    RealMeshPacketLog packetLog;
+    OnPacketLogged packetLoggedCallback;
+    void logPacket(char dir, const MessagePacket& packet, int16_t rssi, float snr, uint8_t reason = 0);
     // prefer: take this path even if it's not shorter (a retry came this
     // way, so the way we knew probably broke)
     void addRouteVia(const NodeAddress& destination, uint8_t nextHopId, const NodeAddress& nextHop,
