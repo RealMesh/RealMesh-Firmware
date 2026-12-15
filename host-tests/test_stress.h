@@ -29,6 +29,7 @@ static void testLossyChainRetries() {
     int c = sim.add("ceca", "zemun", 3), d = sim.add("deki", "zemun", 4);
     sim.link(a, b); sim.link(b, c); sim.link(c, d);
     sim.lossy(a, b, 300); sim.lossy(b, c, 300); sim.lossy(c, d, 300);
+    if (getenv("RM_LOSS_SEED")) { sim.lossRng = (uint32_t)atoi(getenv("RM_LOSS_SEED")); sim.rngState = sim.lossRng * 7 + 1; }
 
     std::vector<uint32_t> ids;
     for (int i = 0; i < 6; i++) {
@@ -54,6 +55,7 @@ static void testLossyChainRetries() {
     uint32_t resends = 0;
     for (int n : {a, b, c, d}) resends += sim[n].router->getNetworkStats().hopResends;
     printf("  lossy chain: %zu of 6 delivered, %u hop resends\n", delivered, resends);
+    if (getenv("RM_DEBUG_CHAIN")) for (int n : {a, b, c, d}) printf("   node %d lostSent=%u lostHeard=%u\n", n, sim[n].router->getNetworkStats().routesLostSent, sim[n].router->getNetworkStats().routesLostHeard);
     CHECK(resends > 0);
     CHECK(sim.lost > 0);
     CHECK(sim[a].router->getNetworkStats().messagesSent > 0);

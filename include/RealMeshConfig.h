@@ -130,6 +130,12 @@
 #define RM_HOP_RESENDS             2        // at most this many resends per hop
 #define RM_HOP_LISTEN_MARGIN_MS    2000     // on top of two airtimes and the relay jitter
 #define RM_HOP_WATCH_MAX           16
+// When the last resend to the next hop is lost too, the route through it is
+// dropped and the sender is told (MSG_ROUTE_ANNOUNCE), so it tries another
+// way at once instead of waiting for its ACK timeout. One notice per
+// destination per gap.
+#define RM_ROUTE_LOST_GAP_MS       30000UL
+#define RM_ROUTE_LOST_SILENCE_MS   60000UL  // ...and only for a neighbour not heard at all for this long
 #define RM_TX_BUSY_BACKOFF_MS      700      // channel busy: retry after this (x attempt)
 #define RM_TX_MAX_SEND_ATTEMPTS    5
 

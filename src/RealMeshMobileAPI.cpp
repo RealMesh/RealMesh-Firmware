@@ -572,6 +572,8 @@ String RealMeshAPI::getNetworkStats() {
     doc["staticRouted"] = stats.staticRouted;        // sent along a static route
     doc["nameConflicts"] = stats.nameConflicts;      // nodes told their name is taken
     doc["prioritiesCapped"] = stats.prioritiesCapped; // backbone: other subdomains' messages lowered
+    doc["routesLostSent"] = stats.routesLostSent;    // told a sender the way broke here
+    doc["routesLostHeard"] = stats.routesLostHeard;  // routes dropped (or retried at once) on such notices
     RealMeshNode::AirStats air = meshNode->getAirStats();
     if (air.noiseKnown) doc["noiseFloor"] = (int)lroundf(air.noiseFloor);   // dBm
     doc["receiveErrors"] = air.receiveErrors;

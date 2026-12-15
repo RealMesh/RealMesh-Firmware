@@ -460,7 +460,7 @@ taken shows it on the screen, reports `nameTaken` in `status` and a
 `nameTaken` event, and refuses to send anything but an SOS until the owner
 picks another name. The old automatic rename (`name_123`) is gone. A
 backbone node's list is kept in memory only, so it starts empty after a
-restart.
+restart (0.8.0 keeps it across restarts).
 
 **Static routes.** `routes`, `setRoute {"pattern":"*","via":"kula@divcibare"}`,
 `removeRoute {"pattern":"*"}` (BLE), `route add|del|clear` (CLI), `routes`
@@ -472,6 +472,34 @@ message is never sent back to a node it already passed, and a resend after
 a failed try floods as before. Kept across restarts.
 
 `stats` adds `staticRouted` and `nameConflicts`.
+
+## New in 0.8.0
+
+Protocol 4: all nodes need 0.8.0.
+
+**Names survive a backbone restart.** A backbone node saves its name list to
+flash (a minute after a name was added or freed, an hour after holders were
+only heard again, and before a restart asked for by the app, CLI or remote
+admin) and loads it at boot. Ages carry over; the time the node was off is
+not counted, so a holder keeps its name a little longer, never shorter.
+
+**Priorities 0-255.** The priority byte is now a number, higher first:
+255 SOS (only), 200 important, 128 direct, 64 public, 32 system. Inside each
+queue the higher priority goes first; a full queue drops its lowest. Send an
+important direct message with `important <addr> <msg>` (CLI) or
+`send {"address":..., "message":..., "important":true}` / `"priority":64-254`
+(BLE). Received messages carry `priority` (and `important` from 200 up).
+A backbone node carrying another subdomain's message lowers anything above
+128 to 128 ("пеглање"); SOS is never lowered.
+
+**Broken routes are reported (ROUTE_ANNOUNCE).** When a relay's next hop
+stays silent through all its resends, and that neighbour hasn't been heard
+for a minute, the relay drops the route and tells the sender, which retries
+by flood at once (one extra try). Nodes on the way back drop the same broken
+route. At most one notice per destination every 30 seconds. A silent
+destination, or a neighbour heard lately (a lossy link), gets no notice.
+
+`stats` adds `prioritiesCapped`, `routesLostSent` and `routesLostHeard`.
 
 ## Installing from the browser
 

@@ -403,6 +403,163 @@ static void testBackboneCapsOtherSubdomainsPriority() {
     CHECK(sim[b].inboxPriority.back() == PRIORITY_EMERGENCY);
 }
 
+// ---------------------------------------------------------------------------
+// ROUTE_ANNOUNCE: a relay that vanished is reported back to the sender
+// ---------------------------------------------------------------------------
+
+// S - A - B - C - D, and later B - E - D. Routes to D are learned through C.
+struct DetourNet {
+    Sim sim;
+    int s, a, b, c, d, e;
+    DetourNet() {
+        s = sim.add("sava", "x", 1); a = sim.add("ana", "x", 2); b = sim.add("bora", "x", 3);
+        c = sim.add("ceca", "x", 4); d = sim.add("deki", "x", 5); e = sim.add("eki", "x", 6);
+        sim.link(s, a); sim.link(a, b); sim.link(b, c); sim.link(c, d);
+        sim[e].online = false;
+        for (int n : {s, a, b, c, d}) { sim[n].router->sendPublicMessage("hi"); sim.run(5000); }
+        uint32_t first = sim[s].router->sendDirectMessage(sim[d].address, "prva");
+        sim.run(20000);
+        CHECK(delivered(s, first));
+        // The detour appears; E hears D and B
+        sim.link(b, e); sim.link(e, d);
+        sim[e].online = true;
+        sim[e].router->sendPublicMessage("i ja sam tu");
+        sim.run(10000);
+    }
+    bool delivered(int from, uint32_t id) {
+        for (auto& x : sim[from].deliveries) if (x.first == id && x.second == DELIVERY_DELIVERED) return true;
+        return false;
+    }
+    // Runs in small steps; how long until the message was confirmed (0: never)
+    uint32_t timeToDeliver(uint32_t id, uint32_t limit) {
+        uint32_t start = fakeMillis;
+        for (uint32_t t = 0; t < limit; t += 250) {
+            sim.run(250);
+            if (delivered(s, id)) return fakeMillis - start;
+        }
+        return 0;
+    }
+};
+
+static void testRouteLostReportedAndDetourFast() {
+    DetourNet net;
+    Sim& sim = net.sim;
+    RoutingEntry* route = sim[net.b].router->findRoute(sim[net.d].address);
+    CHECK(route && route->nextHopId == RealMeshRouter::shortId(sim[net.c].address));
+    route = sim[net.a].router->findRoute(sim[net.d].address);
+    CHECK(route && route->nextHopId == RealMeshRouter::shortId(sim[net.b].address));
+    // C goes away for good, and is quiet long enough to count as gone
+    sim[net.c].online = false;
+    sim.run(RM_ROUTE_LOST_SILENCE_MS + 5000);
+
+    uint32_t id = sim[net.s].router->sendDirectMessage(sim[net.d].address, "druga");
+    uint32_t took = net.timeToDeliver(id, 120000);
+    CHECK(took > 0);
+    // B told S at once; S retried by flood without waiting for its ACK timeout
+    CHECK(sim[net.b].router->getNetworkStats().routesLostSent == 1);
+    CHECK(sim[net.s].router->getNetworkStats().routesLostHeard == 1);
+    // Without the notice B kept steering every retry, flood or not, to the
+    // gone C along its old route, and the message never arrived
+    CHECK(took > 0 && took < 30000);
+    printf("  detour: delivered after %u ms\n", (unsigned)took);
+    // A, on the way back, dropped its route through B as well (it went the
+    // broken way); it learns the new one from the retry's ACK
+    CHECK(sim[net.a].router->getNetworkStats().routesLostHeard == 1);
+    route = sim[net.b].router->findRoute(sim[net.d].address);
+    CHECK(route && route->nextHopId == RealMeshRouter::shortId(sim[net.e].address));
+    // Only one copy arrived, and the next message goes the new way directly
+    size_t copies = 0;
+    for (uint32_t got : sim[net.d].inboxIds) if (got == id) copies++;
+    CHECK(copies == 1);
+    uint32_t next = sim[net.s].router->sendDirectMessage(sim[net.d].address, "treca");
+    CHECK(net.timeToDeliver(next, 60000) > 0);
+    CHECK(sim[net.b].router->getNetworkStats().routesLostSent == 1);
+}
+
+static void testRouteLostOnlyForAVanishedRelay() {
+    // 1) A relay heard a moment ago is only lossy: no notice
+    {
+        DetourNet net;
+        Sim& sim = net.sim;
+        sim.lossy(net.b, net.c, 1000);          // C hears nothing from B for now...
+        sim.lossPerMille[{net.c, net.b}] = 0;   // ...but B still hears C
+        sim[net.c].router->sendPublicMessage("jos sam tu");
+        sim.run(3000);
+        uint32_t id = sim[net.s].router->sendDirectMessage(sim[net.d].address, "x");
+        sim.run(60000);
+        (void)id;
+        CHECK(sim[net.b].router->getNetworkStats().routesLostSent == 0);
+        CHECK(sim[net.b].router->getNetworkStats().hopResends >= RM_HOP_RESENDS);
+    }
+    // 2) The destination itself gone: nothing to tell, the sender's retries decide
+    {
+        DetourNet net;
+        Sim& sim = net.sim;
+        sim[net.d].online = false;
+        sim.run(RM_ROUTE_LOST_SILENCE_MS + 5000);
+        uint32_t id = sim[net.s].router->sendDirectMessage(sim[net.d].address, "x");
+        sim.run(200000);
+        uint32_t sent = 0;
+        for (int n : {net.s, net.a, net.b, net.c, net.e}) sent += sim[n].router->getNetworkStats().routesLostSent;
+        CHECK(sent == 0);
+        bool failed = false;
+        for (auto& x : sim[net.s].deliveries) if (x.first == id && x.second == DELIVERY_FAILED) failed = true;
+        CHECK(failed);
+    }
+    // 3) Many messages to the same place: one notice per RM_ROUTE_LOST_GAP_MS
+    {
+        DetourNet net;
+        Sim& sim = net.sim;
+        sim[net.c].online = false;
+        sim.run(RM_ROUTE_LOST_SILENCE_MS + 5000);
+        // Two messages close together: B reports the break once. (The
+        // first notice also dropped S's route, so the second goes by flood.)
+        sim[net.s].router->sendDirectMessage(sim[net.d].address, "1");
+        sim.run(500);
+        sim[net.a].router->sendDirectMessage(sim[net.d].address, "2");
+        sim.run(20000);
+        CHECK(sim[net.b].router->getNetworkStats().routesLostSent == 1);
+    }
+}
+
+static void testRouteAnnounceIgnoresJunk() {
+    // Bad payloads change nothing and don't crash
+    Sim sim;
+    int a = sim.add("ana", "x", 1), b = sim.add("bora", "x", 2), c = sim.add("ceca", "x", 3);
+    sim.link(a, b); sim.link(b, c);
+    for (int n : {a, b, c}) { sim[n].router->sendPublicMessage("hi"); sim.run(5000); }
+    RoutingEntry* before = sim[a].router->findRoute(sim[c].address);
+    CHECK(before != nullptr);
+    const uint8_t payloads[][14] = {
+        {0},                                             // too short
+        {2, 3, 0,0,0,0,0,0,0,0, 'c','@','x', 0},         // unknown kind
+        {1, 3, 0,0,0,0,0,0,0,0, '@','x', 0, 0},          // no name
+        {1, 3, 0,0,0,0,0,0,0,0, 'c','e','c','a'},        // no @
+    };
+    const size_t lengths[] = {1, 13, 12, 14};
+    for (size_t i = 0; i < 4; i++) {
+        MessagePacket p = RealMeshPacket::createDataPacket(sim[b].address, sim[a].address, "", PRIORITY_CONTROL);
+        p.header.messageType = MSG_ROUTE_ANNOUNCE;
+        p.header.messageId = 0x7000 + (uint32_t)i;
+        memcpy(p.payload, payloads[i], lengths[i]);
+        p.header.payloadLength = (uint16_t)lengths[i];
+        sim[a].router->processIncomingPacket(p, -60, 5.0f);
+    }
+    CHECK(sim[a].router->findRoute(sim[c].address) != nullptr);
+    CHECK(sim[a].router->getNetworkStats().routesLostHeard == 0);
+    // A notice about C from someone that isn't on our way to C changes nothing
+    MessagePacket p = RealMeshPacket::createDataPacket(sim[c].address, sim[b].address, "", PRIORITY_CONTROL);
+    p.header.messageType = MSG_ROUTE_ANNOUNCE;
+    p.header.messageId = 0x7100;
+    uint8_t body[] = {1, 9, 0,0,0,0,0,0,0,0, 'c','e','c','a','@','x'};
+    memcpy(p.payload, body, sizeof(body));
+    p.header.payloadLength = sizeof(body);
+    p.header.hopCount = 1;
+    p.header.pathHistory[0] = 0x99;                        // relayed by a node we don't route through
+    sim[a].router->processIncomingPacket(p, -60, 5.0f);   // overheard, meant for B
+    CHECK(sim[a].router->findRoute(sim[c].address) != nullptr);
+}
+
 static void runV08Tests() {
     testNameRegistrySaveRoundTrip();
     testNameRegistryLoadSkipsBadEntries();
@@ -415,4 +572,7 @@ static void runV08Tests() {
     testSendDirectKeepsPriorityInRange();
     testImportantMessageGoesFirst();
     testBackboneCapsOtherSubdomainsPriority();
+    testRouteLostReportedAndDetourFast();
+    testRouteLostOnlyForAVanishedRelay();
+    testRouteAnnounceIgnoresJunk();
 }

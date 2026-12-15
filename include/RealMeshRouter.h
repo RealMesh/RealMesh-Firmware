@@ -249,6 +249,8 @@ private:
         bool sentViaRoute;         // last attempt used a learned route
         uint32_t ackDeadline;      // valid once transmitted
         bool relayReported;        // "relayed" already told to the app
+        bool retryNow = false;     // a relay said the route broke: retry with no wait
+        bool quickRetryUsed = false; // that extra try was made (once per message)
     };
 
     struct HeldMessage {
@@ -431,7 +433,16 @@ private:
         uint32_t deadline;
         uint8_t resends;           // resends already made
         bool isRelay;
+        bool last;                 // no resend left: silence means the hop is gone
     };
+    void hopFailed(const HopWatch& watch, uint32_t now);
+    void sendRouteLost(const MessagePacket& stuck, uint8_t deadHop, uint32_t now);
+    // A route-lost notice heard (any copy): drop our route to its node if it
+    // went through whoever sent us this copy. True if it named a destination.
+    bool noteRouteLost(const MessagePacket& packet);
+    void handleRouteLost(const MessagePacket& packet);
+    std::map<String, uint32_t> routeLostSentAt;   // destination -> when we last told someone
+    std::map<uint8_t, uint32_t> heardFrom;        // neighbour short ID -> last copy heard from it
     std::vector<HopWatch> hopWatches;
     // Public history (RM_HISTORY_SIZE)
     struct HistoryItem {
