@@ -56,6 +56,10 @@ public:
     void notifyRouteBack(const String& address, uint8_t hops);
     // A quick message was sent from the node's button or with sendQuick
     void notifyQuickSent(uint32_t messageId, int index, const String& text, const String& to, bool fromButton);
+    // A waypoint was added, moved or deleted (ours or heard from the mesh)
+    void notifyWaypoint(const RealMeshWaypoint& w, bool deleted);
+    // A node answered "which nodes do you hear?"
+    void notifyNeighbourInfo(const String& from, const RealMeshNeighbourInfo::Answer& answer);
     void setSlowAdvertising(bool slow);
     // Copies every notification to the serial console as one line "EVT {json}",
     // so a test script on a computer sees what the app would see
@@ -102,6 +106,8 @@ public:
     String routesCommand(const String& command, const JsonDocument& doc);
     String prioritiesCommand(const String& command, const JsonDocument& doc);
     String quickCommand(const String& command, const JsonDocument& doc);
+    String waypointCommand(const String& command, const JsonDocument& doc);
+    String neighbourInfoCommand(const String& command, const JsonDocument& doc);
     String filterCommand(const String& command, const JsonDocument& doc);
     String boardCommand(const String& command, const JsonDocument& doc);
     String archiveCommand(const String& command, const JsonDocument& doc);

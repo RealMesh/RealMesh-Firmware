@@ -12,6 +12,8 @@
 #include "RealMeshAdmin.h"
 #include "RealMeshNoiseFloor.h"
 #include "RealMeshQuickMessages.h"
+#include "RealMeshWaypoints.h"
+#include "RealMeshNeighbourInfo.h"
 #include <Preferences.h>
 
 // ============================================================================
@@ -166,6 +168,26 @@ public:
     void setQuickMessages(const RealMeshQuickMessages& q);
     // Sends a quick message: to = "" for the public channel, else a direct message
     uint32_t sendQuick(const String& text, const String& to);
+    // Waypoints (RealMeshWaypoints.h): points on the map shared over the mesh,
+    // kept in flash. w.to = "" for svet, "#channel" or an address; w.id = 0
+    // picks a free id. Returns the message id, 0 with lastSendError on failure.
+    const RealMeshWaypointStore& waypoints() const { return wps; }
+    uint32_t sendWaypoint(RealMeshWaypoint& w);
+    // Deletes one of this node's own waypoints for everyone it was sent to
+    uint32_t deleteWaypoint(uint16_t id);
+    typedef std::function<void(const RealMeshWaypoint& w, bool deleted)> OnWaypoint;
+    void setOnWaypoint(OnWaypoint callback) { waypointCallback = callback; }
+    // Neighbour info (RealMeshNeighbourInfo.h): asks a node which nodes it
+    // hears directly; the answer comes through setOnNeighbourInfo
+    uint32_t askNeighbours(const String& address);
+    typedef std::function<void(const String& from, const RealMeshNeighbourInfo::Answer& answer)> OnNeighbourInfo;
+    void setOnNeighbourInfo(OnNeighbourInfo callback) { neighbourInfoCallback = callback; }
+    // Whether this node answers such questions (on by default, kept in NVS)
+    bool neighbourInfoEnabled() const { return nbGuard.enabled; }
+    void setNeighbourInfoEnabled(bool on);
+    const RealMeshNeighbourInfo::Guard& neighbourInfoStats() const { return nbGuard; }
+    // This node's own answer, as it would send it
+    RealMeshNeighbourInfo::Answer ownNeighbours() const;
     // Bulletin board this node hosts (RealMeshBbs.h); kept in flash.
     // Change it through these so it is saved and announced.
     const RealMeshBbs& board() const { return bbs; }
@@ -287,6 +309,19 @@ private:
     void loadBackboneFilter();
     void loadQuickMessages();
     RealMeshQuickMessages quick;
+    RealMeshWaypointStore wps;
+    uint32_t waypointsSavedAtMs = 0;
+    uint32_t waypointsExpiredAtMs = 0;
+    OnWaypoint waypointCallback;
+    RealMeshNeighbourInfo::Guard nbGuard;
+    OnNeighbourInfo neighbourInfoCallback;
+    void loadWaypoints();
+    void saveWaypoints();
+    bool handleWaypointText(const ReceivedMessage& message);    // true: a waypoint text, not chat
+    bool handleNeighbourText(const ReceivedMessage& message);   // true: a neighbour info text, not chat
+    // Sends a text that starts with ESC (waypoints, neighbour info) to svet,
+    // a channel or one node, without the checks meant for typed text
+    uint32_t sendSystemText(const String& to, const String& text);
     RealMeshBbs bbs;
     uint32_t boardSavedAtMs = 0;
     uint32_t heldSavedChanges = 0;

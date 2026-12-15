@@ -190,6 +190,7 @@ bool RealMeshNode::begin(const String& desiredNodeId, const String& desiredSubdo
     if (!filesReady) logEvent("WARN", "No file system: held messages, the board and the archive stay in RAM");
     loadTime();
     loadBoard();
+    loadWaypoints();
     loadArchive();
     loadHeld();
     router->setChannels(&channels);
@@ -257,6 +258,11 @@ void RealMeshNode::loop() {
         // Held messages and the board go to flash a little after they change
         if (router->heldChanges() != heldSavedChanges && millis() - heldSavedAtMs > RM_HELD_SAVE_GAP_MS) saveHeld();
         if (bbs.changed() && millis() - boardSavedAtMs > RM_BOARD_SAVE_GAP_MS) saveBoard();
+        if (millis() - waypointsExpiredAtMs > 60000UL) {
+            waypointsExpiredAtMs = millis();
+            if (wps.expire(clk.now(millis()))) logEvent("INFO", "Expired waypoints removed");
+        }
+        if (wps.changed() && millis() - waypointsSavedAtMs > RM_BOARD_SAVE_GAP_MS) saveWaypoints();
         if (arc.enabled && millis() - archiveClockSavedAtMs > RM_ARCHIVE_CLOCK_SAVE_MS) saveArchiveClock();
         if (millis() - timeTickAtMs > RM_TIME_SAVE_MS) {
             timeTickAtMs = millis();
@@ -932,12 +938,23 @@ void RealMeshNode::onRouterMessageForUs(const MessagePacket& packet, int16_t rss
         message.ageMinutes = (uint16_t)(packet.header.pathHistory[0] | (packet.header.pathHistory[1] << 8));
         message.hops = 0;
     }
-    if (RealMeshAdmin::isAdminText(message.text)) {
+    bool system = RealMeshAdmin::isAdminText(message.text);
+    bool waypoint = RealMeshWaypointText::isWaypointText(message.text);
+    bool neighbourText = RealMeshNeighbourInfo::isNeighbourText(message.text);
+    if (system && !waypoint && !neighbourText) {
         handleAdminText(message);   // never shown as chat
         return;
     }
     if (blocked.hides(message.from, message.isEmergency)) {
         hiddenMessages++;
+        return;
+    }
+    if (waypoint) {
+        handleWaypointText(message);
+        return;
+    }
+    if (neighbourText) {
+        handleNeighbourText(message);
         return;
     }
     if (message.isPublic && !message.channel.length() && arc.enabled) {
@@ -1596,6 +1613,7 @@ void RealMeshNode::prepareRestart() {
     if (router && isBackbone() && router->nameRegistryDue(millis() + RM_NAME_REFRESH_SAVE_MS)) saveNameRegistry();
     if (router && router->heldChanges() != heldSavedChanges) saveHeld();
     if (bbs.changed()) saveBoard();
+    if (wps.changed()) saveWaypoints();
     if (arc.enabled) saveArchiveClock();
 }
 
@@ -1984,6 +2002,223 @@ void RealMeshNode::setQuickMessages(const RealMeshQuickMessages& q) {
     else prefs.putString("q", quick.serialize());
     prefs.end();
     logEvent("INFO", "Quick messages: " + String((unsigned)quick.size()));
+}
+
+// ----------------------------------------------------------------------------
+// Waypoints and neighbour info (0.15.0)
+// ----------------------------------------------------------------------------
+
+uint32_t RealMeshNode::sendSystemText(const String& to, const String& text) {
+    lastSendError = "";
+    if (!router || currentState == STATE_ERROR) {
+        lastSendError = "node not running";
+        return 0;
+    }
+    if (nameTakenInfo.taken) {
+        lastSendError = "name taken: pick another name";
+        return 0;
+    }
+    NodeAddress everyone;
+    if (isPublicTarget(to) || to.isEmpty()) {
+        if (text.length() > router->maxMessageLength(everyone)) {
+            lastSendError = "too long";
+            return 0;
+        }
+        uint32_t id = router->sendPublicMessage(text);   // not put in the archive
+        if (!id) lastSendError = "message refused";
+        return id;
+    }
+    if (to.startsWith("#")) {
+        String name = to.substring(1);
+        if (channels.find(name) < 0) {
+            lastSendError = "unknown channel " + to;
+            return 0;
+        }
+        if (text.length() > router->maxMessageLength(everyone, true)) {
+            lastSendError = "too long";
+            return 0;
+        }
+        uint32_t id = router->sendChannelMessage(name, text);
+        if (!id) lastSendError = "message refused";
+        return id;
+    }
+    NodeAddress target = parseAddress(to);
+    if (!target.isValid()) {
+        lastSendError = "invalid address, use name@subdomain";
+        return 0;
+    }
+    if (target.getFullAddress() == ownAddress.getFullAddress()) {
+        lastSendError = "that is this node's own address";
+        return 0;
+    }
+    bool encrypt = RealMeshSettings::instance().encryptDirect() && keys.ready();
+    if (text.length() > router->maxMessageLength(target, encrypt)) {
+        lastSendError = "too long";
+        return 0;
+    }
+    uint32_t id = router->sendDirectMessage(target, text, encrypt);
+    if (!id) lastSendError = "message refused";
+    return id;
+}
+
+uint32_t RealMeshNode::sendWaypoint(RealMeshWaypoint& w) {
+    lastSendError = "";
+    wps.owner = ownAddress.getFullAddress();
+    w.author = wps.owner;
+    if (isPublicTarget(w.to)) w.to = "";
+    w.name.trim();
+    w.note.trim();
+    String problem = RealMeshWaypointText::problem(w);
+    if (problem.length()) {
+        lastSendError = problem;
+        return 0;
+    }
+    uint32_t nowUnix = clk.now(millis());
+    if (w.expires && nowUnix && w.expires <= nowUnix) {
+        lastSendError = "Expiry is in the past";
+        return 0;
+    }
+    const RealMeshWaypoint* existing = w.id ? wps.get(w.author, w.id) : nullptr;
+    if (!existing && wps.countBy(w.author) >= RealMeshWaypointStore::MAX_PER_AUTHOR) {
+        lastSendError = "At most 8 own waypoints: delete one first";
+        return 0;
+    }
+    if (!w.id) w.id = wps.freeId((uint16_t)esp_random());
+    uint32_t id = sendSystemText(w.to, RealMeshWaypointText::encode(w));
+    if (!id) return 0;
+    w.heardAtMs = millis();
+    wps.put(w, nowUnix);
+    if (waypointCallback) waypointCallback(w, false);
+    logEvent("INFO", "Waypoint " + RealMeshWaypointText::hex4(w.id) + " \"" + w.name + "\" sent");
+    return id;
+}
+
+uint32_t RealMeshNode::deleteWaypoint(uint16_t id) {
+    lastSendError = "";
+    wps.owner = ownAddress.getFullAddress();
+    const RealMeshWaypoint* w = wps.get(wps.owner, id);
+    if (!w) {
+        lastSendError = "No own waypoint with that id";
+        return 0;
+    }
+    RealMeshWaypoint gone = *w;
+    uint32_t sent = sendSystemText(gone.to, RealMeshWaypointText::encodeDelete(id));
+    if (!sent) return 0;
+    wps.remove(gone.author, id);
+    if (waypointCallback) waypointCallback(gone, true);
+    return sent;
+}
+
+bool RealMeshNode::handleWaypointText(const ReceivedMessage& message) {
+    RealMeshWaypoint w;
+    RealMeshWaypointText::Kind kind = RealMeshWaypointText::parse(message.text, w);
+    if (kind == RealMeshWaypointText::BAD || kind == RealMeshWaypointText::NOT_WAYPOINT) {
+        logEvent("WARNING", "Bad waypoint text from " + message.from);
+        return true;
+    }
+    wps.owner = ownAddress.getFullAddress();
+    w.author = message.from;
+    w.to = message.channel.length() ? "#" + message.channel : message.isPublic ? String("") : ownAddress.getFullAddress();
+    w.heardAtMs = millis();
+    if (kind == RealMeshWaypointText::DELETE) {
+        const RealMeshWaypoint* had = wps.get(w.author, w.id);
+        if (had) {
+            RealMeshWaypoint gone = *had;
+            wps.remove(w.author, w.id);
+            if (waypointCallback) waypointCallback(gone, true);
+        }
+        return true;
+    }
+    RealMeshWaypointStore::Result r = wps.put(w, clk.now(millis()));
+    if (r == RealMeshWaypointStore::ADDED || r == RealMeshWaypointStore::UPDATED) {
+        if (waypointCallback) waypointCallback(w, false);
+    } else if (r == RealMeshWaypointStore::DELETED) {
+        if (waypointCallback) waypointCallback(w, true);
+    } else if (r == RealMeshWaypointStore::REFUSED) {
+        logEvent("WARNING", "Waypoint from " + message.from + " not kept (limit reached)");
+    }
+    return true;
+}
+
+void RealMeshNode::loadWaypoints() {
+    wps.owner = ownAddress.getFullAddress();
+    std::vector<uint8_t> blob;
+    if (filesReady && readBlob("/waypoints.txt", blob)) {
+        wps.deserialize(String((const char*)blob.data(), blob.size()), millis());
+    }
+    Preferences prefs;
+    if (prefs.begin("rmnb", true)) {
+        nbGuard.enabled = prefs.getBool("on", true);
+        prefs.end();
+    }
+    if (wps.all().size()) logEvent("INFO", String((unsigned)wps.all().size()) + " waypoints loaded");
+}
+
+void RealMeshNode::saveWaypoints() {
+    waypointsSavedAtMs = millis();
+    if (!filesReady) return;
+    wps.markSaved();
+    String text = wps.serialize();
+    std::vector<uint8_t> blob((const uint8_t*)text.c_str(), (const uint8_t*)text.c_str() + text.length());
+    if (!writeBlob("/waypoints.txt", blob)) logEvent("WARNING", "Waypoints not saved");
+}
+
+void RealMeshNode::setNeighbourInfoEnabled(bool on) {
+    nbGuard.enabled = on;
+    Preferences prefs;
+    if (prefs.begin("rmnb", false)) {
+        if (on) prefs.remove("on");
+        else prefs.putBool("on", false);
+        prefs.end();
+    }
+}
+
+RealMeshNeighbourInfo::Answer RealMeshNode::ownNeighbours() const {
+    RealMeshNeighbourInfo::Answer a;
+    a.backbone = isBackbone();
+    if (!router) return a;
+    uint32_t now = millis();
+    for (const KnownNode& n : router->getKnownNodes()) {
+        if (n.hops != 1) continue;
+        uint32_t age = now - n.lastHeardMs;
+        if (age > RealMeshNeighbourInfo::MAX_AGE_MS) continue;
+        RealMeshNeighbourInfo::Entry e;
+        e.address = n.address.getFullAddress();
+        float snr = n.snr * 10.0f;
+        e.snrTenths = (int16_t)(snr < -500 ? -500 : snr > 500 ? 500 : snr + (snr >= 0 ? 0.5f : -0.5f));
+        e.rssi = n.rssi > 0 ? 0 : n.rssi < -200 ? -200 : n.rssi;
+        e.ageMin = (uint16_t)(age / 60000UL);
+        a.entries.push_back(e);
+    }
+    return a;
+}
+
+uint32_t RealMeshNode::askNeighbours(const String& address) {
+    NodeAddress target = parseAddress(address);
+    if (!target.isValid()) {
+        lastSendError = "invalid address, use name@subdomain";
+        return 0;
+    }
+    return sendSystemText(target.getFullAddress(), RealMeshNeighbourInfo::question());
+}
+
+bool RealMeshNode::handleNeighbourText(const ReceivedMessage& message) {
+    // Only direct messages: a question on svet would make every node answer
+    if (message.isPublic || message.channel.length() || message.fromHistory) return true;
+    if (RealMeshNeighbourInfo::isQuestion(message.text)) {
+        if (!nbGuard.allow(message.from, millis())) return true;
+        RealMeshNeighbourInfo::Answer own = ownNeighbours();
+        uint32_t id = sendSystemText(message.from, RealMeshNeighbourInfo::answer(own.backbone, own.entries));
+        if (!id) logEvent("WARNING", "Neighbour info for " + message.from + " not sent: " + lastSendError);
+        return true;
+    }
+    RealMeshNeighbourInfo::Answer answer;
+    if (RealMeshNeighbourInfo::parseAnswer(message.text, answer)) {
+        if (neighbourInfoCallback) neighbourInfoCallback(message.from, answer);
+    } else {
+        logEvent("WARNING", "Bad neighbour info from " + message.from);
+    }
+    return true;
 }
 
 uint32_t RealMeshNode::sendQuick(const String& text, const String& to) {

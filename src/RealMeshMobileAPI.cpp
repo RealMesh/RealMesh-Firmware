@@ -403,6 +403,10 @@ String RealMeshAPI::processJsonCommand(const String& jsonStr) {
         return prioritiesCommand(command, doc);
     } else if (command == "quickMessages" || command == "setQuickMessages" || command == "sendQuick") {
         return quickCommand(command, doc);
+    } else if (command == "waypoints" || command == "sendWaypoint" || command == "deleteWaypoint") {
+        return waypointCommand(command, doc);
+    } else if (command == "neighbourInfo" || command == "askNeighbours") {
+        return neighbourInfoCommand(command, doc);
     } else if (command == "filter" || command == "setFilter") {
         return filterCommand(command, doc);
     } else if (command == "board" || command == "setBoard") {
@@ -1655,6 +1659,150 @@ void RealMeshAPI::notifyQuickSent(uint32_t messageId, int index, const String& t
     doc["text"] = text;
     doc["to"] = to;            // "" = public channel
     doc["button"] = fromButton;
+    doc["timestamp"] = millis() / 1000;
+    recordEvent(doc);
+}
+
+static void waypointToJson(const RealMeshWaypoint& w, JsonObject o) {
+    o["id"] = w.id;
+    o["author"] = w.author;
+    o["lat"] = w.lat / 1e7;
+    o["lon"] = w.lon / 1e7;
+    o["name"] = w.name;
+    o["note"] = w.note;
+    o["icon"] = String(w.icon);
+    o["expires"] = w.expires;   // unix seconds, 0 = no end
+    o["to"] = w.to;              // "" = svet, "#channel", or an address
+    o["ageSec"] = (millis() - w.heardAtMs) / 1000;
+}
+
+// Degrees as a number ("45.2671234" in JSON) to degrees * 10^7, rounded
+static bool degreesE7(JsonVariantConst v, double limit, int32_t& out) {
+    if (!v.is<double>() && !v.is<long>()) return false;
+    double d = v.as<double>();
+    if (!(d >= -limit && d <= limit)) return false;   // also false for NaN
+    double scaled = d * 1e7;
+    out = (int32_t)(scaled >= 0 ? scaled + 0.5 : scaled - 0.5);
+    return true;
+}
+
+String RealMeshAPI::waypointCommand(const String& command, const JsonDocument& doc) {
+    // {"command":"waypoints"}: every waypoint this node keeps
+    // {"command":"sendWaypoint","lat":45.2671,"lon":19.8335,"name":"Kod mosta","note":"...",
+    //  "icon":"f","expiresMin":120,"to":"#planina","id":12}: all but lat, lon and name optional;
+    //  "to" defaults to svet, "id" of an own waypoint moves it, "expiresMin" needs the node's time
+    // {"command":"deleteWaypoint","id":12}: deletes one of this node's own waypoints
+    if (!meshNode) return createResponse(false, "", "Node not initialized");
+    if (command == "sendWaypoint") {
+        RealMeshWaypoint w;
+        if (!degreesE7(doc["lat"], 90.0, w.lat)) return createResponse(false, "", "lat must be a number from -90 to 90");
+        if (!degreesE7(doc["lon"], 180.0, w.lon)) return createResponse(false, "", "lon must be a number from -180 to 180");
+        w.name = doc["name"] | "";
+        w.note = doc["note"] | "";
+        String icon = doc["icon"] | "-";
+        if (icon.length() != 1) return createResponse(false, "", "Icon must be a letter a-z");
+        w.icon = icon[0];
+        w.to = doc["to"] | "";
+        if (doc["id"].is<int>()) {
+            int id = doc["id"].as<int>();
+            if (id < 1 || id > 65535) return createResponse(false, "", "id must be 1-65535");
+            w.id = (uint16_t)id;
+        }
+        if (doc["expiresMin"].is<long>()) {
+            long minutes = doc["expiresMin"].as<long>();
+            if (minutes < 1 || minutes > 525600L) return createResponse(false, "", "expiresMin must be 1-525600");
+            uint32_t now = meshNode->clock().now(millis());
+            if (!now) return createResponse(false, "", "The node doesn't know the time: connect the app or set it");
+            w.expires = now + (uint32_t)minutes * 60UL;
+        }
+        uint32_t id = meshNode->sendWaypoint(w);
+        if (!id) return createResponse(false, "", meshNode->getLastSendError());
+        const RealMeshWaypoint* kept = meshNode->waypoints().get(meshNode->getOwnAddress().getFullAddress(), w.id);
+        JsonDocument out;
+        out["messageId"] = id;
+        if (kept) waypointToJson(*kept, out["waypoint"].to<JsonObject>());
+        String result;
+        serializeJson(out, result);
+        return createResponse(true, result);
+    }
+    if (command == "deleteWaypoint") {
+        if (!doc["id"].is<int>()) return createResponse(false, "", "id is needed");
+        int id = doc["id"].as<int>();
+        if (id < 1 || id > 65535) return createResponse(false, "", "id must be 1-65535");
+        uint32_t sent = meshNode->deleteWaypoint((uint16_t)id);
+        if (!sent) return createResponse(false, "", meshNode->getLastSendError());
+        JsonDocument out;
+        out["messageId"] = sent;
+        out["id"] = id;
+        String result;
+        serializeJson(out, result);
+        return createResponse(true, result);
+    }
+    JsonDocument out;
+    JsonArray list = out["waypoints"].to<JsonArray>();
+    for (const auto& p : meshNode->waypoints().all()) waypointToJson(p, list.add<JsonObject>());
+    out["max"] = (int)RealMeshWaypointStore::MAX_POINTS;
+    out["maxOwn"] = (int)RealMeshWaypointStore::MAX_PER_AUTHOR;
+    out["maxName"] = (int)RealMeshWaypointText::MAX_NAME;
+    out["maxNote"] = (int)RealMeshWaypointText::MAX_NOTE;
+    String result;
+    serializeJson(out, result);
+    return createResponse(true, result);
+}
+
+static void neighboursToJson(const RealMeshNeighbourInfo::Answer& a, JsonObject o) {
+    o["backbone"] = a.backbone;
+    JsonArray list = o["neighbours"].to<JsonArray>();
+    for (const auto& e : a.entries) {
+        JsonObject n = list.add<JsonObject>();
+        n["address"] = e.address;
+        n["snr"] = e.snrTenths / 10.0;
+        n["rssi"] = e.rssi;
+        n["ageMin"] = e.ageMin;
+    }
+}
+
+String RealMeshAPI::neighbourInfoCommand(const String& command, const JsonDocument& doc) {
+    // {"command":"askNeighbours","address":"mika@test"}: the answer comes as event "neighbours"
+    // {"command":"neighbourInfo"}: what this node would answer; {"command":"neighbourInfo","on":false}
+    //   stops answering such questions (kept across restarts)
+    if (!meshNode) return createResponse(false, "", "Node not initialized");
+    if (command == "askNeighbours") {
+        String address = doc["address"] | "";
+        uint32_t id = meshNode->askNeighbours(address);
+        if (!id) return createResponse(false, "", meshNode->getLastSendError());
+        JsonDocument out;
+        out["messageId"] = id;
+        out["address"] = address;
+        String result;
+        serializeJson(out, result);
+        return createResponse(true, result);
+    }
+    if (doc["on"].is<bool>()) meshNode->setNeighbourInfoEnabled(doc["on"].as<bool>());
+    JsonDocument out;
+    neighboursToJson(meshNode->ownNeighbours(), out.to<JsonObject>());
+    out["on"] = meshNode->neighbourInfoEnabled();
+    out["answered"] = meshNode->neighbourInfoStats().answered;
+    out["refused"] = meshNode->neighbourInfoStats().refused;
+    String result;
+    serializeJson(out, result);
+    return createResponse(true, result);
+}
+
+void RealMeshAPI::notifyWaypoint(const RealMeshWaypoint& w, bool deleted) {
+    JsonDocument doc;
+    waypointToJson(w, doc.to<JsonObject>());
+    doc["type"] = "waypoint";
+    doc["deleted"] = deleted;
+    doc["timestamp"] = millis() / 1000;
+    recordEvent(doc);
+}
+
+void RealMeshAPI::notifyNeighbourInfo(const String& from, const RealMeshNeighbourInfo::Answer& answer) {
+    JsonDocument doc;
+    neighboursToJson(answer, doc.to<JsonObject>());
+    doc["type"] = "neighbours";
+    doc["from"] = from;
     doc["timestamp"] = millis() / 1000;
     recordEvent(doc);
 }

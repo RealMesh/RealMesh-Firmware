@@ -1677,6 +1677,7 @@ static void testTelemetry() {
 #include "test_v12.h"
 #include "test_v13.h"
 #include "test_v14.h"
+#include "test_v15.h"
 
 static void testNoiseFloor() {
     RealMeshNoiseFloor nf;
@@ -1698,6 +1699,11 @@ int main() {
     // RM_V08_ONLY=1 and RM_V07_ONLY=1 run just that version's tests
     if (getenv("RM_V13_ONLY")) {
         runV13Tests();
+        printf("\n%d checks, %d failures\n", checks, failures);
+        return failures ? 1 : 0;
+    }
+    if (getenv("RM_V15_ONLY")) {
+        runV15Tests();
         printf("\n%d checks, %d failures\n", checks, failures);
         return failures ? 1 : 0;
     }
@@ -1801,6 +1807,7 @@ int main() {
     runV12Tests();
     runV13Tests();
     runV14Tests();
+    runV15Tests();
     runStressTests();
 
     printf("%d checks, %d failures\n", checks, failures);

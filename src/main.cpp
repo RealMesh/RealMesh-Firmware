@@ -55,6 +55,8 @@ void controlBoard(const String& args);
 void controlArchive(const String& args);
 void controlTime(const String& args);
 void controlQuick(const String& args);
+void controlWaypoints(const String& args);
+void controlNeighbours(const String& args);
 void showQuickView();
 void quickLongPress();
 void updateDisplayNeighbours();
@@ -332,6 +334,23 @@ void setup() {
   });
 
   // A node we couldn't reach is reachable again
+  meshNode->setOnWaypoint([](const RealMeshWaypoint& w, bool deleted) {
+    Serial.printf("WAYPOINT %s: %s %04x \"%s\" %.5f,%.5f\n", deleted ? "deleted" : "kept", w.author.c_str(), w.id,
+                  w.name.c_str(), w.lat / 1e7, w.lon / 1e7);
+    if (mobileAPI) mobileAPI->notifyWaypoint(w, deleted);
+    bool own = meshNode && w.author == meshNode->getOwnAddress().getFullAddress();
+    if (!deleted && !own && displayManager) {
+      displayManager->showTemporaryMessage("Nova tacka", w.author + ": " + w.name, DISPLAY_MSG_INFO, 5000);
+    }
+  });
+  meshNode->setOnNeighbourInfo([](const String& from, const RealMeshNeighbourInfo::Answer& answer) {
+    Serial.printf("NEIGHBOURS of %s (%s): %u\n", from.c_str(), answer.backbone ? "backbone" : "client",
+                  (unsigned)answer.entries.size());
+    for (const auto& e : answer.entries) {
+      Serial.printf("  %-28s SNR %5.1f dB  RSSI %4d  %u min ago\n", e.address.c_str(), e.snrTenths / 10.0, e.rssi, e.ageMin);
+    }
+    if (mobileAPI) mobileAPI->notifyNeighbourInfo(from, answer);
+  });
   meshNode->setOnRouteBack([](const String& address, uint8_t hops) {
     Serial.printf("ROUTE BACK: %s can be reached again\n", address.c_str());
     if (mobileAPI) mobileAPI->notifyRouteBack(address, hops);
@@ -436,6 +455,8 @@ void setup() {
   Serial.println("  archive [on|off|sub|all|sr|en|clear|ask TEXT] - Archive of the public channel");
   Serial.println("  time [set UNIX|tz MINUTES]  - Real time (from the phone, the mesh or here)");
   Serial.println("  quick [add|set N|del N|reset|send N [addr]] - Quick messages the button sends");
+  Serial.println("  wp [add <lat> <lon> <name>[ | note]|del <id>] - Waypoints (points on the map)");
+  Serial.println("  nb [<addr>|on|off] - Neighbours: ask a node which nodes it hears");
   Serial.println("  api <json>        - Run an app (BLE) command, answer on one line: API {...}");
   Serial.println("  events on|off     - Also print app notifications as EVT {...} lines");
   Serial.println("  echo on|off       - Echo typing and show the prompt (off for scripts)");
@@ -621,6 +642,10 @@ void processCommand(const String& command) {
     controlTime(args);
   } else if (cmd == "quick") {
     controlQuick(args);
+  } else if (cmd == "wp") {
+    controlWaypoints(args);
+  } else if (cmd == "nb") {
+    controlNeighbours(args);
   } else if (cmd == "api") {
     // The phone's JSON API over the console, for test scripts:
     // api {"command":"status"}  ->  API {"success":true,...}
@@ -884,6 +909,8 @@ void showHelp() {
   Serial.println("  archive [on|off|sub|all|sr|en|clear|ask TEXT] - Archive of the public channel");
   Serial.println("  time [set UNIX|tz MINUTES]  - Real time (from the phone, the mesh or here)");
   Serial.println("  quick [add|set N|del N|reset|send N [addr]] - Quick messages the button sends");
+  Serial.println("  wp [add <lat> <lon> <name>[ | note]|del <id>] - Waypoints (points on the map)");
+  Serial.println("  nb [<addr>|on|off] - Neighbours: ask a node which nodes it hears");
   Serial.println("  api <json>        - Run an app (BLE) command, answer on one line: API {...}");
   Serial.println("  events on|off     - Also print app notifications as EVT {...} lines");
   Serial.println("  echo on|off       - Echo typing and show the prompt (off for scripts)");
@@ -1672,6 +1699,80 @@ void updateDisplayNeighbours() {
 
 // "quick": list; "quick set 2 Stizem", "quick add Hvala", "quick del 3",
 // "quick reset", "quick send 2 [ana@beograd]" (numbers from 1)
+void controlWaypoints(const String& argsIn) {
+  if (!meshNode) return;
+  String args = argsIn;
+  args.trim();
+  int space = args.indexOf(' ');
+  String action = space < 0 ? args : args.substring(0, space);
+  String rest = space < 0 ? String("") : args.substring(space + 1);
+  rest.trim();
+  if (action == "add") {
+    // wp add 45.2671 19.8335 Kod mosta | Ponesi vodu
+    int s1 = rest.indexOf(' ');
+    int s2 = s1 < 0 ? -1 : rest.indexOf(' ', s1 + 1);
+    if (s2 < 0) {
+      Serial.println("Usage: wp add <lat> <lon> <name>[ | note]");
+      return;
+    }
+    RealMeshWaypoint w;
+    double lat = rest.substring(0, s1).toDouble();
+    double lon = rest.substring(s1 + 1, s2).toDouble();
+    w.lat = (int32_t)(lat * 1e7 + (lat >= 0 ? 0.5 : -0.5));
+    w.lon = (int32_t)(lon * 1e7 + (lon >= 0 ? 0.5 : -0.5));
+    String text = rest.substring(s2 + 1);
+    int bar = text.indexOf('|');
+    w.name = bar < 0 ? text : text.substring(0, bar);
+    w.note = bar < 0 ? String("") : text.substring(bar + 1);
+    w.name.trim();
+    w.note.trim();
+    if (!(lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180)) {
+      Serial.println("Not sent: latitude -90..90, longitude -180..180");
+      return;
+    }
+    uint32_t id = meshNode->sendWaypoint(w);
+    if (id) Serial.printf("Waypoint %04x sent to svet\n", w.id);
+    else Serial.println("Not sent: " + meshNode->getLastSendError());
+    return;
+  }
+  if (action == "del") {
+    long id = strtol(rest.c_str(), nullptr, 16);
+    if (id <= 0 || id > 0xFFFF) {
+      Serial.println("Usage: wp del <id> (the 4 hex digits from 'wp')");
+      return;
+    }
+    uint32_t sent = meshNode->deleteWaypoint((uint16_t)id);
+    Serial.println(sent ? "Deleted for everyone it was sent to" : "Not deleted: " + meshNode->getLastSendError());
+    return;
+  }
+  const auto& all = meshNode->waypoints().all();
+  if (all.empty()) Serial.println("No waypoints. Add one: wp add <lat> <lon> <name>");
+  for (const auto& w : all) {
+    Serial.printf("  %04x %-24s %10.6f %11.6f %s%s%s\n", w.id, w.author.c_str(), w.lat / 1e7, w.lon / 1e7,
+                  w.name.c_str(), w.note.length() ? " | " : "", w.note.c_str());
+  }
+}
+
+void controlNeighbours(const String& argsIn) {
+  if (!meshNode) return;
+  String args = argsIn;
+  args.trim();
+  if (args == "on" || args == "off") {
+    meshNode->setNeighbourInfoEnabled(args == "on");
+  } else if (args.length()) {
+    uint32_t id = meshNode->askNeighbours(args);
+    if (id) Serial.printf("Asked %s which nodes it hears; the answer comes as NEIGHBOURS\n", args.c_str());
+    else Serial.println("Not asked: " + meshNode->getLastSendError());
+    return;
+  }
+  RealMeshNeighbourInfo::Answer own = meshNode->ownNeighbours();
+  Serial.printf("Answering others: %s (%u answered, %u not)\n", meshNode->neighbourInfoEnabled() ? "on" : "off",
+                (unsigned)meshNode->neighbourInfoStats().answered, (unsigned)meshNode->neighbourInfoStats().refused);
+  for (const auto& e : own.entries) {
+    Serial.printf("  %-28s SNR %5.1f dB  RSSI %4d  %u min ago\n", e.address.c_str(), e.snrTenths / 10.0, e.rssi, e.ageMin);
+  }
+}
+
 void controlQuick(const String& args) {
   if (!meshNode) return;
   String a = args;
