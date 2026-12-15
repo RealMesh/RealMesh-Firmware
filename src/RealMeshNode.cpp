@@ -186,8 +186,9 @@ bool RealMeshNode::begin(const String& desiredNodeId, const String& desiredSubdo
     loadPriorities();
     loadBackboneFilter();
     filesReady = LittleFS.begin(true);   // the "spiffs" partition; formatted once if empty
-    if (!filesReady) logEvent("WARN", "No file system: held messages and the board stay in RAM");
+    if (!filesReady) logEvent("WARN", "No file system: held messages, the board and the archive stay in RAM");
     loadBoard();
+    loadArchive();
     loadHeld();
     router->setChannels(&channels);
     router->setProbeCallback([this](const std::vector<ProbeResult>& results) {
@@ -249,6 +250,7 @@ void RealMeshNode::loop() {
         // Held messages and the board go to flash a little after they change
         if (router->heldChanges() != heldSavedChanges && millis() - heldSavedAtMs > RM_HELD_SAVE_GAP_MS) saveHeld();
         if (bbs.changed() && millis() - boardSavedAtMs > RM_BOARD_SAVE_GAP_MS) saveBoard();
+        if (arc.enabled && millis() - archiveClockSavedAtMs > RM_ARCHIVE_CLOCK_SAVE_MS) saveArchiveClock();
     }
     
     // Handle state-specific processing
@@ -393,6 +395,7 @@ uint32_t RealMeshNode::sendPublicMessage(const String& message) {
     }
     uint32_t id = router->sendPublicMessage(message);
     if (!id) lastSendError = "message refused";
+    else arc.record(ownAddress.getFullAddress(), message, millis(), true);
     return id;
 }
 
@@ -405,6 +408,7 @@ uint32_t RealMeshNode::sendEmergencyMessage(const String& message, uint8_t repea
     }
     uint32_t id = router->sendEmergencyMessage(message, repeats);
     if (!id) lastSendError = "message refused";
+    else arc.record(ownAddress.getFullAddress(), message, millis(), true, true);
     return id;
 }
 
@@ -925,6 +929,13 @@ void RealMeshNode::onRouterMessageForUs(const MessagePacket& packet, int16_t rss
         hiddenMessages++;
         return;
     }
+    if (message.isPublic && !message.channel.length() && arc.enabled) {
+        arc.ownSubdomain = ownAddress.subdomain;   // the name can change at run time
+        arc.ownSubdomain.toLowerCase();
+        arc.record(message.from, message.text, millis(), false, message.isEmergency,
+                   message.fromHistory ? message.ageMinutes : 0);
+    }
+    if (serveArchive(message)) return;
     if (serveBoard(message)) return;
     if (messageReceivedCallback) messageReceivedCallback(message);
 }
@@ -1487,6 +1498,20 @@ String RealMeshNode::runAdminCommand(const String& from, const String& command) 
         out["days"] = bbs.maxAgeDays;
         out["a"] = bbs.answered;
         out["r"] = bbs.refused;
+    } else if (cmd == "archive") {
+        // "archive" shows; "archive on|off|sub|all|sr|en|clear" changes the
+        // archive of the public channel (RealMeshArchive.h)
+        if (rest.length()) {
+            if (archiveCommand(rest)) out["ok"] = true;
+            else out["err"] = "bad archive command";
+        }
+        out["on"] = arc.enabled;
+        out["n"] = arc.count();
+        out["all"] = arc.scope == RealMeshArchive::EVERYTHING;
+        out["lang"] = arc.language == RealMeshBbs::ENGLISH ? "en" : "sr";
+        out["kb"] = (uint32_t)(arc.bytes() / 1024);
+        out["a"] = arc.answered;
+        out["r"] = arc.refused;
     } else if (cmd == "reboot") {
         rebootAtMs = millis() + 20000;   // time for the answer to arrive
         if (rebootAtMs == 0) rebootAtMs = 1;
@@ -1515,6 +1540,7 @@ NodeTelemetry RealMeshNode::ownTelemetry() {
         t.setPosition(settings.latitude(), settings.longitude());
     }
     t.setBbs(boardAnnounced());
+    t.setArchive(archiveAnnounced());
     return t;
 }
 
@@ -1559,6 +1585,7 @@ void RealMeshNode::prepareRestart() {
     if (router && isBackbone() && router->nameRegistryDue(millis() + RM_NAME_REFRESH_SAVE_MS)) saveNameRegistry();
     if (router && router->heldChanges() != heldSavedChanges) saveHeld();
     if (bbs.changed()) saveBoard();
+    if (arc.enabled) saveArchiveClock();
 }
 
 // ----------------------------------------------------------------------------
@@ -1712,6 +1739,155 @@ bool RealMeshNode::boardCommand(const String& argsIn) {
 void RealMeshNode::clearBoard() {
     bbs.clear();
     saveBoard();
+}
+
+// ----------------------------------------------------------------------------
+// Archive of the public channel (RealMeshArchive.h): two segment files in
+// LittleFS, settings and the archive clock in NVS ("rmarc")
+// ----------------------------------------------------------------------------
+
+namespace {
+
+class LittleFsArchiveStorage : public ArchiveStorage {
+public:
+    size_t size(uint8_t s) override {
+        s &= 1;
+        if (!known[s]) {
+            File f = LittleFS.open(path(s), "r");
+            sizes[s] = f ? f.size() : 0;
+            if (f) f.close();
+            known[s] = true;
+        }
+        return sizes[s];
+    }
+    size_t read(uint8_t s, size_t offset, uint8_t* buffer, size_t n) override {
+        s &= 1;
+        if (offset >= size(s)) return 0;
+        // One reader per segment stays open: a query reads every record in turn
+        if (!readers[s]) readers[s] = LittleFS.open(path(s), "r");
+        if (!readers[s] || !readers[s].seek(offset)) return 0;
+        return readers[s].read(buffer, n);
+    }
+    bool append(uint8_t s, const uint8_t* data, size_t n) override {
+        s &= 1;
+        size(s);
+        if (readers[s]) readers[s].close();
+        File f = LittleFS.open(path(s), "a");
+        if (!f) return false;
+        size_t wrote = f.write(data, n);
+        f.close();
+        known[s] = false;   // a short write may still have added something
+        return wrote == n;
+    }
+    void erase(uint8_t s) override {
+        s &= 1;
+        if (readers[s]) readers[s].close();
+        LittleFS.remove(path(s));
+        sizes[s] = 0;
+        known[s] = true;
+    }
+
+private:
+    File readers[2];
+    size_t sizes[2] = {0, 0};
+    bool known[2] = {false, false};
+    static const char* path(uint8_t s) { return s ? "/arc1.bin" : "/arc0.bin"; }
+};
+
+}  // namespace
+
+static bool archiveOn = false;   // read by ownTelemetry(), which is static
+
+bool RealMeshNode::archiveAnnounced() { return archiveOn; }
+
+void RealMeshNode::loadArchive() {
+    Preferences prefs;
+    uint32_t clock = 0;
+    if (prefs.begin("rmarc", true)) {
+        arc.enabled = prefs.getBool("on", false);
+        arc.scope = prefs.getUChar("scope", 0) ? RealMeshArchive::EVERYTHING : RealMeshArchive::OWN_SUBDOMAIN;
+        arc.language = prefs.getUChar("lang", 0) ? RealMeshBbs::ENGLISH : RealMeshBbs::SERBIAN;
+        clock = prefs.getUInt("clock", 0);
+        prefs.end();
+    }
+    arc.ownSubdomain = getOwnAddress().subdomain;
+    arc.ownSubdomain.toLowerCase();
+    if (filesReady) {
+        arcStorage = new LittleFsArchiveStorage();
+    } else {
+        // No file system: a small archive in RAM until the next restart
+        arcStorage = new MemoryArchiveStorage();
+        arc.segmentBytes = 8 * 1024;
+    }
+    arc.begin(arcStorage, clock, millis());
+    archiveOn = arc.enabled;
+    archiveClockSavedAtMs = millis();
+    if (arc.enabled) logEvent("INFO", "Archive on, " + String((unsigned long)arc.count()) + " messages");
+}
+
+void RealMeshNode::saveArchiveSettings() {
+    Preferences prefs;
+    if (!prefs.begin("rmarc", false)) return;
+    prefs.putBool("on", arc.enabled);
+    prefs.putUChar("scope", arc.scope == RealMeshArchive::EVERYTHING ? 1 : 0);
+    prefs.putUChar("lang", arc.language == RealMeshBbs::ENGLISH ? 1 : 0);
+    prefs.end();
+}
+
+void RealMeshNode::saveArchiveClock() {
+    archiveClockSavedAtMs = millis();
+    Preferences prefs;
+    if (!prefs.begin("rmarc", false)) return;
+    prefs.putUInt("clock", arc.clock(millis()));
+    prefs.end();
+}
+
+bool RealMeshNode::serveArchive(const ReceivedMessage& message) {
+    if (!arc.enabled || message.isPublic || message.channel.length() || message.fromHistory) return false;
+    RealMeshArchive::Result r = arc.handle(message.from, message.text, millis());
+    if (r.answer.length() && !sendMessage(message.from, r.answer)) {
+        logEvent("WARN", "Archive answer to " + message.from + " not sent: " + lastSendError);
+    }
+    return r.command;
+}
+
+void RealMeshNode::setArchiveEnabled(bool on) {
+    bool was = arc.enabled;
+    arc.enabled = on;
+    archiveOn = on;
+    saveArchiveSettings();
+    saveArchiveClock();
+    if (was != on) {
+        logEvent("INFO", String("Archive ") + (on ? "on" : "off"));
+        announceNow();   // so nearby nodes see the change (rate-limited)
+    }
+}
+
+void RealMeshNode::setArchiveScope(RealMeshArchive::Scope scope) {
+    arc.scope = scope;
+    saveArchiveSettings();
+}
+
+void RealMeshNode::setArchiveLanguage(RealMeshBbs::Language language) {
+    arc.language = language;
+    saveArchiveSettings();
+}
+
+void RealMeshNode::clearArchive() {
+    arc.clear();
+    logEvent("INFO", "Archive cleared");
+}
+
+bool RealMeshNode::archiveCommand(const String& argsIn) {
+    String args = argsIn;
+    args.trim();
+    args.toLowerCase();
+    if (args == "on" || args == "off") setArchiveEnabled(args == "on");
+    else if (args == "sub" || args == "all") setArchiveScope(args == "all" ? RealMeshArchive::EVERYTHING : RealMeshArchive::OWN_SUBDOMAIN);
+    else if (args == "sr" || args == "en") setArchiveLanguage(args == "en" ? RealMeshBbs::ENGLISH : RealMeshBbs::SERBIAN);
+    else if (args == "clear") clearArchive();
+    else return false;
+    return true;
 }
 
 void RealMeshNode::loadNameRegistry() {

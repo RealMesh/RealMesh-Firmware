@@ -36,6 +36,7 @@ public:
     int indexOf(char c) const { auto p = s_.find(c); return p == std::string::npos ? -1 : (int)p; }
     int indexOf(const char* t) const { auto p = s_.find(t); return p == std::string::npos ? -1 : (int)p; }
     int indexOf(const String& t) const { return indexOf(t.c_str()); }
+    int lastIndexOf(char c) const { auto p = s_.rfind(c); return p == std::string::npos ? -1 : (int)p; }
     int indexOf(char c, size_t from) const { auto p = s_.find(c, from); return p == std::string::npos ? -1 : (int)p; }
     bool equalsIgnoreCase(const String& o) const {
         if (o.s_.size() != s_.size()) return false;

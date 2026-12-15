@@ -5,6 +5,7 @@
 #include "RealMeshRadio.h"
 #include "RealMeshRouter.h"
 #include "RealMeshBbs.h"
+#include "RealMeshArchive.h"
 #include "RealMeshPacket.h"
 #include "RealMeshSegments.h"
 #include "RealMeshAdmin.h"
@@ -169,8 +170,18 @@ public:
     static bool boardAnnounced();   // for the announce flag
     // "on", "off", "sr", "en", "days N", "del N", "clear" (CLI and admin); false: not understood
     bool boardCommand(const String& args);
+    // Archive of the public channel (RealMeshArchive.h): messages in flash,
+    // settings in NVS. Change it through these so it is saved and announced.
+    RealMeshArchive& archive() { return arc; }
+    void setArchiveEnabled(bool on);
+    void setArchiveScope(RealMeshArchive::Scope scope);
+    void setArchiveLanguage(RealMeshBbs::Language language);
+    void clearArchive();
+    static bool archiveAnnounced();   // for the announce flag
+    // "on", "off", "sub", "all", "sr", "en", "clear" (CLI and admin); false: not understood
+    bool archiveCommand(const String& args);
     // Saves what must survive a restart (a backbone node's name registry,
-    // held messages and the board)
+    // held messages, the board and the archive clock)
     void prepareRestart();
     bool addAdmin(const String& address);
     bool removeAdmin(const String& address);
@@ -268,6 +279,13 @@ private:
     void loadHeld();
     void saveHeld();
     bool serveBoard(const ReceivedMessage& message);   // true: a board command, not chat
+    RealMeshArchive arc;
+    ArchiveStorage* arcStorage = nullptr;
+    uint32_t archiveClockSavedAtMs = 0;
+    void loadArchive();
+    void saveArchiveSettings();
+    void saveArchiveClock();
+    bool serveArchive(const ReceivedMessage& message);   // true: an archive command, not chat
     OnProbeDone probeDoneCallback;
     NameTakenInfo nameTakenInfo;
     OnNameTaken nameTakenCallback;

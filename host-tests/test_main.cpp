@@ -6,6 +6,7 @@
 #include "RealMeshRangeTest.h"
 #include "RealMeshInbox.h"
 #include "RealMeshBbs.h"
+#include "RealMeshArchive.h"
 #include "RealMeshPacket.h"
 #include "RealMeshSegments.h"
 #include "RealMeshKeys.h"
@@ -1672,6 +1673,7 @@ static void testTelemetry() {
 #include "test_v09.h"
 #include "test_v10.h"
 #include "test_v11.h"
+#include "test_v12.h"
 
 static void testNoiseFloor() {
     RealMeshNoiseFloor nf;
@@ -1691,6 +1693,11 @@ static void testNoiseFloor() {
 int main() {
     testNoiseFloor();
     // RM_V08_ONLY=1 and RM_V07_ONLY=1 run just that version's tests
+    if (getenv("RM_V12_ONLY")) {
+        runV12Tests();
+        printf("\n%d checks, %d failures\n", checks, failures);
+        return failures ? 1 : 0;
+    }
     if (getenv("RM_V11_ONLY")) {
         runV11Tests();
         printf("\n%d checks, %d failures\n", checks, failures);
@@ -1778,6 +1785,7 @@ int main() {
     runV09Tests();
     runV10Tests();
     runV11Tests();
+    runV12Tests();
     runStressTests();
 
     printf("%d checks, %d failures\n", checks, failures);

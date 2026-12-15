@@ -501,6 +501,35 @@ destination, or a neighbour heard lately (a lossy link), gets no notice.
 
 `stats` adds `prioritiesCapped`, `routesLostSent` and `routesLostHeard`.
 
+## New in 0.12.0
+
+Still protocol 4: works with 0.8.0 to 0.11.0 nodes.
+
+**Archive of the public channel.** Any node can keep an archive of "svet"
+(`archive on` on the console, or from the app): of its own subdomain (`archive
+sub`, the default) or of everything it hears (`archive all`). Emergencies and
+the node's own messages are always kept, and a message heard twice (a relay, a
+history replay) is kept once. Anyone asks it with a direct message:
+
+| Command | Serbian | What it does |
+|---|---|---|
+| `archive [page]` | `архива` | newest messages, four per answer |
+| `archive #N` | `архива #N` | one message in full |
+| `find words [page]` | `тражи` | messages holding all the words (text or sender) |
+| `from name [page]` | `од` | messages from `name` (any subdomain) or `name@subdomain` |
+| `archive ?` | `архива ?` | the commands |
+
+It works next to the bulletin board: other text still goes to the board or the
+owner. Each asker gets at most 6 answers per 10 minutes. Messages are appended
+to two 256 KB files in flash (about 2000 messages); when one fills up the other
+is emptied and takes over, so nothing is rewritten in place. Ages count the
+archive's own clock, the minutes the node was running, kept across restarts.
+
+The node says in its announce that it keeps an archive (flag 16). The app gets
+`archive` (`offset`, `find`, `from`) and `setArchive` (`enabled`, `scope`
+sub/all, `language`, `clear`) over BLE; remote admin has `archive`. On the
+console, `archive ask find voda` shows the answer a question would get.
+
 ## New in 0.11.0
 
 Still protocol 4: works with 0.8.0, 0.9.0 and 0.10.0 nodes.

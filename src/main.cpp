@@ -51,6 +51,7 @@ void sendMessage(const String& args, uint8_t priority = 0);
 void controlPriorities(const String& args);
 void controlFilter(const String& args);
 void controlBoard(const String& args);
+void controlArchive(const String& args);
 void broadcastMessage(const String& message);
 void scanNetwork();
 void controlPin(const String& args);
@@ -387,6 +388,7 @@ void setup() {
   Serial.println("  prio [public|channel|direct|announce|cap <n> | reset] - Priorities by type");
   Serial.println("  filter [block|unblock <who@sub|@sub> | public|channels|traces|announces on|off | clear] - Backbone filter");
   Serial.println("  board [on|off|sr|en|days N|del N|clear] - Bulletin board others reach by direct message");
+  Serial.println("  archive [on|off|sub|all|sr|en|clear|ask TEXT] - Archive of the public channel");
   Serial.println("  trace <addr>     - Show the path to a node and the signal on each hop");
   Serial.println("  broadcast <msg>   - Send to public channel");
   Serial.println("  scan      - Scan for nodes");
@@ -550,6 +552,8 @@ void processCommand(const String& command) {
     controlFilter(args);
   } else if (cmd == "board") {
     controlBoard(args);
+  } else if (cmd == "archive") {
+    controlArchive(args);
   } else if (cmd == "broadcast") {
     broadcastMessage(args);
   } else if (cmd == "trace") {
@@ -794,6 +798,7 @@ void showHelp() {
   Serial.println("  prio [public|channel|direct|announce|cap <n> | reset] - Priorities by type");
   Serial.println("  filter [block|unblock <who@sub|@sub> | public|channels|traces|announces on|off | clear] - Backbone filter");
   Serial.println("  board [on|off|sr|en|days N|del N|clear] - Bulletin board others reach by direct message");
+  Serial.println("  archive [on|off|sub|all|sr|en|clear|ask TEXT] - Archive of the public channel");
   Serial.println("  broadcast <msg>   - Send to public channel");
   Serial.println("");
   Serial.println("Network:");
@@ -1451,4 +1456,41 @@ void controlBoard(const String& args) {
                   p.topic.c_str(), (unsigned)b.ageMinutes(p, now), p.text.c_str());
   }
   if (b.posts().empty()) Serial.println("  No posts");
+}
+
+// "archive": show the archive of the public channel and its newest messages;
+// "archive on|off", "archive sub|all" (own subdomain or everything heard),
+// "archive sr|en", "archive clear"; "archive ask find voda" answers a
+// question the way it would answer one sent over the air
+void controlArchive(const String& args) {
+  if (!meshNode) return;
+  String a = args;
+  a.trim();
+  RealMeshArchive& arc = meshNode->archive();
+  if (a.startsWith("ask ")) {
+    String question = a.substring(4);
+    bool was = arc.enabled;
+    arc.enabled = true;   // so it can be tried before switching it on
+    RealMeshArchive::Result r = arc.handle(meshNode->getOwnAddress().getFullAddress(), question, millis());
+    arc.enabled = was;
+    Serial.println(r.command ? r.answer : String("Not an archive command (archive, find, from)"));
+    return;
+  }
+  if (a.length() && !meshNode->archiveCommand(a)) {
+    Serial.println("Usage: archive on|off|sub|all|sr|en|clear|ask TEXT");
+    return;
+  }
+  Serial.printf("Archive: %s, %s, %s answers\n", arc.enabled ? "on" : "off",
+                arc.scope == RealMeshArchive::EVERYTHING ? "everything heard" : "own subdomain",
+                arc.language == RealMeshBbs::ENGLISH ? "English" : "Serbian");
+  Serial.printf("  %u messages, %u of %u KB, clock %u min\n", (unsigned)arc.count(), (unsigned)(arc.bytes() / 1024),
+                (unsigned)(arc.maxBytes() / 1024), (unsigned)arc.clock(millis()));
+  Serial.printf("  Recorded %u, skipped %u, answers %u, refused %u, write errors %u\n", (unsigned)arc.recorded,
+                (unsigned)arc.skipped, (unsigned)arc.answered, (unsigned)arc.refused, (unsigned)arc.writeErrors);
+  uint32_t now = arc.clock(millis());
+  std::vector<RealMeshArchive::Entry> newest = arc.page(RealMeshArchive::Query(), 0, 5, nullptr);
+  for (const auto& e : newest) {
+    Serial.printf("  #%u %s (%u min)%s: %s\n", (unsigned)e.id, e.author.c_str(),
+                  (unsigned)(now > e.minute ? now - e.minute : 0), e.emergency ? " SOS" : "", e.text.c_str());
+  }
 }

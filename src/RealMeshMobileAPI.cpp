@@ -405,6 +405,8 @@ String RealMeshAPI::processJsonCommand(const String& jsonStr) {
         return filterCommand(command, doc);
     } else if (command == "board" || command == "setBoard") {
         return boardCommand(command, doc);
+    } else if (command == "archive" || command == "setArchive") {
+        return archiveCommand(command, doc);
     } else if (command == "history") {
         // Ask a backbone node nearby for the public messages we missed
         if (!meshNode) return createResponse(false, "", "Node not initialized");
@@ -1666,6 +1668,72 @@ String RealMeshAPI::boardCommand(const String& command, const JsonDocument& doc)
     return createResponse(true, result);
 }
 
+String RealMeshAPI::archiveCommand(const String& command, const JsonDocument& doc) {
+    // {"command":"archive","offset":0,"find":"voda","from":"ana"}: settings,
+    // counters and matching messages, newest first, a few per answer
+    // {"command":"setArchive","enabled":true,"scope":"sub|all","language":"sr|en",
+    //  "clear":true} any subset; answers like "archive" at offset 0
+    if (!meshNode) return createResponse(false, "", "Node not initialized");
+    if (command == "setArchive") {
+        if (doc["scope"].is<const char*>()) {
+            String sc = doc["scope"].as<const char*>();
+            if (sc != "sub" && sc != "all") return createResponse(false, "", "Scope is sub or all");
+            meshNode->setArchiveScope(sc == "all" ? RealMeshArchive::EVERYTHING : RealMeshArchive::OWN_SUBDOMAIN);
+        }
+        if (doc["language"].is<const char*>()) {
+            String l = doc["language"].as<const char*>();
+            if (l != "sr" && l != "en") return createResponse(false, "", "Language is sr or en");
+            meshNode->setArchiveLanguage(l == "en" ? RealMeshBbs::ENGLISH : RealMeshBbs::SERBIAN);
+        }
+        if (doc["clear"] | false) meshNode->clearArchive();
+        if (doc["enabled"].is<bool>()) meshNode->setArchiveEnabled(doc["enabled"].as<bool>());
+    }
+    RealMeshArchive& a = meshNode->archive();
+    size_t offset = command == "archive" ? (size_t)(doc["offset"] | 0) : 0;
+    RealMeshArchive::Query q;
+    if (command == "archive") {
+        if (doc["find"].is<const char*>()) q.words = RealMeshBbs::lower(String(doc["find"].as<const char*>()));
+        if (doc["from"].is<const char*>()) {
+            q.author = String(doc["from"].as<const char*>());
+            q.author.trim();
+            q.author.toLowerCase();
+        }
+        q.words.trim();
+    }
+    const size_t pageSize = 3;   // up to 400-byte texts: keep each answer small
+    size_t total = 0;
+    std::vector<RealMeshArchive::Entry> page = a.page(q, offset, pageSize, &total);
+    uint32_t now = a.clock(millis());
+    JsonDocument out;
+    out["enabled"] = a.enabled;
+    out["scope"] = a.scope == RealMeshArchive::EVERYTHING ? "all" : "sub";
+    out["language"] = a.language == RealMeshBbs::ENGLISH ? "en" : "sr";
+    out["count"] = a.count();
+    out["bytes"] = (uint32_t)a.bytes();
+    out["maxBytes"] = (uint32_t)a.maxBytes();
+    out["recorded"] = a.recorded;
+    out["skipped"] = a.skipped;
+    out["answered"] = a.answered;
+    out["refused"] = a.refused;
+    out["errors"] = a.writeErrors;
+    out["total"] = (uint32_t)total;
+    out["window"] = (uint32_t)RealMeshArchive::MAX_WINDOW;
+    out["offset"] = offset;
+    JsonArray list = out["messages"].to<JsonArray>();
+    for (const auto& e : page) {
+        JsonObject o = list.add<JsonObject>();
+        o["id"] = e.id;
+        o["author"] = e.author;
+        o["text"] = e.text;
+        o["age"] = now > e.minute ? now - e.minute : 0;
+        if (e.own) o["own"] = true;
+        if (e.emergency) o["sos"] = true;
+    }
+    String result;
+    serializeJson(out, result);
+    return createResponse(true, result);
+}
+
 String RealMeshAPI::mqttCommand(const String& command, const JsonDocument& doc) {
     // {"command":"mqtt"}: settings (passwords only as "set") and state
     // {"command":"setMqtt","enabled":true,"ssid":"...","wifiPass":"...",
@@ -1723,6 +1791,7 @@ void RealMeshAPI::putTelemetry(JsonObject n, const NodeTelemetry& t) {
     }
     if (t.hasTemperature()) n["temp"] = t.temperature();
     if (t.hasBbs()) n["bbs"] = true;   // hosts a bulletin board
+    if (t.hasArchive()) n["archive"] = true;   // keeps an archive of the public channel
     if (t.hasPosition()) {
         n["lat"] = t.latitude();
         n["lon"] = t.longitude();

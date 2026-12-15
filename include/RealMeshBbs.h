@@ -262,6 +262,8 @@ public:
     }
 
 private:
+    friend class RealMeshArchive;   // shares the text helpers and limits
+
     enum Command { NONE, HELP, LIST, NEW, READ, POST, DEL, TOPICS };
 
     struct Sender {

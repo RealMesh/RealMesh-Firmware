@@ -16,6 +16,7 @@
 // Commands: status | get | set <key> <value> | reboot | air | probe | heard |
 //           routes | route ... | filter [block|unblock <who> | <type> on|off | clear] |
 //           board [on|off|sr|en|days N|del N|clear]
+//           archive [on|off|sub|all|sr|en|clear]
 // Keys for set: tx <dBm>, role <client|backbone>, power <save|full>,
 //               region <EU_868|US_915|ANZ_915|IN_865> (applies after reboot)
 

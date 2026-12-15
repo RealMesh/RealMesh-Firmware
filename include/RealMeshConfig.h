@@ -220,6 +220,7 @@
 #define RM_HOLD_RETRY_MS           60000    // between our tries once the node is back
 #define RM_HOLD_ATTEMPTS           3
 #define RM_HELD_SAVE_GAP_MS        30000    // held messages go to flash at most this often
+#define RM_ARCHIVE_CLOCK_SAVE_MS   (10UL * 60UL * 1000UL)   // archive clock to NVS this often
 #define RM_BOARD_SAVE_GAP_MS       10000    // the bulletin board likewise
 #define RM_LATE_ACK_MEMORY         8        // failed messages that may still be delivered later
 #define RM_MAX_PENDING_TRACES      4        // traceroutes waiting for an answer
@@ -236,6 +237,6 @@
 
 // Version Information
 #define RM_PROTOCOL_VERSION        4        // 4: priority byte is a number 0-255 (3: 18-byte header, CRC over whole packet, long messages in parts)
-#define RM_FIRMWARE_VERSION        "0.11.0"
+#define RM_FIRMWARE_VERSION        "0.12.0"
 
 #endif // REALMESH_CONFIG_H
